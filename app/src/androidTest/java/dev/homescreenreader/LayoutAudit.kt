@@ -6,12 +6,16 @@ import android.text.TextUtils
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.webkit.WebView
 import android.widget.AbsListView
 import android.widget.Button
 import android.widget.EditText
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import java.util.Locale
 
@@ -43,6 +47,25 @@ class LayoutAudit(
     private val isLibraryText: (String) -> Boolean,
 ) {
     class Failure(val rule: String, val what: String)
+
+    companion object {
+        /** The wide-screen rules apply to windows at least this wide (dp). */
+        const val WIDE_WINDOW_DP = 600
+        /** wide-text: a text of two or more lines may not be wider than this (dp). */
+        const val WIDE_TEXT_DP = 680
+        /** wide-control: a button, field, seek bar or clickable row may not be wider than this (dp); a ColumnsLayout cell is 340 to 679. */
+        const val WIDE_CONTROL_DP = 680
+        /** wide-dialog: a dialog's content may not be wider than this (dp). */
+        const val WIDE_DIALOG_DP = 560
+        /** wide-dialog: a bottom sheet may not be wider than this (dp). */
+        const val WIDE_SHEET_DP = 640
+        /** big-cover: a CoverSlot may not be wider than this (dp). */
+        const val BIG_COVER_DP = 240
+        /** bar-spread: a bottom-bar tab cell may not be wider than this (dp). */
+        const val BAR_CELL_DP = 168
+        /** The bottom bar's tabs, by content description (`MainActivity.bottomBar`). */
+        val BAR_TABS = setOf("Home", "eBooks", "Audiobooks", "Comics")
+    }
 
     class Node(
         val view: View, val rect: Rect, val parentRect: Rect?, val scrollH: Boolean, val scrollV: Boolean,
@@ -134,6 +157,22 @@ class LayoutAudit(
         }
     }
 
+    private val wide = screenW / density >= WIDE_WINDOW_DP
+
+    private fun isBarCell(v: View): Boolean =
+        v is LinearLayout && v.isClickable && v.contentDescription?.toString() in BAR_TABS && (0 until v.childCount).any { v.getChildAt(it) is ImageView }
+
+    /** The bottom sheet's own container (Material's `design_bottom_sheet`) inside a dialog window, if there is one. */
+    private fun findSheet(v: View): View? = findByEntry(v, "design_bottom_sheet")
+
+    /** The first view in the tree whose resource id has this entry name. */
+    private fun findByEntry(v: View, entry: String): View? {
+        val id = v.id
+        if (id != View.NO_ID && runCatching { v.resources.getResourceEntryName(id) }.getOrNull() == entry) return v
+        if (v is ViewGroup) for (i in 0 until v.childCount) findByEntry(v.getChildAt(i), entry)?.let { return it }
+        return null
+    }
+
     fun audit(roots: List<View>): List<Failure> {
         val nodes = ArrayList<Node>()
         roots.forEachIndexed { i, r -> collect(r, i, nodes) }
@@ -207,6 +246,35 @@ class LayoutAudit(
             // tap-target
             if (clickable && (v.width < bigger || v.height < bigger) && (v.parent as? View)?.touchDelegate == null)
                 fail("tap-target", n, null, "${name(v)} is ${dp(v.width)} x ${dp(v.height)} dp, under 48 dp")
+
+            // Wide-screen rules (windows at least WIDE_WINDOW_DP wide).
+            if (wide) {
+                val w = v.width / density
+                if (tv != null && hasText && tv.lineCount >= 2 && w > WIDE_TEXT_DP)
+                    fail("wide-text", n, null, "${name(v)} has ${tv.lineCount} lines and is ${dp(v.width)} dp wide, over $WIDE_TEXT_DP dp")
+                if ((v is Button || v is EditText || v is SeekBar || clickable) && w > WIDE_CONTROL_DP)
+                    fail("wide-control", n, null, "${name(v)} is ${dp(v.width)} dp wide, over $WIDE_CONTROL_DP dp")
+                if (v is CoverSlot && w > BIG_COVER_DP)
+                    fail("big-cover", n, null, "${name(v)} is ${dp(v.width)} x ${dp(v.height)} dp, over $BIG_COVER_DP dp wide")
+                if (isBarCell(v) && w > BAR_CELL_DP)
+                    fail("bar-spread", n, null, "${name(v)} is ${dp(v.width)} dp wide, over $BAR_CELL_DP dp")
+            }
+        }
+
+        // wide-dialog: the content of every dialog window, and of a bottom sheet.
+        if (wide) roots.forEachIndexed { i, root ->
+            val type = (root.layoutParams as? WindowManager.LayoutParams)?.type ?: 1
+            if (type == 1 || root is WebView) return@forEachIndexed
+            val xy = IntArray(2); root.getLocationOnScreen(xy)
+            val insets = root.rootWindowInsets?.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()) ?: Insets.NONE
+            val sheet = findSheet(root)
+            // A dialog's window is wider than its panel by the window insets: measure the panel (`parentPanel`, the alert dialog's own container).
+            val target = sheet ?: findByEntry(root, "parentPanel") ?: root
+            val xy2 = IntArray(2); target.getLocationOnScreen(xy2)
+            val node = Node(target, Rect(xy2[0], xy2[1], xy2[0] + target.width, xy2[1] + target.height), null, false, false, null, i, insets)
+            val limit = if (sheet != null) WIDE_SHEET_DP else WIDE_DIALOG_DP
+            if (target.width / density > limit)
+                fail("wide-dialog", node, null, "${if (sheet != null) "bottom sheet" else "dialog"} content ${name(target)} is ${dp(target.width)} dp wide, over ${limit} dp")
         }
 
         // overlap

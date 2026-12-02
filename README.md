@@ -2,23 +2,23 @@
 
 [![Tests](https://github.com/wandering-wampa/unison-reader/actions/workflows/test.yml/badge.svg)](https://github.com/wandering-wampa/unison-reader/actions/workflows/test.yml)
 
-An Android app, a server and a web client for reading an ebook and listening to its audiobook as the same book. The server works out when each sentence of the ebook is spoken in the audiobook. Once it has, the reader highlights the sentence being narrated and keeps the page with it, and you can stop listening and read on from that sentence.
+An Android app, a server and a web client for reading an ebook and listening to its audiobook as the same book. The server works out when each sentence of the ebook is spoken in the audiobook. Once it has, the reader highlights the sentence being narrated and keeps the page with it, and you can stop listening and read on from that sentence. It reads comics too.
 
 I built it for my own household's library and it's shared as it is. The [Status](#status) section lists what's missing for anyone else.
 
 <p align="center">
   <img src="docs/screenshots/reader-narration.png" width="19%" alt="The reader following the narration: the sentence being spoken is highlighted">
-  <img src="docs/screenshots/shelf.png" width="19%" alt="The Home tab: continue your story">
+  <img src="docs/screenshots/shelf.png" width="19%" alt="The Home tab with its continue cards">
   <img src="docs/screenshots/player.png" width="19%" alt="The audiobook player">
   <img src="docs/screenshots/series-page.png" width="19%" alt="A series in reading order">
   <img src="docs/screenshots/year.png" width="19%" alt="The year in review">
 </p>
 
-## How it works
+## Pairing, syncing and reading
 
-You point the server at two folders: a folder of ebooks (a Calibre library, or just EPUB files) and a folder of audiobooks. It reads them and never writes to either. A third folder of comics (CBZ and CBR archives) is optional and is read the same way. It matches each audiobook to its ebook by title, author and series. The ones it can't match show up in a list, and an admin pairs them by hand.
+You point the server at two folders: a folder of ebooks (a Calibre library, or just EPUB files) and a folder of audiobooks. It reads them and never writes to either. A third folder of comics (CBZ and CBR archives) is optional and is read the same way. The server matches each audiobook to its ebook by title, author and series. The ones it can't match show up in a list, and an admin pairs them by hand.
 
-For each pair, the server runs the audio through an English speech model and lines the output up against the book's text, so narration follow is for books in English. That gives a start and end time for nearly every sentence. A thirty-hour audiobook takes about twenty minutes on a six-core laptop processor. Where the model can't place a sentence it leaves it unmatched. There is no guessing from page position or elapsed time.
+For each pair, the server runs the audio through NVIDIA's QuartzNet 15x5, a small English speech-recognition model, and lines what it hears up against the book's text. That gives a start and end time for nearly every sentence. The model runs on the server's own processor, with no graphics card, and no audio or text leaves the machine. It knows only the English alphabet, so narration follow is for books in English. A thirty-hour audiobook takes about twenty minutes on a six-core laptop processor. A sentence it can't place is left unmatched. Nothing is guessed from page position or elapsed time. [How the alignment works](docs/ALIGNMENT.md) has the method and the measurements.
 
 In the app or the web reader, open the book and press Listen here on any page. Narration starts from that page, the spoken sentence is highlighted, and the page keeps up. Pause and you're looking at the sentence you just heard.
 
@@ -31,9 +31,11 @@ Your place lives on the server, one per person. Read on the phone, then open the
 
 ## The pieces
 
-- The Android app reads EPUBs in the publisher's layout, plays audiobooks, follows narration and keeps books for offline use. In a car it shows up in Android Auto with your shelf, recent books and series, and it answers "play … on Unison". A home-screen widget shows the whole cover and your progress with back, play or pause and forward buttons. The app turns to landscape on every screen, and a rotation keeps your page, your typing and the playback. Its bottom bar has Home, eBooks, Audiobooks and Comics, with Journal as an icon at the top. Home offers up to three cards to pick up where you left off, one each for reading, listening and comics, and My shelf holds what you are in the middle of, with a Finished section that folds. When the server has a comics folder, the app has a Comics section with a reader (zoom, two pages side by side in landscape, right to left, one panel at a time) and can keep issues on the phone to read without a connection. A comic series or a single issue can go on My shelf with the books, and issues of one series that sit there together are gathered into a folder.
-- The web client is the same library, reader and player in a desktop browser, with the same shelf and continue cards and a Comics section with its own reader. Books can be browsed as ebooks or as audiobooks, by author, series, narrator or genre. A card on the shelf has an options button to take it off. The server serves it; there's nothing extra to install.
+- The Android app reads EPUBs in the publisher's layout, plays audiobooks, follows narration and keeps books on the phone for offline use. Home has up to three cards for picking up where you left off: one for reading, one for listening, one for comics. My shelf holds everything you're partway through, and what you've finished folds away at the bottom. Every screen works in landscape, and turning the phone keeps your page, anything you were typing and the playback. In a car it shows up in Android Auto with your shelf, recent books and series, and it answers "play … on Unison". There's a home-screen widget too, with the cover, your progress and back, play and forward buttons.
+- The web client is the same library, reader, player and shelf in a desktop browser. Books can be browsed as ebooks or as audiobooks, by author, series, narrator or genre. The server serves it; there's nothing extra to install.
 - The server is a Kotlin service with a SQLite database, run in Docker. Each person signs in and gets their own shelf, places, bookmarks, highlights and collections. An admin adds people, fixes pairings and corrects a wrong title or cover without touching the files.
+
+Comics are optional. Give the server a comics folder and the app and the web client each get a Comics section with a reader: zoom, one or two pages at a time, left to right or right to left. The reader can also step through a page one panel at a time, on pages where the server found clear panels. The phone can keep issues to read without a connection. A series or a single issue goes on My shelf beside the books, and issues of the same series collect into one folder there.
 
 <p align="center">
   <img src="docs/screenshots/phone-comics.png" width="24%" alt="The Comics tab on the phone, showing three series as covers">
