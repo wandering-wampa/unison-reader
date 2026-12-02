@@ -19,6 +19,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Test APK installation failed.' }
 & adb -s $Serial shell pm grant dev.homescreenreader android.permission.POST_NOTIFICATIONS
 & adb -s $Serial shell input keyevent KEYCODE_WAKEUP
 & adb -s $Serial shell wm dismiss-keyguard
+# The system's "Viewing full screen" pop-up (shown once, the first time an app hides the bars, as the comic reader does) is a window above the app that takes the first taps; mark it as seen.
+& adb -s $Serial shell settings put secure immersive_mode_confirmations confirmed
 & adb -s $Serial shell run-as dev.homescreenreader mkdir -p files
 function Push-TestFile([string]$Local,[string]$Name,[string]$Target=$Name) {
     & adb -s $Serial push $Local "/data/local/tmp/$Name"

@@ -73,8 +73,8 @@ import org.slf4j.event.Level
 @Serializable class MetaView(val current: Work, val source: Work)
 @Serializable class LookupAnswer(val candidates: List<MetaCandidate>, val errors: List<String>)
 private val UserKey = AttributeKey<User>("user")
-private val ApplicationCall.user: User get() = attributes[UserKey]
-private val TokenKey = AttributeKey<String>("token")
+internal val ApplicationCall.user: User get() = attributes[UserKey]
+internal val TokenKey = AttributeKey<String>("token")
 
 /**
  * The HTTP API the app and the web client talk to. Every /api route but health and login needs the bearer
@@ -82,7 +82,7 @@ private val TokenKey = AttributeKey<String>("token")
  * browser cannot send a header: covers, audio, the ebook, and the position and session beacons. Tokens are
  * never accepted in the query string, so they never reach a log.
  */
-fun api(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, users: Users, stats: Stats, lists: Lists, rescan: () -> Unit) {
+fun api(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, users: Users, stats: Stats, lists: Lists, rescan: () -> Unit, comics: ComicLibrary? = null) {
     val lookup = MetaLookup()
     embeddedServer(Netty, port = config.port, host = "0.0.0.0") {
         install(ContentNegotiation) { json(Json { encodeDefaults = true; ignoreUnknownKeys = true }) }
@@ -105,11 +105,12 @@ fun api(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, u
             // The web client: a static page at the root, routed by the hash, so nothing falls back to it: a path that is not a file is a 404.
             // The client is a handful of files that change with every deploy; browsers must ask each time.
             staticResources("/", "web") { cacheControl { listOf(CacheControl.NoCache(null)) } }
+            devPanelsRoutes()
             get("/api/health") {
                 // Anyone may ask whether the server is up; what it is syncing is for signed-in people.
                 val (total, ready, preparing, missing) = catalog.shelfCounts()
                 val signedIn = bearer(call)?.let { users.authenticate(it) } != null
-                call.respond(Health(Version.NAME, total, ready, preparing, missing, if (signedIn) sync.live() else emptyList(), if (signedIn) scanner.unreachableNotes() else emptyList(), if (signedIn) scanner.emptied + listOfNotNull(Scanner.PARTIAL.takeIf { scanner.partial != null }) else emptyList()))
+                call.respond(Health(Version.NAME, total, ready, preparing, missing, if (signedIn) sync.live() else emptyList(), if (signedIn) scanner.unreachableNotes() + comics?.scanner?.notes().orEmpty() else emptyList(), if (signedIn) scanner.emptied + listOfNotNull(Scanner.PARTIAL.takeIf { scanner.partial != null }) + comics?.scanner?.waiting().orEmpty() else emptyList()))
             }
             route("/api") {
                 intercept(ApplicationCallPipeline.Plugins) {
@@ -213,6 +214,9 @@ fun api(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, u
                     get("/shelf") {
                         call.respond(users.shelf(call.user.id).map { e -> e.copy(position = catalog.latestPosition(call.user.id, e.work)) })
                     }
+                    comicShelfRoutes(comics?.comics)
+                    // Up to three cards for Home: the ebook last read, the audiobook last listened to, the comic issue to go on with; newest first.
+                    get("/continue") { call.respond(Continue.forUser(call.user.id, catalog, users, stats, comics?.comics)) }
                     put("/shelf/{work}") {
                         val w = catalog.work(call.parameters["work"] ?: "") ?: throw IllegalArgumentException("Unknown work")
                         val c = call.receive<ShelfChange>()
@@ -251,16 +255,21 @@ fun api(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, u
                     put("/marks/{work}") { users.setMark(call.user.id, call.parameters["work"] ?: "", call.receive<Mark>()); call.respond(Message("Marked")) }
                     delete("/marks/{work}/{kind}/{passage}") { users.removeMark(call.user.id, call.parameters["work"] ?: "", call.parameters["passage"]?.toIntOrNull() ?: throw IllegalArgumentException("Passage required"), call.parameters["kind"] ?: ""); call.respond(Message("Removed")) }
                     // Sessions arrive in batches from the app; stats are made from them on request.
-                    post("/sessions") { val kept = stats.record(call.user.id, device(call), call.receive<List<SessionIn>>()); call.respond(Message("Recorded $kept")) }
+                    // A comic session arrives as `comic:<issue>` and is kept as `comic:<series>:<issue>` (dropped when comics are off or the issue is unknown or hidden).
+                    post("/sessions") {
+                        val sent = call.receive<List<SessionIn>>()
+                        val kept = stats.record(call.user.id, device(call), if (comics != null) comics.comics.sessionsWithSeries(sent) else sent.filterNot { it.work.startsWith("comic:") })
+                        call.respond(Message("Recorded $kept"))
+                    }
                     get("/stats") {
                         val finished = users.shelf(call.user.id).count { it.state == "finished" }
-                        call.respond(stats.report(call.user.id, finished, zone(call, stats)) { ids -> catalog.worksByIds(ids).associate { it.id to (it.title to it.author) } })
+                        call.respond(stats.report(call.user.id, finished, zone(call, stats)) { ids -> catalog.worksByIds(ids.filterNot { it.startsWith("comic:") }.toSet()).associate { it.id to (it.title to it.author) } + (comics?.comics?.seriesTitles(ids) ?: emptyMap()) })
                     }
                     // The year in review: this year, or the one asked for.
                     get("/year/{year?}") {
                         val year = call.parameters["year"]?.let { it.toIntOrNull()?.takeIf { y -> y in 2000..2200 } ?: throw IllegalArgumentException("A year, like 2026") }
                         val finishedAt = users.shelf(call.user.id).filter { it.state == "finished" }.map { it.work to (it.finishedAt ?: 0L) }
-                        call.respond(stats.year(call.user.id, year, finishedAt, zone(call, stats)) { ids -> catalog.worksByIds(ids).associate { it.id to (it.title to it.author) } })
+                        call.respond(stats.year(call.user.id, year, finishedAt, zone(call, stats)) { ids -> catalog.worksByIds(ids.filterNot { it.startsWith("comic:") }.toSet()).associate { it.id to (it.title to it.author) } + (comics?.comics?.seriesTitles(ids) ?: emptyMap()) })
                     }
                 }
                 route("/users") {
@@ -278,7 +287,7 @@ fun api(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, u
                     }
                     put("/{id}/role") { requireAdmin(call); val id = call.parameters["id"]?.toLongOrNull() ?: throw IllegalArgumentException("User id required"); require(id != call.user.id) { "Change your own role from another admin's account" }; val r = call.receive<RoleChange>(); users.setRole(id, r.role); users.audit(call.user.name, "role changed", clientAddress(call), "${users.byId(id)?.name ?: "?"} → ${r.role}"); call.respond(Message("Role set")) }
                     // Start a person over: shelf, marks, positions and sessions gone; the account and its devices stay.
-                    delete("/{id}/data") { requireAdmin(call); val id = call.parameters["id"]?.toLongOrNull() ?: throw IllegalArgumentException("User id required"); val n = users.resetPersonal(id) + lists.resetPersonal(id) + catalog.clearPositions(id) + stats.clear(id); users.audit(call.user.name, "progress reset", clientAddress(call), "${users.byId(id)?.name ?: "?"} ($n rows)"); call.respond(Message("Reset: $n rows removed")) }
+                    delete("/{id}/data") { requireAdmin(call); val id = call.parameters["id"]?.toLongOrNull() ?: throw IllegalArgumentException("User id required"); val n = users.resetPersonal(id) + lists.resetPersonal(id) + catalog.clearPositions(id) + (comics?.comics?.let { it.clearPlaces(id) + it.clearShelf(id) } ?: 0) + stats.clear(id); users.audit(call.user.name, "progress reset", clientAddress(call), "${users.byId(id)?.name ?: "?"} ($n rows)"); call.respond(Message("Reset: $n rows removed")) }
                     delete("/{id}/tokens") { requireAdmin(call); val id = call.parameters["id"]?.toLongOrNull() ?: throw IllegalArgumentException("User id required"); val n = users.revokeAll(id); users.audit(call.user.name, "signed out everywhere", clientAddress(call), "${users.byId(id)?.name ?: "?"} ($n devices)"); call.respond(Message("Signed out of $n devices")) }
                     post { requireAdmin(call); val n = call.receive<NewUser>(); val u = users.create(n.name, n.password, n.role); users.audit(call.user.name, "member added", clientAddress(call), "${u.name} (${u.role})"); call.respond(u) }
                     delete("/{id}") { requireAdmin(call); val id = call.parameters["id"]?.toLongOrNull() ?: throw IllegalArgumentException("User id required"); val name = users.byId(id)?.name ?: "?"; users.delete(id); users.audit(call.user.name, "member removed", clientAddress(call), name); call.respond(Message("Removed")) }
@@ -298,9 +307,10 @@ fun api(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, u
                 post("/scan/accept-empty") {
                     requireAdmin(call)
                     val library = call.request.queryParameters["library"].orEmpty()
-                    val partial = library == Scanner.PARTIAL
-                    if (!scanner.acceptEmpty(library)) throw IllegalArgumentException(if (partial) "No held-back scan is waiting" else "That library is not empty, or could not be read")
-                    users.audit(call.user.name, if (partial) "scan accepted: books not found may be hidden" else "library accepted as empty: $library", clientAddress(call)); Thread { rescan() }.start(); call.respond(Message("Scanning"))
+                    val partial = library == Scanner.PARTIAL || library == ComicScanner.PARTIAL
+                    val accepted = if (comics != null && (library == ComicScanner.COMICS || library == ComicScanner.PARTIAL)) comics.scanner.acceptEmpty(library) else scanner.acceptEmpty(library)
+                    if (!accepted) throw IllegalArgumentException(if (partial) "No held-back scan is waiting" else "That library is not empty, or could not be read")
+                    users.audit(call.user.name, if (partial) "scan accepted: items not found may be hidden" else "library accepted as empty: $library", clientAddress(call)); Thread { rescan() }.start(); call.respond(Message("Scanning"))
                 }
                 post("/scan") { requireAdmin(call); users.audit(call.user.name, "library rescan", clientAddress(call)); Thread { rescan() }.start(); call.respond(Message("Scanning")) }
                 // The wanted list: books the library does not have yet. Anyone in the household asks and sees the list;
@@ -417,7 +427,10 @@ fun api(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, u
                         serve(call, file, if (w.ebookFormat == "epub") ContentType.parse("application/epub+zip") else ContentType.Application.OctetStream)
                     }
                     get("/cover") {
-                        val file = catalog.coverPath(work(call, catalog).id)?.let(::File)?.takeIf { it.isFile } ?: return@get call.respond(HttpStatusCode.NotFound, Message("No cover"))
+                        val id = work(call, catalog).id
+                        // ?kind=audio: the audiobook's own picture (usually square), never the ebook's or an admin's cover.
+                        val audio = call.request.queryParameters["kind"] == "audio"
+                        val file = (if (audio) catalog.audioCoverPath(id) else catalog.coverPath(id))?.let(::File)?.takeIf { it.isFile } ?: return@get call.respond(HttpStatusCode.NotFound, Message("No cover"))
                         serve(call, file, when (file.extension.lowercase()) { "png" -> ContentType.Image.PNG; "webp" -> ContentType("image", "webp"); else -> ContentType.Image.JPEG })
                     }
                     get("/audio/{n}") {
@@ -489,6 +502,7 @@ fun api(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, u
                         call.respond(Message("Paired; rescanning"))
                     }
                 }
+                comicRoutes(comics, users)
                 // Anything under /api that no route above took, for any method (signed-in callers only: the check above answers the rest with 401).
                 route("{...}") { handle { call.respond(HttpStatusCode.NotFound, Message("Not found")) } }
             }
@@ -505,14 +519,14 @@ private const val COOKIE = "unison"
 private fun bearer(call: ApplicationCall) = call.request.header(HttpHeaders.Authorization)?.removePrefix("Bearer ")?.trim()?.takeIf { it.isNotEmpty() }
 /** The cookie signs for what a browser fetches without headers: media and the ebook by GET, and the two page-hide beacons. */
 private fun cookieMayAuthorize(path: String, method: HttpMethod) =
-    (method == HttpMethod.Get && Regex("^/api/works/[^/]+/(cover|ebook|audio/\\d+)$").matches(path)) ||
+    (method == HttpMethod.Get && (Regex("^/api/works/[^/]+/(cover|ebook|audio/\\d+)$").matches(path) || Regex("^/api/comics/issues/[^/]+/(cover|pages/\\d+)$").matches(path))) ||
         (method == HttpMethod.Post && (Regex("^/api/works/[^/]+/position$").matches(path) || path == "/api/me/sessions"))
 private fun sessionCookie(call: ApplicationCall, token: String, maxAge: Int): Cookie {
     val https = call.request.header("X-Forwarded-Proto")?.equals("https", true) == true || call.request.origin.scheme == "https"
     return Cookie(COOKIE, token, maxAge = maxAge, path = "/api", secure = https, httpOnly = true, extensions = mapOf("SameSite" to "Strict"))
 }
 /** The caller's address: the proxy's forwarded header when the request comes from a private network (the proxy), else the socket's. */
-private fun clientAddress(call: ApplicationCall): String {
+internal fun clientAddress(call: ApplicationCall): String {
     val remote = call.request.origin.remoteAddress
     val private = remote == "127.0.0.1" || remote == "::1" || remote.startsWith("10.") || remote.startsWith("192.168.") || Regex("^172\\.(1[6-9]|2\\d|3[01])\\.").containsMatchIn(remote)
     val forwarded = call.request.header("X-Forwarded-For")?.split(',')?.firstOrNull()?.trim()
@@ -528,7 +542,7 @@ private fun work(call: ApplicationCall, catalog: Catalog): Work =
 
 /** The asker's time zone (`X-Timezone`, an IANA name such as Europe/Warsaw), for days and hours in the statistics; the server's when absent or unknown. */
 private fun zone(call: ApplicationCall, stats: Stats): java.time.ZoneId = call.request.header("X-Timezone")?.takeIf { it.isNotBlank() && it.length <= 64 }?.let { runCatching { java.time.ZoneId.of(it) }.getOrNull() } ?: stats.defaultZone
-private fun device(call: ApplicationCall) = call.request.header("X-Device")?.takeIf { it.isNotBlank() } ?: call.request.queryParameters["device"] ?: "default"
+internal fun device(call: ApplicationCall) = call.request.header("X-Device")?.takeIf { it.isNotBlank() } ?: call.request.queryParameters["device"] ?: "default"
 
 private suspend fun serve(call: ApplicationCall, file: File, type: ContentType) {
     call.response.header(HttpHeaders.ETag, "\"${file.lastModified()}-${file.length()}\"")

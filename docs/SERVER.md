@@ -40,6 +40,7 @@ macOS or Windows.
 
 2. In the `.env`, set `UNISON_AUDIOBOOKS` and `UNISON_EBOOKS` to your two library folders. On Windows write the
    paths with forward slashes, such as `C:/Books/audiobooks`.
+   To list comics as well, set `UNISON_COMICS` to a third folder (see "Comics" below).
 
 3. In that folder:
 
@@ -117,6 +118,7 @@ column says:
 | `UNISON_DATA` | (the script writes `/opt/stacks/unisonserver/data`) | Where the server keeps its own files on the host, mounted at `/data`. `./data`, a folder beside `compose.yaml`, when absent. To move it later, move the folder's contents too: an empty data folder is a new server. |
 | `UNISON_PORT` | (the script writes `8095`) | The port on the host. `8095` when absent. |
 | `TZ` | `unison.timezone` | An IANA zone such as `Europe/Berlin`; UTC when absent or empty. Only a fallback: the app and the web send each person's own zone for their statistics. |
+| `UNISON_COMICS` | (not in `local.properties`) | An optional folder of comics on the host, mounted read-only at `/comics`. Comics are off while it is absent or empty (see "Comics" below). |
 | `UNISON_WANTED_WEBHOOK` | `unison.wantedWebhook` | A Discord channel webhook that new wanted-list requests are posted to. A secret. Off when absent or empty. |
 
 `local.properties` also carries `unison.defaultServer`, which is for the app and not the server: the address
@@ -134,7 +136,59 @@ the defaults below apply:
 | `PORT` | `8080` | The port it listens on |
 | `UNISON_WORKERS` | a third of the cores, between 1 and 4 (the compose file says 4) | Books aligned at the same time |
 | `UNISON_MAX_EBOOK_MB` | `400` | The largest EPUB it will parse |
+| `UNISON_COMICS` | none | The comics folder as the server sees it. Unset or empty leaves comics off; when set the folder must exist |
+| `UNISON_COMIC_CACHE_MB` | `2048` | How much extracted comic pages are kept in `data/comic-cache` before the least recently used are removed |
+| `UNISON_COMIC_PANELS` | `all` | Finding the panels of comic pages (see "Comics" below): `all` works when a reader asks and also in the background, `open` only for issues a reader asked for, `off` computes nothing |
 | `UNISON_TOKEN` | made on the first start and kept in `data/token` | The install's first key, which is also the setup key (next section). Setting up the server ends it |
+
+### Comics
+
+A third folder, optional. Set `UNISON_COMICS` in the stack's `.env` to a folder on the host and the server also lists comics; leave it out and
+nothing changes, and `GET /api/comics` answers `{"enabled":false,"series":[]}`. The folder is mounted read-only like the other two and is never
+written to. Series and issues are kept in the server's own database, not among the books.
+
+Two layouts are understood, and they can be mixed:
+
+```
+/mnt/nas/comics/Night Owl (2020)/Night Owl 001 (2020).cbz            Series/issue files
+/mnt/nas/comics/Fable House/Night Owl (2020)/Night Owl 001.cbz       Publisher/Series/issue files
+```
+
+- A folder that holds comic files directly is a series. A trailing year, `(2020)` or `(2020-2023)`, is taken off the name and kept as the series' year.
+- A folder at the top that holds none directly is a publisher, and its folders are series.
+- Folders below a series that hold files are groups inside it: `Extras`, `Collected Editions`, `Extras/Variant Covers`. The files of the series folder itself are its main run.
+- A folder under a publisher that holds no files, whose subfolders hold them, is one series with those subfolders as groups when they are called something like Extras, Collected Editions, Omnibus or Specials, and otherwise each subfolder is a series of its own.
+- A file directly in the comics folder belongs to the series its name gives. Folders starting with a dot and `__MACOSX` are skipped.
+
+Formats: `.cbz`, `.cbr`, `.zip` and `.rar`. What a file really is, ZIP, RAR4 or RAR5, is decided from its first bytes and not its extension, so a
+RAR renamed `.cbz` is read as a RAR. ZIP and RAR4 archives are read one page at a time. RAR5 archives, solid RAR4 archives and RAR4 archives the built-in reader cannot
+handle are read with `bsdtar` (libarchive), which the Docker image includes: the first request for a page extracts the whole archive into
+`data/comic-cache`, and the least recently used issues are removed when the folder passes `UNISON_COMIC_CACHE_MB`. Without `bsdtar` such an issue is listed as unsupported and
+the rest of the scan goes on. A page is any `.jpg`, `.jpeg`, `.png`, `.webp`, `.gif` or `.avif` in the archive, in natural order of its path (`p2` before `p10`), and is
+sent as it is stored; the server decodes a picture only to make a cover and to find panels (JPEG, PNG and WebP; AVIF pages are sent as they are and have no panels).
+
+Issue numbers and titles come from `ComicInfo.xml` inside the archive when it has one (Number, Title, Summary, Writer, Year, Month, and `Manga` set to
+`YesAndRightToLeft` makes the series read right to left), otherwise from the file name: `Night Owl 012`, `#12`, `v03`, `Vol 3`, `012.5`. A year in brackets is never taken for the number.
+A file with no number comes after the numbered ones. An issue keeps its identity, and so each person's place in it, when the file is renamed, its bracketed tags change, or a `.cbr` is converted to a
+`.cbz`; moving it to another series folder, or renaming that folder, makes a new one.
+
+The comics are scanned with the books, after them, at start and every two minutes, and by a rescan. A file is opened again only when its size or time changed. One archive that cannot be read is listed with the
+reason and the scan goes on. The same care as for the books applies: a comics folder that cannot be read changes nothing; one that has become empty changes nothing until an admin accepts it on the library page (or
+`POST /api/scan/accept-empty?library=comics`); a scan that would hide at least five issues and more than a quarter of those listed is held back until an admin accepts it (`library=comics-partial`). An issue whose file
+has gone is hidden, and removed with its places after 30 days; if the file comes back before that, it comes back as it was.
+
+Each person has a place in each issue (a page, per device, with the same "another device moved on" refusal as books) and can mark an issue read or unread. The routes are under `/api/comics`.
+
+For each page the server can work out where its panels are, so a reader can show one panel at a time. It does this once, with image analysis and no
+model, and keeps the result in its database. The cover (page 0) is always shown whole, and so is a page with no clear panels or one the server is not sure about;
+a wrong split is worse than none. A reader asks for an issue's panels (`GET /api/comics/issues/{id}/panels`): the issue goes to the front of the queue and the
+answer says which pages are still pending. With `all` the server also goes through the whole library in the background on one low-priority thread, starting two
+minutes after it starts and pausing while a library scan runs; on a first pass over a large library this takes hours (a full-size page takes roughly 0.2 to
+0.35 seconds of one core on a desktop CPU, so 60,000 pages is four to five hours; a library on a network mount may take longer). The results are kept across
+restarts. Set `UNISON_COMIC_PANELS=open` to work only on issues someone opens, or `off` to turn the feature off. Detection is a first version: on clean layouts
+with white gutters it is usually right, while panels that touch, dark pages with black gutters and advertisement pages are often shown whole or coarser than the page.
+
+A series reads left to right unless its files say otherwise (`Manga` in `ComicInfo.xml`). Anyone signed in can set the direction of a series by hand, and the choice is kept once for the whole household and survives scans; setting it to empty follows the files again. Reading a comic counts as reading time in the statistics: the web client posts its sessions to `POST /api/me/sessions` with the work `comic:<issue>`, and the server keeps them as `comic:<series>:<issue>` (a session for a comic that is unknown or hidden, or sent while comics are off, is dropped). The per-book lists of the statistics group them by series, under the series name with no author, and the finished-book count stays books only. "Reset progress" for a person removes their comic places with the rest.
 
 ### The first sign-in
 
@@ -270,7 +324,7 @@ forever, so installed libraries carry over.
 ## Server design
 
 **Scanner.** Walks the audiobook root (`Author/Title/`, tracks ordered numerically, durations and
-chapters from ffprobe) and the ebooks: a Calibre library through `metadata.db` (books, authors, formats, covers), or, when the folder has no `metadata.db`, every EPUB under it through its own OPF metadata and cover. The two are never mixed. In the second case an EPUB is opened again only when its size or modification time changes, and covers are written to the data folder. An audiobook that has no cover of its own is given one at the next scan, from the first of three sources: a `cover` or `folder` picture (jpg or png, any letter case) in its folder; any other jpg, jpeg, png or webp there (a name containing `cover`, `folder` or `front` first, otherwise the largest); the picture embedded in its first audio file, taken out with ffmpeg and kept under `audio-covers` in the data folder. The audiobook folder itself is never written to. An ebook's cover and one an admin chose still come first.
+chapters from ffprobe) and the ebooks: a Calibre library through `metadata.db` (books, authors, formats, covers), or, when the folder has no `metadata.db`, every EPUB under it through its own OPF metadata and cover. The two are never mixed. In the second case an EPUB is opened again only when its size or modification time changes, and covers are written to the data folder. Every audiobook is looked at on the next scan for a picture of its own, from the first of three sources, and a book that has no cover otherwise uses it as its cover: a `cover` or `folder` picture (jpg or png, any letter case) in its folder; any other jpg, jpeg, png or webp there (a name containing `cover`, `folder` or `front` first, otherwise the largest); the picture embedded in its first audio file, taken out with ffmpeg and kept under `audio-covers` in the data folder. The audiobook folder itself is never written to. An ebook's cover and one an admin chose still come first as the book's cover. The audiobook's own picture is looked for in the same three places for every audiobook, also when the book has an ebook, and is kept separately: `GET /api/works/{id}/cover?kind=audio` serves it (404 when there is none) and the work's `audioCover` says whether it exists. Apps use it where the audiobook is played.
 Pairs an audiobook with an ebook through `BookIdentity`: conservative title aliases, full authors,
 and known series/volume metadata. Persistence keys and work IDs are unchanged by these comparison
 rules. Each title becomes a *work* with zero or one ebook and zero or one audiobook; the
@@ -344,6 +398,7 @@ on the web client's Account page (`GET /api/users/audit`). Not yet: a second fac
 | `GET /api/users/audit` | admin: recent sign-ins, failures, lockouts and account changes |
 | `GET /api/me`, `DELETE /api/me/tokens/{prefix}`, `POST /api/me/password` | who I am and my devices; sign a device out; change my password (the body carries `current` and `password`; a wrong `current` is 403, a missing one 400, repeated wrong tries 429) |
 | `GET /api/me/shelf`, `PUT /api/me/shelf/{work}` (state, finishedAt), `DELETE /api/me/shelf/{work}` | my shelf: reading, queued or finished with its date |
+| `GET /api/me/continue` | what to offer on Home: `{"items": [...], "times": [...]}`, up to three, newest `updated` first. Each item has `kind` (`reading`, `listening`, `both` or `comic`), `updated` (ms), `cover` (a path to the picture to show), and `book` (work, title, author, series, sequence, hasEbook, hasAudio, audioCover, sync, passage, passages, audio, duration, percent, readAt, listenAt) or, for a comic, `comic` (the same object as `item` of `/api/comics/continue`). The reading item is the unfinished book most recently read, the listening item the one most recently listened to (a book's last place and its recorded sessions both count). One book that is both is a single `both` item, and so is a book with a place in both formats when no other book holds the second card. Finished books and books not yet begun are left out; with comics off there is no comic item. `times` lists every begun, unfinished book with its `work`, `readAt` and `listenAt` as the pick used them, whether or not it won a card |
 | `GET /api/me/series` | each series I have finished or started a book in: total, finished, for the book after the last finished one in series order: `current` if it is started, otherwise `next` (nothing advances past an unfinished book; neither once the last book is reached) and when I last finished one, newest first |
 | `GET /api/me/collections`, `POST /api/me/collections` (name), `PUT /api/me/collections/{id}` (name), `DELETE /api/me/collections/{id}` | my lists: Want to read first (`kind` "want", always there, cannot be renamed or removed), then the collections I made (`kind` "list") by name, each with its works' ids, newest added first. Names are one to sixty characters and unique per person whatever the case |
 | `PUT/DELETE /api/me/collections/{id}/works/{work}` | put a work in a list or take it out; `{id}` is a collection's number or `want`. Putting a work on the shelf (`PUT /api/me/shelf/{work}`, any state) takes it off Want to read |
@@ -359,8 +414,18 @@ on the web client's Account page (`GET /api/users/audit`). Not yet: a second fac
 | `GET /api/me/stats`, `GET /api/me/year`, `GET /api/me/year/{yyyy}` with `X-Timezone: <IANA zone>` | days and hours are counted in the asker's time zone (the server's own when the header is absent or unknown) |
 | `GET /api/me/year`, `GET /api/me/year/{yyyy}` | the year in review (this year, or the one asked for): totals, days active, longest streak, biggest day, favourite hour, most-read author, months, every day of the year, top books, books finished that year, the years with anything, and the active days of every year for the heat-maps |
 | `GET /api/me/marks` | everything I marked, by work (id, title, author, sentence count, marks in reading order), the most recently marked book first; the web's Highlights page |
-| `POST /api/me/sessions`, `GET /api/me/stats` | listening and reading sessions from the app (batches; under three seconds, over 24 hours or ending more than 10 minutes after the server's clock dropped; a resend is stored once), and the numbers made from them: today/week/month/year/all totals, streak and longest streak, days with books, finished count, 365 days, hours of day, top books |
+| `POST /api/me/sessions`, `GET /api/me/stats` | listening and reading sessions from the app, comics included as `work: "comic:<issue>"` (batches; under three seconds, over 24 hours or ending more than 10 minutes after the server's clock dropped; a resend is stored once), and the numbers made from them: today/week/month/year/all totals, streak and longest streak, days with books, finished count, 365 days, hours of day, top books |
 | `POST /api/scan` | admin: read the libraries again (audited) |
+| `GET /api/comics` | `{enabled, series}`: with no comics folder `{"enabled":false,"series":[]}`; else each series with its year, publisher, direction, issue count, my read and in-progress counts and the issue to draw as its cover |
+| `GET /api/comics/series/{id}`, `GET /api/comics/issues/{id}` | a series with its issues in reading order (group, number, title, pages, status, my page and whether I finished it); an issue with its series' direction, the previous and next issue and my place |
+| `GET /api/comics/issues/{id}/pages/{n}`, `GET /api/comics/issues/{id}/cover` | page `n` (from 0) as the archive stores it, with a strong ETag and `private, max-age=86400`; a JPEG cover at most 480 px wide made from the first page (the page itself when it cannot be decoded, such as an AVIF). Both may be fetched with the web cookie |
+| `GET /api/comics/issues/{id}/download` | the whole issue as one zip (`application/zip`, `Content-Disposition: attachment`, `private, no-store`) for keeping it offline: the pages and nothing else (with `?panels=1` and panels enabled, also a last entry `panels.json`, the same JSON as the panels route, worked out first for any page that lacks it, so the first such download of an issue is slower and has its own ETag), stored without compression, one entry per page in reading order and named by page number with the extension of the image's type (`0000.jpg`, `0001.webp`, ...), so entry N is page `N` of the route above, whatever the archive's own container or entry order. Sent as it is made, one page at a time; the ETag is built from the file's size and time. Needs the sign-in token (the web cookie is not accepted); 404 for an unknown, hidden or unreadable issue. Issue rows in the series and issue answers carry `size`, the archive file's size in bytes, which is about what the download takes |
+| `GET /api/comics/issues/{id}/panels` | the panels of every page of an issue: `{issue, version, stamp, enabled, complete, pages}`, `pages` has one entry per page in order: `{page, state, width, height, confidence, panels, rtl, note}`. `state` is `ready` (`panels` holds rectangles), `none` (show the page whole; `note` says why, for example `cover`, `splash`, `unsure`) or `pending` (not worked out yet; the other fields are empty). A rectangle is `[x, y, w, h]` as fractions (0 to 1) of the page, listed left to right; `rtl` holds the indices of `panels` in right-to-left reading order, so a left-to-right series walks `panels` as listed and a right-to-left one walks `rtl`. `width` and `height` are the page's pixels. `confidence` is 0 to 1 and is not calibrated. `complete` is true when no page is pending; then the answer carries an ETag and `private, no-cache` (304 on a match), otherwise `private, no-store` and the request also puts the issue first in the queue (`?from=<page>` starts the work at that page and wraps round). A client asks once when it opens an issue, asks again after a few seconds while `complete` is false, and stops asking when `enabled` is false (every page then stays `pending`) and treats every page as whole. `version` and `stamp` change when the detector or the issue's file changes, and the answer is then to be fetched again. 404 for an unknown, hidden or unreadable issue |
+| `GET /api/comics/panels` | `{enabled, mode, version, pages, done, running}`: the setting (`all`, `open`, `off`), the number of pages in ready issues, how many of them have panels worked out, and whether the worker is busy on an issue |
+| `PUT /api/comics/series/{id}/direction` | body `{"direction":"ltr"}`, `"rtl"` or `""` (follow the files); any signed-in person; 400 for another value, 404 for a series with no visible issue. Answers the series row as `GET /api/comics` lists it, with the direction now in effect (also what the series and issue routes report) |
+| `GET /api/comics/continue` | what to offer on Home: `{"item": null}` or `{"item": {issue, series, seriesName, numberLabel, title, writers, page, pages, updated}}` (`page` from 0). Going through my places, newest first and over issues that are visible and readable, the first that fits wins: an unfinished place past the first page gives that issue and page; a finished place gives the next readable issue of its series when that one is not finished (at its own page, 0 when it has none) |
+| `GET/PUT /api/comics/issues/{id}/position` | my place (page, device name): `{page, device, name}`; PUT with `?base=` answers 409 with the newer place when another device saved since, and the last page marks the issue read |
+| `PUT/DELETE /api/comics/issues/{id}/read` | mark the issue read or unread for me |
 | `GET /api/pairing` | admin: audiobooks waiting for an ebook (with same-author ebook suggestions), ebooks without audio, audio-only marks |
 | `PUT /api/works/{id}/pair` (ebookWork), `DELETE /api/works/{id}/pair` | admin: pair an audiobook with an ebook by title and author keys (kept across rescans), or remove the manual pairing |
 | `PUT/DELETE /api/works/{id}/audio-only` | admin: mark an audiobook as having no ebook to wait for (ready as it is), or clear the mark |

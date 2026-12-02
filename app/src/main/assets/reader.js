@@ -1,11 +1,14 @@
 import './foliate/view.js'
 let view, info, quietUntil=0, selected=-1, userUntil=0, appearance={}, styleTimer, turning=false, highlightActive=false
 let preview=null, deferredGo=null, deferredStyle=null
+// A size change (a rotation): while resizing, no relocation counts as the reader's own move (see beginResize).
+let resizing=false, heldAnchor=-1, resizeKeep=null, resizeFollow=false, resizeAt=0, resizeStarted=0, resizeSeen=false, resizeRun=null, stableAnchor=-1, lastResize=null
 const painted=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
 // Smooth following uses Foliate's scrolled flow, which must reproduce the paged layout exactly:
 // the same column width (so every line breaks in the same place), the same left edge, and the
 // same top spacing. The paged column width is read from the layout itself, not estimated.
 let paged=null  // {left, width} in viewport CSS px, from the paged flow
+let placedKeep=null  // {container,top,keep}: where the last resize put the middle line of the continuous flow (see beginResize)
 let kept=null  // {range,text,y}: the text line at the middle of the screen when the flow switches, landed back in place
 let lastEngage=null  // {before,after}: that line before and after the switch (test support)
 // Foliate re-anchors the view whenever the chapter document or its container resizes, fonts finish
@@ -135,6 +138,8 @@ function publishLocation(detail,select){
     if(!detail)return
     marginals(detail)
     if(info?.cacheOnly)return
+    // The first sentence of every page as it settles, outside a resize: what a resize is measured against (see beginResize).
+    if(!resizing&&!preview)try{const a=anchorOf(detail);if(a>=0)stableAnchor=a}catch(e){}
     if(view?.renderer?.getAttribute('flow')==='scrolled')alignScrolled()
     else if(detail.range)pagedGeometry(detail)
     ReaderBridge.location(detail.tocItem?.label||'',detail.fraction||0)
@@ -143,7 +148,7 @@ function publishLocation(detail,select){
     const range=detail.range,doc=range.startContainer.ownerDocument
     const index=view.renderer.getContents().find(c=>c.doc===doc)?.index
     const item=mapDocument(doc,index).ranges.find(r=>r.range.compareBoundaryPoints(Range.START_TO_END,range)>0)
-    if(item){selected=item.id;ReaderBridge.select(item.id)}
+    if(item){selected=item.id;heldAnchor=-1;ReaderBridge.select(item.id)}
 }
 // This runs only in the noninteractive sibling WebView. It never moves the live
 // reader or publishes selections. Native capture acknowledges each painted page.
@@ -303,6 +308,7 @@ async function exitScroll(direction){
 }
 window.readerPreview=(direction,token,target=null,exit=false)=>{
     if(preview||turning){ReaderBridge.previewReady(token,false);return}
+    endResize()
     clearTimeout(styleTimer)
     const tx={token,cfi:view.lastLocation.cfi,selected,highlight:highlightActive,changed:false,target}
     preview=tx;turning=true;window.readerClear()
@@ -349,11 +355,21 @@ function mapDocument(doc,index){
     const walker=doc.createTreeWalker(doc.body,NodeFilter.SHOW_TEXT,{acceptNode:n=>n.parentElement.closest('script,style')?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT})
     while(walker.nextNode()){const node=walker.currentNode;for(let i=0;i<node.length;i++){const char=node.data[i];if(/\s/.test(char)){if(space)continue;text+=' ';space=true}else{text+=char;space=false}nodes.push(node);offsets.push(i)}}
     const passages=info.kindle?info.passages:info.passages.filter(p=>p.section===index),ranges=[];let cursor=0
-    for(const p of passages){const query=normalized(p.text);let start=text.indexOf(query,cursor);if(start<0)start=text.indexOf(query);if(start<0)continue;const end=start+query.length-1;const range=doc.createRange();range.setStart(nodes[start],offsets[start]);range.setEnd(nodes[end],offsets[end]+1);ranges.push({id:p.id,range,start,end});cursor=end+1}
+    // Words that meet with no space between their text nodes (lines cut by a <br>, say) read as one word in `text`; a sentence that
+    // does not match as written is matched again with every space left out, which finds it whatever the markup put between its words.
+    const compact=[],back=[];for(let i=0;i<text.length;i++)if(text[i]!==' '){back.push(i);compact.push(text[i])}
+    const squeezed=compact.join(''),before=[0];for(let i=0,n=0;i<text.length;i++){if(text[i]!==' ')n++;before.push(n)}
+    const find=(query,from)=>{
+        let start=text.indexOf(query,from);if(start>=0)return[start,start+query.length-1]
+        const bare=query.replace(/ /g,'');if(!bare)return null
+        const c=squeezed.indexOf(bare,before[Math.min(from,text.length)]);return c<0?null:[back[c],back[c+bare.length-1]]
+    }
+    for(const p of passages){const query=normalized(p.text);const found=find(query,cursor)||find(query,0);if(!found)continue;const [start,end]=found;const range=doc.createRange();range.setStart(nodes[start],offsets[start]);range.setEnd(nodes[end],offsets[end]+1);ranges.push({id:p.id,range,start,end});cursor=end+1}
     const map={ranges,nodes,offsets,text};maps.set(doc,map);return map
 }
 function mark(doc,range){if(doc.defaultView.CSS?.highlights)doc.defaultView.CSS.highlights.set('narration',new doc.defaultView.Highlight(range))}
-window.readerGo=async (id,highlight=true)=>{
+window.readerGo=async (id,highlight=true,own=true)=>{
+    if(own)heldAnchor=-1 // the app's own move (follow, a search result, Go there) releases the anchor a resize holds
     if(preview){deferredGo=[id,highlight];return}
     highlightActive=highlight;selected=id;const p=info?.passages[id];if(!p||!view)return;quietUntil=Date.now()+1200
     if(highlight)window.readerClearSelection()
@@ -395,6 +411,7 @@ window.readerGo=async (id,highlight=true)=>{
 }
 window.readerStep=async (direction,exit=false)=>{
     if(turning){ReaderBridge.turned();return}
+    endResize()
     turning=true;quietUntil=0;userUntil=Date.now()+5000;window.readerClear();highlightActive=false
     try{let done=false
         if(exit){done=(await exitScroll(direction))!==null;clearTimeout(styleTimer)}
@@ -403,18 +420,39 @@ window.readerStep=async (direction,exit=false)=>{
     finally{turning=false;ReaderBridge.turned()}
 }
 // First and last sentence ids on the visible page, as a JSON pair; -1 when unknown.
-window.readerVisible=()=>{try{
-    const d=view?.lastLocation;if(!d?.range)return '[-1,-1]'
+// The page's own notion of its first sentence (the first whose end is after the page's start, so one that straddles in from the
+// previous page counts) and its last: the rule publishLocation reports a page by. Null when unknown.
+function visibleIds(d=view?.lastLocation){
+    if(!d?.range)return null
     const doc=d.range.startContainer.ownerDocument
     const index=view.renderer.getContents().find(c=>c.doc===doc)?.index
     const ranges=mapDocument(doc,index).ranges
     // compareBoundaryPoints(START_TO_END): this.end vs page.start; (END_TO_START): this.start vs page.end.
     const at=ranges.findIndex(r=>r.range.compareBoundaryPoints(Range.START_TO_END,d.range)>0)
-    if(at<0)return '[-1,-1]'
+    if(at<0)return null
     let last=at
     for(let i=at+1;i<ranges.length;i++){if(ranges[i].range.compareBoundaryPoints(Range.END_TO_START,d.range)<0)last=i;else break}
-    return JSON.stringify([ranges[at].id??-1,ranges[last].id??-1])
-}catch(e){return '[-1,-1]'}}
+    return [ranges[at].id??-1,ranges[last].id??-1]
+}
+// What a resize holds the page by: the first sentence that STARTS on the page (its start at or after the page's start and before its end),
+// else (one very long sentence) the straddling first one. -1 when unknown.
+function anchorOf(d=view?.lastLocation){
+    if(!d?.range)return -1
+    const doc=d.range.startContainer.ownerDocument
+    const index=view.renderer.getContents().find(c=>c.doc===doc)?.index
+    const item=mapDocument(doc,index).ranges.find(r=>r.range.compareBoundaryPoints(Range.START_TO_START,d.range)>=0&&r.range.compareBoundaryPoints(Range.END_TO_START,d.range)<0)
+    if(item)return item.id
+    const v=visibleIds(d);return v?v[0]:-1
+}
+// Whether the sentence's start lies on the page showing.
+function startsOnPage(id,d=view?.lastLocation){
+    if(!d?.range)return false
+    const doc=d.range.startContainer.ownerDocument
+    const index=view.renderer.getContents().find(c=>c.doc===doc)?.index
+    const item=mapDocument(doc,index).ranges.find(r=>r.id===id)
+    return !!item&&item.range.compareBoundaryPoints(Range.START_TO_START,d.range)>=0&&item.range.compareBoundaryPoints(Range.END_TO_START,d.range)<0
+}
+window.readerVisible=()=>{try{return JSON.stringify(visibleIds()||[-1,-1])}catch(e){return '[-1,-1]'}}
 window.readerClear=()=>{for(const {doc} of view?.renderer?.getContents()||[])doc.defaultView.CSS?.highlights?.delete('narration')}
 // The reader's own highlights: sentence ids marked by the person, drawn under the narration highlight.
 let markIds=[]
@@ -451,7 +489,7 @@ window.readerSelectionSpan=()=>{
 window.readerClearSelection=()=>{for(const {doc} of view?.renderer?.getContents()||[])try{doc.getSelection()?.removeAllRanges()}catch(e){}}
 const flattenToc=(items,depth=0)=>(items||[]).flatMap(item=>[{...item,label:'  '.repeat(depth)+item.label},...flattenToc(item.subitems,depth+1)])
 window.readerToc=()=>JSON.stringify(flattenToc(view.book.toc).map(item=>item.label))
-window.readerTocGo=async index=>{quietUntil=0;userUntil=Date.now()+15000;await view.goTo(flattenToc(view.book.toc)[index].href)}
+window.readerTocGo=async index=>{endResize();quietUntil=0;userUntil=Date.now()+15000;await view.goTo(flattenToc(view.book.toc)[index].href)}
 window.readerStyle=style=>{
     if(preview){deferredStyle=style;return}
     applyStyle(style)
@@ -477,7 +515,7 @@ function applyStyle(style){
     if(view.lastLocation)marginals(view.lastLocation)
     // Paged flow pads the view by the gap fraction g; scrolled flow pads the document by
     // -g/(g-1) of the width instead, so give it g/(1+g) to land on the same side margin.
-    renderer.setAttribute('gap',`${Math.min(40,200*style.margin/Math.max(200,innerWidth))}%`)
+    renderer.setAttribute('gap',gapFor(style))
     if(style.scroll)setTimeout(alignScrolled,150)
     renderer.removeAttribute('animated')
     renderer.setStyles(`
@@ -502,8 +540,111 @@ function applyStyle(style){
         if(entering){const before=kept&&{text:kept.text,y:kept.y};landKept();const after=centerLine();lastEngage={before,after:after&&{text:after.text,y:after.y}}}
     }
     clearTimeout(styleTimer)
-    if(selected>=0)styleTimer=setTimeout(()=>window.readerGo(selected,highlightActive),180)
+    if(selected>=0)styleTimer=setTimeout(()=>window.readerGo(selected,highlightActive,false),180)
 }
+// The side margin as a share of the page, which depends on the page's width: laid again whenever that changes.
+const gapFor=style=>`${Math.min(40,200*style.margin/Math.max(200,innerWidth))}%`
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
+// ---- A change of the window's size (a rotation) ----
+// The page stays; foliate lays the chapter out again for the new width and re-anchors to what it last showed. What the app owes
+// the reader: the same sentence at the page's start (or on the page), and no place written because of it. The sentence is
+// noted before the size changes (the app calls readerWillResize from onConfigurationChanged, and the last settled page's first
+// sentence, stableAnchor, is the fallback if the window resizes first), and checked once the layout has been quiet for a while.
+// Until then no relocation is the reader's own move, however recent the last touch (see the relocate listener).
+function beginResize(){
+    resizeAt=Date.now()
+    if(resizing)return
+    resizing=true;resizeStarted=Date.now();resizeSeen=false;userUntil=0
+    if(heldAnchor<0)heldAnchor=stableAnchor;resizeKeep=null;resizeFollow=false
+    try{
+        // The continuous flow has no pages: note the text line at the middle of the screen and where on the screen it is.
+        if(view?.renderer?.getAttribute('flow')==='scrolled'){
+            const c=view.renderer.getContents()[0],sc=c&&scrollContainer(c.doc),was=placedKeep
+            // Turned again with the text where the last resize put it: the same line goes back to the same share of the height. Noting
+            // the middle line afresh would pick the line there, which is one line off after every change of shape (and the text would
+            // creep a line on the first round trip).
+            if(sc&&was&&was.container===sc&&was.keep.range.startContainer.isConnected&&Math.abs(sc.scrollTop-was.top)<=3)resizeKeep=was.keep
+            else{
+                const line=centerLine()
+                if(line&&c){const vw=sc.getBoundingClientRect();resizeKeep={range:line.range,frac:(line.y-vw.top)/Math.max(1,vw.height)}}
+            }
+        }
+    }catch(e){}
+    resizeRun=resizeRun||settleResize()
+}
+// A turn or a jump of the reader's own while a resize is still settling takes over: nothing is put back, and it counts as theirs.
+function endResize(){heldAnchor=-1;if(resizing){resizing=false;resizeKeep=null}}
+// Goes to a sentence without highlighting it or touching the narration: the page that holds its start.
+async function revealQuiet(id){
+    const p=info.passages[id];if(!p)return
+    let index=p.section
+    if(info.kindle){for(let i=0;i<view.book.sections.length;i++){const doc=await view.book.sections[i].createDocument();if(mapDocument(doc,i).ranges.some(r=>r.id===id)){index=i;break}}}
+    quietUntil=Date.now()+1200
+    await view.renderer.goTo({index,anchor:doc=>{const item=mapDocument(doc,index).ranges.find(r=>r.id===id);return item?item.range:doc.body}})
+}
+// The continuous flow lays its column out from the paged flow's geometry, which is measured on a paged layout: show the paged
+// flow once at the new size, so the geometry is for it, then return to the continuous flow and put the noted line back at the
+// same share of the screen's height.
+async function resizeScrolled(){
+    const keep=resizeKeep,style=appearance
+    allowAnchor=true
+    try{
+        applyStyle(Object.assign({},style,{scroll:false}));clearTimeout(styleTimer)
+        await painted();await painted()
+        applyStyle(style);clearTimeout(styleTimer)
+        await painted();await painted()
+        const c=view.renderer.getContents()[0]
+        if(keep&&c){
+            const container=scrollContainer(c.doc),fr=c.doc.defaultView.frameElement.getBoundingClientRect(),vw=container.getBoundingClientRect()
+            const rect=[...keep.range.getClientRects()].find(x=>x.height>0)
+            if(rect)moveBy(container,fr.top+rect.top-(vw.top+vw.height*keep.frac),false,'resize')
+            await painted()
+            placedKeep={container,top:container.scrollTop,keep}
+        }
+    }finally{allowAnchor=false}
+}
+async function settleResize(){
+    try{
+        // Quiet: the window has stopped changing size and foliate has stopped relocating. Half a second is waited for the size to
+        // arrive at all (a call from the app with no change ends there); once it is changing, 300 ms of quiet is enough.
+        while(resizing&&Date.now()-resizeStarted<5000&&Date.now()-resizeAt<(resizeSeen?300:500))await sleep(100)
+        while(resizing&&(preview||turning)&&Date.now()-resizeStarted<7000)await sleep(100)
+        if(!resizing||!view?.renderer)return
+        await painted()
+        const before=heldAnchor,keep=resizeKeep
+        if(view.renderer.getAttribute('flow')==='scrolled'){if(keep)await resizeScrolled()}
+        else if(resizeFollow&&highlightActive&&selected>=0){
+            // Narration followed: its sentence stays in view, by the follow's own move.
+            const v=visibleIds();if(!v||selected<v[0]||selected>v[1])await window.readerGo(selected,true,false)
+        }else if(before>=0){
+            // Foliate re-anchored to where the old page began. The held anchor (a sentence that STARTS on the page the reader
+            // left, kept across resizes until their own move) is left if its start is on the page now; else the page that holds its
+            // start is shown. It starts on its page, so asking foliate for it cannot turn back a page.
+            if(!startsOnPage(before))await revealQuiet(before)
+        }
+        await painted()
+        const after=visibleIds()
+        lastResize={before,after:after&&after[0],anchorOnPage:before>=0&&startsOnPage(before),flow:view.renderer.getAttribute('flow'),w:innerWidth,h:innerHeight}
+        // Foliate may report one more relocation after the last move; it is still not the reader's.
+        await sleep(400)
+    }catch(e){ReaderBridge.error('Resize: '+e)}
+    finally{
+        resizeRun=null
+        if(resizing){resizing=false;quietUntil=Math.max(quietUntil,Date.now()+400);userUntil=0}
+    }
+}
+// [following]: narration is being followed, so its sentence (not the old first one) is what is kept in view.
+window.readerWillResize=following=>{if(info?.cacheOnly||!info||!view)return;beginResize();resizeFollow=!!following}
+// What the last resize found (test support): the sentence noted before, the first one after, the flow and the size.
+window.readerLastResize=()=>JSON.stringify(lastResize)
+window.addEventListener('resize',()=>{
+    try{
+        // The page's width changed, so the side margin (a share of it) is worked out again; the cache renderer also paints its next pages afresh.
+        if(view?.renderer&&appearance?.margin!==undefined)view.renderer.setAttribute('gap',gapFor(appearance))
+        if(info?.cacheOnly){cacheStyleKey='';return}
+        if(info&&view){beginResize();resizeSeen=true}
+    }catch(e){}
+})
 try{
     info=await (await fetch('/book-info')).json();view=document.createElement('foliate-view');document.body.append(view)
     view.addEventListener('load',({detail:{doc,index}})=>{
@@ -530,15 +671,17 @@ try{
     })
     view.addEventListener('relocate',({detail})=>{
         if(preview)return
-        publishLocation(detail,Date.now()>=quietUntil&&Date.now()<=userUntil)
+        // A relocation while the size is changing is foliate settling the layout, never the reader's own move, even inside a touch's window.
+        if(resizing)resizeAt=Date.now()
+        publishLocation(detail,!resizing&&Date.now()>=quietUntil&&Date.now()<=userUntil)
     })
     await view.open('/book.epub')
     window.readerStyle(info.style)
     if(info.cacheOnly)await view.renderer.goTo({index:0,anchor:0})
     else{
-        await window.readerGo(info.selected,info.highlightActive)
+        await window.readerGo(info.selected,info.highlightActive,false)
         for(const {doc} of view.renderer.getContents())await doc.fonts.ready
-        await window.readerGo(info.selected,info.highlightActive)
+        await window.readerGo(info.selected,info.highlightActive,false)
     }
     ReaderBridge.ready()
 }catch(e){document.body.textContent='Unable to render this book: '+e.message;ReaderBridge.error(String(e))}

@@ -64,11 +64,10 @@ class Scanner(
         // that is down, not books that were removed: nothing is changed until it answers again.
         // An admin can accept an empty library as meant (never an unreadable one); the acceptance ends
         // the first time the library lists something again.
-        fun check(name: String, readable: Boolean, count: Int, known: Int): Boolean {
-            if (readable && count > 0) { if (catalog.acceptedEmpty(name)) catalog.setAcceptedEmpty(name, false); return true }
-            if (readable && (known == 0 || catalog.acceptedEmpty(name))) return true
-            if (!readable) unreadable += name else emptied += name
-            return false
+        fun check(name: String, readable: Boolean, count: Int, known: Int): Boolean = when (guard(catalog, name, readable, count, known)) {
+            Guard.OK -> true
+            Guard.UNREADABLE -> { unreadable += name; false }
+            Guard.EMPTY -> { emptied += name; false }
         }
         unreadable = emptyList(); emptied = emptyList(); partial = null
         val ebooksOk = check("ebook", ebooksReadable, ebooks.size, catalog.countWithEbook())
@@ -104,14 +103,15 @@ class Scanner(
                 else workForKeys(a.title, a.author, titleCandidates(a.title, authorK).first(), authorK, seen)
             val files = audioFiles(a.dir)
             val stamp = files.fold(0L) { acc, f -> acc * 31 + f.lastModified() + f.length() }
-            if (catalog.stamps(id)?.second != stamp) {
+            val audioChanged = catalog.stamps(id)?.second != stamp
+            if (audioChanged) {
                 val probed = prober?.invoke(files) ?: probe(files)
                 catalog.setAudio(id, a.dir.path, stamp, probed.narrator, probed.tracks, probed.chapters, null)
                 catalog.setMeta(id, 1, probed.meta)
                 catalog.setMeta(id, 0, folderMeta(a.title))
                 changed++
             }
-            audioCover(id, a.dir, files, stamp)
+            audioCover(id, a.dir, files, stamp, audioChanged)
             // Audiobookshelf's sidecar, when it keeps one beside the files, is the best audio-side source.
             val sidecar = File(a.dir, "metadata.json")
             if (sidecar.isFile && (sidecar.lastModified() != sidecarSeen[id] || metaRefresh)) {
@@ -125,7 +125,7 @@ class Scanner(
         // that was only partly read, not that many books removed: nothing is hidden until an admin accepts it.
         val ids = catalog.allIds()
         val vanishing = ids.count { it !in seen && catalog.missingSince(it) == null }
-        if (vanishing >= PARTIAL_MIN && vanishing * 4 > presentBefore) {
+        if (holdBack(vanishing, presentBefore)) {
             if (catalog.acceptedEmpty(PARTIAL)) catalog.setAcceptedEmpty(PARTIAL, false)
             else {
                 partial = "$vanishing of the $presentBefore books the server knows were not found at the last check. Nothing was hidden."
@@ -144,19 +144,24 @@ class Scanner(
     }
 
     /**
-     * Gives a work that has no cover one from its audiobook, in this order: cover/folder .jpg/.png (any case), another
-     * picture in the folder (a name with cover, folder or front first, else the largest), then art embedded in the
-     * first audio file, extracted into the data folder. A work that already has a cover file (its ebook's, or an
-     * earlier find) is left alone. The folder listing is cheap and repeats on every pass while a book has no cover,
-     * so a picture added later is noticed; ffmpeg runs once per audio stamp (`cover_checked`).
-     * A new cover moves the work's `updated` and turns its `cover` flag on, which is what clients read.
+     * Looks for the audiobook's own picture for every work with audio, in this order: cover/folder .jpg/.png (any case),
+     * another picture in the folder (a name with cover, folder or front first, else the largest), then art embedded in the
+     * first audio file, extracted into the data folder. It is kept as the work's audio cover (`audio_cover_path`), whether
+     * or not the work has another cover; a work with no cover file of its own also takes it as its main cover, as before.
+     * A work that has its audio picture is not listed again until its audio changes; one without it is listed on every
+     * pass, so a picture added later is noticed. ffmpeg runs once per audio stamp (`cover_checked`).
+     * A new picture moves the work's `updated`, which is what clients read.
      */
-    private fun audioCover(id: String, dir: File, files: List<File>, stamp: Long) {
-        if (catalog.libraryCover(id)?.let { File(it).isFile } == true) return
-        val picture = folderPicture(dir)
-        if (picture != null) { catalog.setCover(id, picture.path); return }
-        if (files.isEmpty() || catalog.coverChecked(id) == stamp) return
+    private fun audioCover(id: String, dir: File, files: List<File>, stamp: Long, audioChanged: Boolean) {
+        fun mainFrom(path: String) { if (catalog.libraryCover(id)?.let { File(it).isFile } != true) catalog.setCover(id, path) }
         val target = File(config.data, "audio-covers/${sha(dir.path)}.jpg")
+        val known = catalog.audioCoverPath(id)?.takeIf { File(it).isFile }
+        if (known != null && !audioChanged) { mainFrom(known); return }
+        val picture = folderPicture(dir)
+        if (picture != null) { catalog.setAudioCover(id, picture.path); mainFrom(picture.path); return }
+        // An earlier release gave an audio-only work the art taken out of its first file as its cover: that is its audio picture.
+        if (target.isFile && catalog.libraryCover(id) == target.path) { catalog.setAudioCover(id, target.path); return }
+        if (files.isEmpty() || catalog.coverChecked(id) == stamp) { if (known != null) mainFrom(known); return }
         val found = try {
             target.parentFile.mkdirs()
             val ok = (artExtractor ?: ::ffmpegArt)(files.first(), target) && isPicture(target)
@@ -168,7 +173,7 @@ class Scanner(
             false
         }
         catalog.setCoverChecked(id, stamp)
-        if (found) catalog.setCover(id, target.path)
+        if (found) { catalog.setAudioCover(id, target.path); mainFrom(target.path) }
     }
 
     private val pictureExtensions = setOf("jpg", "jpeg", "png", "webp")
@@ -536,6 +541,22 @@ class Scanner(
         const val MISSING_GRACE_MS = 30L * 24 * 60 * 60 * 1000
         /** The fewest works a pass must lose, and more than a quarter of those visible, before it is held back as a partly read library. */
         private const val PARTIAL_MIN = 5
+
+        enum class Guard { OK, UNREADABLE, EMPTY }
+
+        /**
+         * The guard every library pass starts with, shared by the books and the comics: a library that is readable and lists something
+         * is fine (and ends an admin's acceptance of emptiness); one that is readable and empty is fine when nothing is known from it
+         * or an admin accepted it; anything else is a mount that is down, not a library that was emptied.
+         */
+        fun guard(catalog: Catalog, name: String, readable: Boolean, count: Int, known: Int): Guard {
+            if (readable && count > 0) { if (catalog.acceptedEmpty(name)) catalog.setAcceptedEmpty(name, false); return Guard.OK }
+            if (readable && (known == 0 || catalog.acceptedEmpty(name))) return Guard.OK
+            return if (!readable) Guard.UNREADABLE else Guard.EMPTY
+        }
+
+        /** A pass that would hide at least five items and more than a quarter of those visible is a partly read library, not that many removals. */
+        fun holdBack(vanishing: Int, present: Int) = vanishing >= PARTIAL_MIN && vanishing * 4 > present
         /** The name an admin's acceptance of such a pass is stored under (beside "ebook" and "audiobook" in accepted_empty). */
         const val PARTIAL = "partial"
 

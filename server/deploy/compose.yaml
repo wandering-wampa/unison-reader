@@ -16,9 +16,13 @@ services:
       # New requests on the wanted list are posted to this Discord channel webhook; off when empty. The address is a
       # secret: keep it in .env, never in this file.
       - UNISON_WANTED_WEBHOOK=${UNISON_WANTED_WEBHOOK:-}
+      # Comics are off unless .env names a folder: the variable is then /comics (the mount below), otherwise empty.
+      - UNISON_COMICS=${UNISON_COMICS:+/comics}
     volumes:
       - ${UNISON_AUDIOBOOKS:?set UNISON_AUDIOBOOKS in .env to your audiobook folder (see .env.example)}:/audiobooks:ro
       - ${UNISON_EBOOKS:?set UNISON_EBOOKS in .env to your ebook folder (see .env.example)}:/ebooks:ro
+      # Read-only like the other two. With no comics folder this mounts an empty folder that nothing reads.
+      - ${UNISON_COMICS:-./data/no-comics}:/comics:ro
       - ${UNISON_DATA:-./data}:/data
     restart: unless-stopped
     logging:

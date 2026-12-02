@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- For a launcher that reports the widget's size: the cover box's height is set from it, and the strip takes the rest. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools"
+    android:id="@android:id/background" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@drawable/widget_background" android:clipToOutline="true">
+  <LinearLayout android:id="@+id/widget_content" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical">
+    <include android:id="@+id/widget_cover_box" layout="@layout/widget_cover_box" android:layout_width="match_parent" android:layout_height="150dp" />
+    <include layout="@layout/widget_strip" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" />
+  </LinearLayout>
+  <FrameLayout android:id="@+id/widget_empty" android:layout_width="match_parent" android:layout_height="match_parent" android:visibility="gone">
+    <ImageView android:layout_width="56dp" android:layout_height="56dp" android:layout_gravity="center" android:importantForAccessibility="no"
+        android:src="@drawable/ic_unison_monochrome" android:tint="@color/widget_on_surface" tools:ignore="UseAppTint" />
+  </FrameLayout>
+</FrameLayout>

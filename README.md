@@ -16,7 +16,7 @@ I built it for my own household's library and it's shared as it is. The [Status]
 
 ## How it works
 
-You point the server at two folders: a folder of ebooks (a Calibre library, or just EPUB files) and a folder of audiobooks. It reads them and never writes to either. It matches each audiobook to its ebook by title, author and series. The ones it can't match show up in a list, and an admin pairs them by hand.
+You point the server at two folders: a folder of ebooks (a Calibre library, or just EPUB files) and a folder of audiobooks. It reads them and never writes to either. A third folder of comics (CBZ and CBR archives) is optional and is read the same way. It matches each audiobook to its ebook by title, author and series. The ones it can't match show up in a list, and an admin pairs them by hand.
 
 For each pair, the server runs the audio through an English speech model and lines the output up against the book's text, so narration follow is for books in English. That gives a start and end time for nearly every sentence. A thirty-hour audiobook takes about twenty minutes on a six-core laptop processor. Where the model can't place a sentence it leaves it unmatched. There is no guessing from page position or elapsed time.
 
@@ -31,9 +31,29 @@ Your place lives on the server, one per person. Read on the phone, then open the
 
 ## The pieces
 
-- The Android app reads EPUBs in the publisher's layout, plays audiobooks, follows narration and keeps books for offline use. In a car it shows up in Android Auto with your shelf, recent books and series, and it answers "play … on Unison".
-- The web client is the same library, reader and player in a desktop browser. Books can be browsed as ebooks or as audiobooks, by author, series, narrator or genre. The server serves it; there's nothing extra to install.
+- The Android app reads EPUBs in the publisher's layout, plays audiobooks, follows narration and keeps books for offline use. In a car it shows up in Android Auto with your shelf, recent books and series, and it answers "play … on Unison". A home-screen widget shows the whole cover and your progress with back, play or pause and forward buttons. The app turns to landscape on every screen, and a rotation keeps your page, your typing and the playback. Its bottom bar has Home, eBooks, Audiobooks and Comics, with Journal as an icon at the top. Home offers up to three cards to pick up where you left off, one each for reading, listening and comics, and My shelf holds what you are in the middle of, with a Finished section that folds. When the server has a comics folder, the app has a Comics section with a reader (zoom, two pages side by side in landscape, right to left, one panel at a time) and can keep issues on the phone to read without a connection. A comic series or a single issue can go on My shelf with the books, and issues of one series that sit there together are gathered into a folder.
+- The web client is the same library, reader and player in a desktop browser, with the same shelf and continue cards and a Comics section with its own reader. Books can be browsed as ebooks or as audiobooks, by author, series, narrator or genre. A card on the shelf has an options button to take it off. The server serves it; there's nothing extra to install.
 - The server is a Kotlin service with a SQLite database, run in Docker. Each person signs in and gets their own shelf, places, bookmarks, highlights and collections. An admin adds people, fixes pairings and corrects a wrong title or cover without touching the files.
+
+<p align="center">
+  <img src="docs/screenshots/phone-comics.png" width="24%" alt="The Comics tab on the phone, showing three series as covers">
+  <img src="docs/screenshots/phone-comic-reader.png" width="24%" alt="The phone's comic reader in panel by panel view, showing one panel of a page">
+  <img src="docs/screenshots/my-shelf-comics.png" width="24%" alt="My shelf on the phone with a comics folder holding three issues, a comic series and books">
+  <img src="docs/screenshots/my-shelf-finished.png" width="24%" alt="My shelf on the phone with the Finished section open, listing three finished books">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/reader-landscape.png" width="60%" alt="The phone's reader turned to landscape, showing a page of a book">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/web-comics.jpg" width="49%" alt="The Comics section of the web client, showing three series as covers">
+  <img src="docs/screenshots/web-comic-reader.jpg" width="49%" alt="The web comic reader showing two pages side by side">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/web-shelf-finished.jpg" width="60%" alt="My shelf on the web with the Finished section open, listing three finished books">
+</p>
 
 Two smaller things. People can ask for books the library doesn't have, and the request is marked as arrived when the book turns up. Reading and listening time is counted per person, with streaks and a one-page review of the year that you can save as a picture.
 
@@ -41,7 +61,7 @@ Two smaller things. People can ask for books the library doesn't have, and the r
   <img src="docs/screenshots/web-year.jpg" width="60%" alt="The year in review on the web">
 </p>
 
-The screenshots come from a demo library of public-domain books (Standard Ebooks editions, two with LibriVox recordings) and a made-up year of reading. `Start-LocalServer.ps1 -Demo` builds the same library, if you want to see narration follow before pointing it at your own books.
+The screenshots come from a demo library of public-domain books (Standard Ebooks editions, two with LibriVox recordings), six public-domain comic issues from the Internet Archive and a made-up year of reading. `Start-LocalServer.ps1 -Demo` builds the same library, if you want to see narration follow before pointing it at your own books.
 
 ## Status
 
@@ -60,6 +80,7 @@ It's in daily use here. For anyone else it's early. Before you spend an evening 
 - Ebooks as EPUB files in a folder, either a Calibre library (the folder with `metadata.db` in it) or any folder of EPUBs.
 - Audiobooks in `Author/Title/` folders, which is how Audiobookshelf lays them out. M4B, MP3 and the other common formats work. Narration follow needs the book to be in English.
 - A machine that runs Docker with the Compose plugin, with both folders mounted read-only. Calibre and Audiobookshelf don't need to be running.
+- Optionally, comics in a folder, as `Series/issue` files or `Publisher/Series/issue` files, mounted read-only like the others and set as `UNISON_COMICS` in `.env`.
 - An Android 15 or later phone for the app, or just a desktop browser.
 
 ## Running the server

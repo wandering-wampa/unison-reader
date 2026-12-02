@@ -117,6 +117,63 @@ class AudioCoverTest {
         assertEquals(own.path, e.catalog.coverPath(e.id()))
     }
 
+    @Test fun `a paired work with an ebook cover and a folder picture keeps both`() = env { e ->
+        e.scanner.scan()
+        val id = e.id()
+        val ebookCover = File(e.root, "ebook.png").also { picture(it, 8) }
+        e.catalog.setCover(id, ebookCover.path) // the ebook's tall cover, as the scanner stores it
+        val before = e.catalog.work(id)!!
+        assertFalse(before.audioCover)
+        Thread.sleep(5)
+        picture(File(e.book, "folder.png"), 16)
+        e.scanner.scan()
+        val work = e.catalog.work(id)!!
+        assertTrue(work.cover)
+        assertTrue(work.audioCover)
+        assertTrue(work.updated > before.updated)
+        assertEquals(ebookCover.path, e.catalog.coverPath(id))
+        assertEquals("folder.png", File(e.catalog.audioCoverPath(id)!!).name)
+        // Nothing is listed or changed again on later passes.
+        val settled = work.updated
+        repeat(2) { e.scanner.scan() }
+        assertEquals(settled, e.catalog.work(id)!!.updated)
+        assertEquals(1, e.extractions)
+    }
+
+    @Test fun `embedded art becomes the audio cover of a work that has an ebook cover`() = env { e ->
+        e.art = { picture(it, format = "jpg"); true }
+        e.scanner.scan()
+        val id = e.id()
+        val own = File(e.root, "own.png").also { picture(it) }
+        e.catalog.setCover(id, own.path)
+        File(e.book, "01.mp3").writeBytes(ByteArray(20))
+        e.scanner.scan()
+        assertEquals(own.path, e.catalog.coverPath(id))
+        assertTrue(File(e.catalog.audioCoverPath(id)!!).path.startsWith(File(e.data, "audio-covers").path))
+        assertTrue(e.catalog.work(id)!!.audioCover)
+    }
+
+    @Test fun `a work with only an audio picture uses it as both covers`() = env { e ->
+        picture(File(e.book, "cover.jpg"), 16, "jpg")
+        e.scanner.scan()
+        val id = e.id()
+        val work = e.catalog.work(id)!!
+        assertTrue(work.cover && work.audioCover)
+        assertEquals(e.catalog.audioCoverPath(id), e.catalog.coverPath(id))
+    }
+
+    @Test fun `a work with no audio picture has no audio cover`() = env { e ->
+        e.scanner.scan()
+        val id = e.id()
+        val own = File(e.root, "own.png").also { picture(it) }
+        e.catalog.setCover(id, own.path)
+        e.scanner.scan()
+        val work = e.catalog.work(id)!!
+        assertTrue(work.cover)
+        assertFalse(work.audioCover)
+        assertNull(e.catalog.audioCoverPath(id))
+    }
+
     @Test fun `ffmpeg picture is taken out of a real file`() {
         val ffmpeg = runCatching { ProcessBuilder("ffmpeg", "-version").redirectErrorStream(true).start().also { it.inputStream.readBytes() }.waitFor(20, TimeUnit.SECONDS) }.getOrDefault(false)
         Assume.assumeTrue("ffmpeg is not installed", ffmpeg)

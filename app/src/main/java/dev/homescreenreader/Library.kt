@@ -62,6 +62,9 @@ class Library(context: Context) :
         files.listFiles { f -> f.name.startsWith(book.id + "-") && f.name.endsWith(".json") && f.name != file.name && f.lastModified() < old }?.forEach { it.delete() }
     }
 
+    /** Drops the parsed copy of a book from memory; the next load reads it again. */
+    fun evict(id: String) { cache.remove(id) }
+
     fun load(id: String): Book? {
         cache[id]?.let {
             return it
@@ -329,6 +332,7 @@ class Library(context: Context) :
                 chapters = from.chapters,
                 narrator = from.narrator,
                 cover = to.cover.ifBlank { from.cover },
+                audioCover = to.audioCover.ifBlank { from.audioCover },
             )
         writableDatabase.beginTransaction()
         try {
@@ -363,6 +367,7 @@ class Library(context: Context) :
                 .put("author", b.author)
                 .put("narrator", b.narrator)
                 .put("cover", b.cover)
+                .put("audioCover", b.audioCover)
                 .put("ebookUri", b.ebookUri)
                 .put("ebookFormat", b.ebookFormat)
                 .put(
@@ -400,12 +405,14 @@ class Library(context: Context) :
                 j.optString("cover"),
                 j.optString("ebookUri"),
                 j.optString("ebookFormat", "epub"),
+                j.optString("audioCover"),
             )
         }
     }
 }
 
 class ReadingState(context: Context) {
+    private val appContext = context.applicationContext
     private val prefs = context.getSharedPreferences("reading-v2", Context.MODE_PRIVATE)
     var active: String
         get() = prefs.getString("active", "").orEmpty()
@@ -556,11 +563,14 @@ class ReadingState(context: Context) {
     fun forgetPersonalState() {
         val ids = prefs.all.keys.filter { it.endsWith(".serverWork") }.map { it.removeSuffix(".serverWork") }
         val e = prefs.edit()
-        e.remove("shelfOwed"); e.remove("marksOwed")
-        for (id in ids) for (k in listOf("passage", "audio", "follow", "finished", "shelved", "marks", "marksSeeded", "pushed", "serverUpdated", "speed", "speedUnsent", "listened")) e.remove("$id.$k")
+        e.remove("shelfOwed"); e.remove("marksOwed"); e.remove("continueAnswer"); e.remove("continueFetchedAt"); e.remove("placePushedAt")
+        for (id in ids) for (k in listOf("passage", "audio", "follow", "finished", "shelved", "marks", "marksSeeded", "pushed", "serverUpdated", "speed", "speedUnsent", "listened", "readAt", "playedAt", "pushedAt")) e.remove("$id.$k")
         e.putString("shelf", JSONArray(shelf().filter { it !in ids }).toString())
         e.remove("sessions"); e.remove("readWpm"); e.remove("arrivalsSeen")
         if (active in ids) e.remove("active")
+        // The comics kept here (places, answers, the Continue offer) are this person's too.
+        Comics.forget(appContext)
+        ComicKeep.cancelAll()
         e.commit()
     }
 
@@ -679,6 +689,10 @@ class ReadingState(context: Context) {
     fun listened(id: String): Long = prefs.getLong("$id.listened", 0)
     fun listened(id: String, at: Long) { prefs.edit().putLong("$id.listened", at).apply() }
 
+    /** When sound last played from this book on this phone (set only where playing starts, not when the book is merely selected or opened in the player): Home's listening time. 0 if never. */
+    fun playedAt(id: String): Long = prefs.getLong("$id.playedAt", 0)
+    fun playedAt(id: String, at: Long) { prefs.edit().putLong("$id.playedAt", at).apply() }
+
     /** This reader's pace in words a minute, learned from reading sessions on this device; 0 until one has been measured. */
     var readWpm: Float
         get() = prefs.getFloat("readWpm", 0f)
@@ -688,8 +702,32 @@ class ReadingState(context: Context) {
 
     fun follow(id: String) = prefs.getBoolean("$id.follow", true)
 
+    /** When the reader last moved the place in this book on this phone (its own page turn or a jump it made; narration following does not count), or 0. */
+    fun readAt(id: String): Long = prefs.getLong("$id.readAt", 0)
+
+    /** The reader's own move to a passage: the place, narration-follow off and the book read just now. */
     fun select(id: String, p: Int) {
-        prefs.edit().putInt("$id.passage", p).putBoolean("$id.follow", false).apply()
+        val e = prefs.edit().putInt("$id.passage", p).putBoolean("$id.follow", false)
+        // A report of the place the book already has (the reader laying out its page) is not a move.
+        if (p != passage(id)) e.putLong("$id.readAt", System.currentTimeMillis())
+        e.apply()
+    }
+
+    /** When the Continue answer was last asked for (wall clock ms), and when this phone last sent a book's place to the server. */
+    var continueFetchedAt: Long
+        get() = prefs.getLong("continueFetchedAt", 0)
+        set(v) { prefs.edit().putLong("continueFetchedAt", v).apply() }
+    var placePushedAt: Long
+        get() = prefs.getLong("placePushedAt", 0)
+        set(v) { prefs.edit().putLong("placePushedAt", v).apply() }
+
+    /** The last answer of the server's Continue route, kept for when it cannot be reached; null when none has been kept (an older server, or not yet asked). Dropped with the other personal state. */
+    val continueAnswer: String? get() = prefs.getString("continueAnswer", null)
+    /** Keeps the answer; true when it differs from what was kept. */
+    fun keepContinueAnswer(json: String): Boolean {
+        continueFetchedAt = System.currentTimeMillis()
+        if (continueAnswer == json) return false
+        prefs.edit().putString("continueAnswer", json).apply(); return true
     }
 
     fun follow(id: String, v: Boolean) {

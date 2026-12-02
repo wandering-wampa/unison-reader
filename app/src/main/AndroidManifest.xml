@@ -10,7 +10,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <application android:name=".ReaderApplication" android:label="@string/app_name" android:icon="@mipmap/ic_unison" android:roundIcon="@mipmap/ic_unison_round" android:theme="@style/Theme.Reader" android:allowBackup="false" android:usesCleartextTraffic="true" android:dataExtractionRules="@xml/backup_rules" android:supportsRtl="true">
-        <activity android:name=".MainActivity" android:exported="true" android:label="@string/launcher_name">
+        <!-- A rotation or size change is handled by the activity itself (MainActivity.onConfigurationChanged), so nothing open is lost; theme, text size, density and language still redraw it. -->
+        <activity android:name=".MainActivity" android:exported="true" android:label="@string/launcher_name" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -33,6 +34,9 @@
         <meta-data android:name="com.google.android.gms.car.application" android:resource="@xml/automotive_app_desc" />
         <service android:name=".PreparationService" android:exported="false" android:foregroundServiceType="mediaProcessing" />
         <service android:name=".ImportService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <!-- The home-screen widget (see UnisonWidget); its buttons arrive at the second receiver, which only this app's pending intents reach. -->
+        <receiver android:name=".UnisonWidget" android:exported="true" android:label="@string/launcher_name"><intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter><meta-data android:name="android.appwidget.provider" android:resource="@xml/unison_widget_info" /></receiver>
+        <receiver android:name=".WidgetReceiver" android:exported="false" />
         <receiver android:name="androidx.media3.session.MediaButtonReceiver" android:exported="true"><intent-filter><action android:name="android.intent.action.MEDIA_BUTTON" /></intent-filter></receiver>
     </application>
 </manifest>

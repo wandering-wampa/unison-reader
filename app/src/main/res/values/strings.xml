@@ -3,4 +3,5 @@
     <!-- The home-screen label: short enough that no launcher shortens it. -->
     <string name="launcher_name">Unison</string>
     <string name="playback_channel">Playback</string>
+    <string name="widget_description">The audiobook you are listening to: its cover, your place, and back, play and forward.</string>
 </resources>

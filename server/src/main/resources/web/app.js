@@ -34,12 +34,18 @@ const logoSrc = () => { const t = document.documentElement.dataset.theme; return
 // ---------------------------------------------------------------- API
 const store = { get token() { return localStorage.getItem('unison.token') || ''; }, set token(v) { v ? localStorage.setItem('unison.token', v) : localStorage.removeItem('unison.token'); },
   get user() { try { return JSON.parse(localStorage.getItem('unison.user') || 'null'); } catch { return null; } }, set user(v) { v ? localStorage.setItem('unison.user', JSON.stringify(v)) : localStorage.removeItem('unison.user'); } };
-async function api(path, opts = {}) {
-  const headers = Object.assign({ Accept: 'application/json' }, opts.headers || {});
+function apiHeaders(extra) {
+  const headers = Object.assign({ Accept: 'application/json' }, extra || {});
   if (store.token) headers.Authorization = 'Bearer ' + store.token;
   headers['X-Device'] = deviceId();
   // Days and hours in the statistics are counted where the reader is, not where the server is.
   try { headers['X-Timezone'] = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch {}
+  return headers;
+}
+// A request the browser finishes even as the page goes away (a comic's place on hiding the tab); the same headers as `api`.
+const sendKeepalive = (path, opts) => { try { return fetch(path, Object.assign({}, opts, { headers: apiHeaders({ 'Content-Type': 'application/json' }), keepalive: true })).catch(() => {}); } catch {} };
+async function api(path, opts = {}) {
+  const headers = apiHeaders(opts.headers);
   if (opts.body && typeof opts.body !== 'string') { opts.body = JSON.stringify(opts.body); headers['Content-Type'] = 'application/json'; }
   const r = await fetch(path, Object.assign({}, opts, { headers }));
   if (r.status === 401 && path !== '/api/login') { store.token = ''; store.user = null; localStorage.removeItem('unison.cookie'); route(); throw new Error('Sign in first'); }
@@ -51,6 +57,8 @@ async function api(path, opts = {}) {
 const deviceId = () => { let d = localStorage.getItem('unison.device'); if (!d) { d = 'web-' + Math.random().toString(36).slice(2, 10); localStorage.setItem('unison.device', d); } return d; };
 // Covers, audio and the beacons carry no token: the sign-in cookie (HttpOnly, same site) signs for them.
 const coverUrl = id => `/api/works/${id}/cover`;
+// A comic series counts in the statistics under "comic:<series id>": it opens its series page, and has no work cover.
+const statHref = w => w.startsWith('comic:') ? `#/comics/series/${w.slice(6)}` : `#/book/${w}`;
 const audioUrl = (id, n) => `/api/works/${id}/audio/${n}`;
 // A request that must survive the tab closing; the cookie signs for it.
 // A save sent as the page goes away. `base` (the server time of the place this browser last knew) lets the server refuse it when another device has saved since: a stale tab closing must not move the book.
@@ -59,7 +67,7 @@ const beacon = (path, body, base) => navigator.sendBeacon?.(`${path}?device=${en
 // The server's work record says which files it has by path; the client wants plain flags.
 const norm = w => Object.assign(w, { hasEbook: !!w.ebookPath, hasAudio: !!w.audioDir || w.duration > 0, audioOnly: !!w.audioOnly });
 const rows = list => list.map(r => Object.assign(norm(r.work), { sync: r.shelf }));
-const cache = { works: null, shelf: null, lists: null, details: new Map(), stats: null, chapters: new Map(), anchors: new Map() };
+const cache = { comics: null, works: null, shelf: null, lists: null, details: new Map(), stats: null, chapters: new Map(), anchors: new Map() };
 // The sentence being narrated at an audio time, from the book's alignment (anchors sorted by start); null without one.
 function sentenceAt(id, ms) {
   const a = cache.anchors.get(id); if (!a?.length) return null;
@@ -440,47 +448,83 @@ async function weekPanel() {
   } catch { return null; }
 }
 
+// One Home card: the cover, what it is, where this person is, and the button(s) that carry on.
+async function continueCard(it, byId) {
+  const label = { reading: 'Reading', listening: 'Listening', both: 'Reading and listening', comic: 'Comics' }[it.kind];
+  let href, title, sub, left, right, pct, buttons;
+  const btn = (cls, to, icon, text) => el('a', { class: cls, href: to }, svg(icon), text);
+  if (it.kind === 'comic') {
+    const c = it.comic;
+    const no = c.numberLabel ? (/^\d[\d.]*$/.test(c.numberLabel) ? '#' : '') + c.numberLabel : '', ser = `${c.seriesName} ${no}`.trim();
+    pct = c.pages > 0 && c.page > 0 ? Math.min(100, Math.round((c.page + 1) * 100 / c.pages)) : 0;
+    href = `#/comic/${c.issue}/${c.page + 1}`; title = c.title || ser;
+    sub = [c.title ? ser : '', c.writers].filter(Boolean).join(' · ');
+    left = `Page ${c.page + 1} of ${c.pages}`; right = `${pct}%`;
+    buttons = [btn('primary', href, 'book', 'Continue issue')];
+  } else {
+    const b = it.book; pct = b.percent;
+    href = `#/book/${b.work}`; title = b.title;
+    sub = [b.author, b.series].filter(Boolean).join(' · ');
+    const timeLeft = b.duration > 0 && b.audio > 0 ? ` · ${fmtLong(Math.max(0, b.duration - b.audio))} left` : '';
+    let chapter = '';
+    if (it.kind !== 'reading') {
+      try { const d = await detail(b.work); await loadBookChapters(d); chapter = b.audio ? chapterName(chapterAt(d, b.audio)) : ''; } catch { chapter = ''; }
+    }
+    const read = `#/read/${b.work}`, listen = `#/listen/${b.work}/play`;
+    if (it.kind === 'reading') { left = `${pct}%`; right = ''; buttons = [btn('primary', read, 'book', 'Continue reading')]; }
+    else if (it.kind === 'listening') { left = chapter; right = `${pct}%${timeLeft}`; buttons = [btn('primary', listen, 'phones', 'Continue listening')]; }
+    else {
+      left = [chapter, b.sync === 'ready' ? 'In sync' : null].filter(Boolean).join(' · '); right = `${pct}%${timeLeft}`;
+      const listenFirst = b.listenAt > b.readAt;
+      buttons = [btn(listenFirst ? 'outline' : 'primary', read, 'book', 'Read'), btn(listenFirst ? 'primary' : 'outline', listen, 'phones', 'Listen')];
+    }
+  }
+  const empty = () => el('div', { class: 'cv empty' }, el('span', {}, title));
+  const square = it.kind === 'listening' && it.cover.includes('kind=audio');
+  // A book without a picture is not asked for one (the server would answer 404).
+  const picture = it.kind === 'comic' || square || !!byId.get(it.book.work)?.cover;
+  const img = picture ? el('img', { class: 'cv', src: it.cover, alt: '', loading: 'lazy' }) : empty();
+  if (picture) img.addEventListener('error', () => img.replaceWith(empty()));
+  return el('div', { class: `ccard${buttons.length > 1 ? ' dual' : ''}${square ? ' sq' : ''}` },
+    el('a', { class: 'cvl', href }, img),
+    el('div', { class: 'cbody' },
+      el('span', { class: 'caption' }, label),
+      el('div', { class: 'ct' }, title),
+      sub ? el('div', { class: 'meta cs' }, sub) : null,
+      el('div', { class: 'progress' }, el('div', { class: 'l' }, left ? el('span', { class: 'lt' }, left) : null, right ? el('span', {}, right) : null), el('div', { class: 'bar' }, el('i', { style: `width:${pct}%` })))),
+    el('div', { class: 'cgo' }, buttons));
+}
+
 async function shelfView() {
   setTab('shelf');
   await sessions.flush(false);
-  const [all, mine, progress, lists] = await Promise.all([works(), shelf(true), api('/api/me/series').catch(() => []), collections(true).catch(() => [])]);
+  // Up to three cards to carry on with, newest first (a failure counts as none).
+  const continueNow = api('/api/me/continue').then(r => r?.items || []).catch(() => []);
+  const [all, mine, progress, lists, items, cshelf] = await Promise.all([works(), shelf(true), api('/api/me/series').catch(() => []), collections(true).catch(() => []), continueNow, comicShelf()]);
   const byId = new Map(all.map(w => [w.id, w]));
   const want = (lists.find(c => c.kind === 'want')?.works || []).map(id => byId.get(id)).filter(Boolean);
   // The next book of each series with a finished book in it (never one already started), shelved or not; one per book.
   const nextUp = progress.filter(p => p.finished > 0 && p.next && byId.has(p.next)).filter((p, i, arr) => arr.findIndex(q => q.next === p.next) === i);
   const nextIds = new Set(nextUp.map(p => p.next));
-  const reading = mine.filter(e => e.state !== 'finished' && !nextIds.has(e.work)).map(e => ({ e, w: byId.get(e.work) })).filter(x => x.w).sort((a, b) => (b.e.position?.updated || b.e.added) - (a.e.position?.updated || a.e.added));
-  const finished = mine.filter(e => e.state === 'finished').map(e => ({ e, w: byId.get(e.work) })).filter(x => x.w).sort((a, b) => (b.e.finishedAt || 0) - (a.e.finishedAt || 0));
+  // Comics on My shelf sit among the books: queued and reading ones by the day added, finished ones by the day finished.
+  const comicsOn = cshelf.entries.map(c => ({ c, at: c.added, done: c.finishedAt || c.added }));
+  const reading = mine.filter(e => e.state !== 'finished' && !nextIds.has(e.work)).map(e => ({ e, w: byId.get(e.work), at: e.position?.updated || e.added })).filter(x => x.w)
+    .concat(comicsOn.filter(x => x.c.state !== 'finished')).sort((a, b) => b.at - a.at);
+  const finished = mine.filter(e => e.state === 'finished').map(e => ({ e, w: byId.get(e.work), done: e.finishedAt || 0 })).filter(x => x.w)
+    .concat(comicsOn.filter(x => x.c.state === 'finished')).sort((a, b) => b.done - a.done);
   const onShelf = new Set(mine.map(e => e.work));
   const ready = all.filter(w => w.sync === 'ready' && !onShelf.has(w.id));
   const preparing = all.filter(w => w.sync === 'preparing').sort((a, b) => syncFailed(a) - syncFailed(b) || b.syncedPercent - a.syncedPercent);
   const missing = all.filter(w => w.hasEbook !== w.hasAudio);
   const nodes = [];
-  // Continue your story is a book already begun; a shelved book not yet opened waits in On my shelf.
-  const begun = x => x.e.position && (x.e.position.passage > 0 || x.e.position.audio > 0);
-  const current = reading.find(begun) || reading[0];
   const top = el('div', { class: 'two' });
-  if (current) {
-    const { w, e } = current; const pct = progressOf(w, e.position);
-    const d = w.hasAudio ? await detail(w.id) : null;
-    if (d) await loadBookChapters(d);
-    const ch = d && e.position?.audio ? chapterAt(d, e.position.audio) : null;
-    top.append(el('div', { class: 'hero' }, el('a', { href: `#/book/${w.id}` }, coverOf(w)),
-      el('div', {},
-        el('span', { class: 'caption' }, 'Continue your story'),
-        el('h1', { style: 'margin-top:8px' }, w.title),
-        el('p', { class: 'meta', style: 'font-size:16px;margin-top:4px' }, [w.author, w.series?.[0]?.name].filter(Boolean).join(' · ')),
-        w.description ? el('p', { class: 'quote' }, w.description.replace(/<[^>]+>/g, '')) : null,
-        el('div', { class: 'progress' },
-          el('div', { class: 'l' }, el('span', {}, [ch ? chapterName(ch) : null, w.sync === 'ready' ? 'In sync' : null].filter(Boolean).join(' · ') || syncLine(w)), el('span', {}, `${pct}%${w.duration && e.position?.audio ? ' · ' + fmtLong(Math.max(0, w.duration - e.position.audio)) + ' left' : ''}`)),
-          el('div', { class: 'bar' }, el('i', { style: `width:${pct}%` }))),
-        el('div', { class: 'actions' },
-          w.hasEbook ? el('a', { class: 'primary', href: `#/read/${w.id}` }, svg('book'), e.position?.passage > 0 ? 'Continue reading' : 'Start reading') : null,
-          w.hasAudio ? el('a', { class: 'outline', href: `#/listen/${w.id}/play` }, svg('phones'), 'Listen') : null))));
-  } else top.append(el('div', {}, el('h1', {}, 'Your library'), el('p', { class: 'muted', style: 'margin:6px 0 0' }, 'A good place to lose yourself. Add a book to your shelf to begin.')));
+  const cards = await Promise.all(items.map(it => continueCard(it, byId)));
+  if (cards.length) top.append(el('div', { class: 'conts' }, cards));
+  else top.append(el('div', {}, el('h1', {}, 'Your library'), el('p', { class: 'muted', style: 'margin:6px 0 0' }, 'A good place to lose yourself. Add a book to your shelf to begin.')));
+  const onCard = new Set(items.filter(i => i.book).map(i => i.book.work));
   const panel = await weekPanel(); if (panel) top.append(panel);
   nodes.push(top);
-  if (reading.length > 1 || (reading.length === 1 && !current)) { nodes.push(el('div', { class: 'section' }, el('h2', {}, 'On my shelf'), el('span', { class: 'muted' }, `${reading.length} in progress`))); nodes.push(el('div', { class: 'grid' }, reading.map(({ w, e }) => card(w, progressOf(w, e.position))))); }
+  if (reading.some(x => x.c || !onCard.has(x.w.id))) { nodes.push(el('div', { class: 'section' }, el('h2', {}, 'On my shelf'), el('span', { class: 'muted' }, `${reading.length} in progress`))); nodes.push(el('div', { class: 'grid' }, reading.map(({ w, e, c }) => c ? comicShelfOptions(c) : bookShelfOptions(w, card(w, progressOf(w, e.position)))))); }
   else if (!reading.length) nodes.push(el('div', { class: 'section' }, el('h2', {}, 'On my shelf'), el('span', { class: 'muted' }, 'Browse eBooks or Audiobooks and add what you want to read next.')));
   if (nextUp.length) { nodes.push(el('div', { class: 'section' }, el('h2', {}, 'Next in your series'), el('span', { class: 'muted' }, nextUp.length))); nodes.push(el('div', { class: 'grid' }, nextUp.slice(0, 7).map(p => card(byId.get(p.next), (onShelf.has(p.next) ? 'On my shelf · ' : '') + `${p.finished} of ${p.total} finished`)))); }
   if (want.length) { nodes.push(el('div', { class: 'section' }, el('h2', {}, 'Want to read'), el('a', { class: 'muted', href: '#/lists/want' }, `${plural(want.length, 'book')} · All ›`))); nodes.push(el('div', { class: 'grid' }, want.slice(0, 7).map(w => card(w, syncLine(w))))); }
@@ -494,13 +538,20 @@ async function shelfView() {
     el('div', { class: 'list' }, missing.filter(w => onShelf.has(w.id)).concat(missing.filter(w => !onShelf.has(w.id))).slice(0, 5).map(w => el('a', { class: 'row', href: `#/book/${w.id}` }, coverOf(w), el('div', { class: 'grow' }, el('div', { class: 't' }, w.title), el('div', { class: 's' }, w.hasAudio ? 'Audiobook only · pair it with an ebook' : 'Ebook only · an audiobook would pair')), el('span', { class: 'muted' }, '›'))),
       missing.length > 5 ? el('a', { class: 'row', href: '#/ebooks', style: 'justify-content:center;color:var(--accent);font-weight:500' }, `All ${missing.length} in eBooks ›`) : null)));
   nodes.push(pair);
-  if (finished.length) { nodes.push(el('div', { class: 'section' }, el('h2', {}, 'Finished'), el('span', { class: 'muted' }, finished.length))); nodes.push(el('div', { class: 'grid' }, finished.map(({ w, e }) => card(w, 'Finished ' + fmtDate(e.finishedAt || e.added))))); }
+  if (finished.length) {
+    // Closed each time the page is drawn (nothing is stored); the button opens and closes it in place.
+    const grid = el('div', { class: 'grid', id: 'finished-grid', hidden: true }, finished.map(({ w, e, c }) => c ? comicShelfOptions(c) : card(w, 'Finished ' + fmtDate(e.finishedAt || e.added))));
+    const fold = el('button', { type: 'button', class: 'fold', 'aria-expanded': 'false', 'aria-controls': 'finished-grid', onclick: () => { const open = fold.getAttribute('aria-expanded') !== 'true'; fold.setAttribute('aria-expanded', String(open)); grid.hidden = !open; } }, `Finished (${finished.length})`, el('span', { class: 'chev', 'aria-hidden': 'true' }, '›'));
+    nodes.push(el('div', { class: 'section' }, el('h2', {}, fold)));
+    nodes.push(grid);
+  }
   show(nodes);
 }
 
 // ---------------------------------------------------------------- Sections: eBooks and Audiobooks
 const SECTIONS = { ebooks: { label: 'eBooks', fmt: 'ebook', other: 'audiobooks', has: w => w.hasEbook }, audiobooks: { label: 'Audiobooks', fmt: 'audio', other: 'ebooks', has: w => w.hasAudio } };
 const SUBS = {
+  comics: [['', 'Series'], ['publishers', 'Publishers'], ['unread', 'Unread']],
   ebooks: [['', 'All'], ['authors', 'Authors'], ['series', 'Series'], ['genres', 'Genres']],
   audiobooks: [['', 'All'], ['authors', 'Authors'], ['narrators', 'Narrators'], ['series', 'Series'], ['genres', 'Genres']],
   journal: [['lists', 'Lists'], ['highlights', 'Highlights'], ['stats', 'Stats']],
@@ -514,7 +565,7 @@ const secHref = (sec, kind, name) => `#/${sec}/${kind}/${enc(name)}`;
 // The row of a section page: text tabs, the current one underlined.
 function subnav(section, current) {
   const href = k => section === 'journal' ? `#/${k}` : `#/${section}${k ? '/' + k : ''}`;
-  return el('nav', { class: 'subnav', 'aria-label': (SECTIONS[section]?.label || 'Journal') + ' sections' }, SUBS[section].map(([k, label]) => el('a', { href: href(k), 'aria-current': k === current ? 'page' : null }, label)));
+  return el('nav', { class: 'subnav', 'aria-label': (SECTIONS[section]?.label || (section === 'comics' ? 'Comics' : 'Journal')) + ' sections' }, SUBS[section].map(([k, label]) => el('a', { href: href(k), 'aria-current': k === current ? 'page' : null }, label)));
 }
 // The heading of a section page: its name, for the libraries how many books it holds, and the row to pick from.
 async function sectionHead(section, current) {
@@ -656,6 +707,171 @@ async function sectionRoute(sec, [a, b]) {
     case 'genre': return b ? genrePage(sec, b) : genresView(sec);
     default: return booksView(sec);
   }
+}
+
+// ---------------------------------------------------------------- Comics
+// The server says whether it has a comics folder; the Comics tab shows only when it does. Kept once, refreshed when the section opens, dropped on sign-out.
+let comicsLoad = null;
+const drawComicsTab = () => { const a = $('#nav [data-tab="comics"]'), on = !!cache.comics?.enabled; if (a) a.hidden = !on; $('#top').classList.toggle('five', on); /* five tabs: the header's steps come earlier */ };
+function comicsList(force) {
+  if (!force && cache.comics) return Promise.resolve(cache.comics);
+  if (!comicsLoad) comicsLoad = api('/api/comics').then(r => { cache.comics = r; drawComicsTab(); return r; }).finally(() => { comicsLoad = null; });
+  return comicsLoad;
+}
+const comicCover = (issueId, name, cls = 'cover') => issueId ? el('img', { class: cls, src: `/api/comics/issues/${issueId}/cover`, alt: '', loading: 'lazy' }) : el('div', { class: cls + ' empty' }, name);
+// "#14" for a numbered issue; a file-derived label as it is.
+const issueNo = i => i.numberLabel ? (i.number !== null && i.number !== undefined ? '#' : '') + String(i.numberLabel).replace(/^#/, '') : '';
+const issueText = i => { const no = issueNo(i); return [no, i.title && i.title.toLowerCase() !== no.toLowerCase() ? i.title : ''].filter(Boolean).join(' ') || 'Issue'; };
+const comicBegun = s => s.read > 0 || s.reading > 0;
+// My shelf, comics part: the entries the server keeps for this person, or none when the server has no comics folder (nothing is drawn then).
+const noComicShelf = { enabled: false, entries: [] };
+const comicShelf = () => api('/api/me/comics/shelf').then(r => r?.enabled ? r : noComicShelf).catch(() => noComicShelf);
+const comicShelfTitle = e => e.kind === 'series' || e.kind === 'issues' ? e.seriesName : [e.seriesName, e.issueLabel].filter(Boolean).join(' ') || e.title || 'Issue';
+function comicShelfLine(e) {
+  if (e.kind === 'issues') {
+    const label = e.members.find(m => m.id === e.next)?.issueLabel;
+    return e.state === 'finished' ? `${e.issues} issues · ${fmtDate(e.finishedAt || e.added)}` : e.state === 'reading' ? `${label ? label + ' next' : 'Next'} · ${e.issues} issues` : `${e.issues} issues`;
+  }
+  if (e.state === 'finished') return 'Finished ' + fmtDate(e.finishedAt || e.added);
+  if (e.kind === 'series') return e.state === 'reading' && e.nextIndex > 0 ? `Issue ${e.nextIndex} of ${e.issues}` : 'Not started';
+  return e.state === 'reading' ? `Page ${e.page + 1} of ${e.pages}` : 'Not started';
+}
+// The web's answer to the phone's long-press: a round "⋯" over a shelf card's corner that opens the existing small menu (`.rmenu`) beside it.
+// The button is a sibling of the card's link (a button inside a link would follow it); one menu is open at a time.
+let cardMenu = null;
+function closeCardMenu(focusButton) {
+  if (!cardMenu) return;
+  const { menu, btn } = cardMenu; cardMenu = null; menu.remove(); btn.setAttribute('aria-expanded', 'false'); if (focusButton) btn.focus();
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && cardMenu) closeCardMenu(true); });
+document.addEventListener('click', e => { if (cardMenu && !cardMenu.wrap.contains(e.target)) closeCardMenu(); });
+function withOptions(card, name, items) {
+  const btn = el('button', { type: 'button', class: 'opt', 'aria-haspopup': 'menu', 'aria-expanded': 'false', 'aria-label': `Options for ${name}`, title: 'Options', html: '<span aria-hidden="true">⋯</span>' });
+  const wrap = el('div', { class: 'cardwrap' }, card, btn);
+  btn.onclick = () => {
+    if (cardMenu?.btn === btn) return closeCardMenu(true);
+    closeCardMenu();
+    const menu = el('div', { class: 'rmenu cmenu', role: 'menu' }, items.map(it => el('button', { type: 'button', role: 'menuitem', class: 'ghost', onclick: async () => { closeCardMenu(); try { await it.run(); } catch (x) { toast(x.message); } } }, it.label)));
+    menu.addEventListener('keydown', k => {
+      const bs = [...menu.querySelectorAll('button')], i = bs.indexOf(document.activeElement);
+      if (k.key === 'ArrowDown') { k.preventDefault(); bs[(i + 1) % bs.length].focus(); } else if (k.key === 'ArrowUp') { k.preventDefault(); bs[(i + bs.length - 1) % bs.length].focus(); } else if (k.key === 'Tab') closeCardMenu();
+    });
+    wrap.append(menu); btn.setAttribute('aria-expanded', 'true'); cardMenu = { menu, btn, wrap };
+    // The menu hangs from the button's side of the card; in the first column that would run off the page, so it hangs from the card's left edge there.
+    if (menu.getBoundingClientRect().left < 8) menu.classList.add('fromleft');
+    menu.querySelector('button').focus();
+  };
+  return wrap;
+}
+// Takes one comic entry off My shelf (a folder: its members only, one by one) and draws the page again.
+const removeComicEntry = async e => {
+  if (e.kind === 'issues') for (const m of e.members) await api(`/api/me/comics/shelf/issues/${m.id}`, { method: 'DELETE' });
+  else await api(`/api/me/comics/shelf/${e.kind === 'series' ? 'series' : 'issues'}/${e.id}`, { method: 'DELETE' });
+  toast('Off your shelf'); route();
+};
+const comicShelfOptions = e => withOptions(comicShelfCard(e), comicShelfTitle(e), [{ label: e.kind === 'issues' ? `Remove all ${e.members.length} from my shelf` : 'Remove from my shelf', run: () => removeComicEntry(e) }]);
+// A book not yet finished: the same call its own page makes to take it off.
+const bookShelfOptions = (w, node) => withOptions(node, w.title, [{ label: 'Remove from my shelf', run: async () => { await api(`/api/me/shelf/${w.id}`, { method: 'DELETE' }); cache.shelf = null; toast('Off your shelf'); route(); } }]);
+function comicShelfCard(e) {
+  const title = comicShelfTitle(e);
+  return el('a', { class: 'card', href: e.kind === 'series' ? `#/comics/series/${e.id}` : e.kind === 'issues' ? `#/comics/series/${e.id}/${e.state === 'finished' ? 'finished' : 'shelf'}` : `#/comic/${e.id}/${(e.page || 0) + 1}` }, comicCover(e.cover, title),
+    el('div', { class: 't' }, title), el('div', { class: 's' }, comicShelfLine(e)));
+}
+function comicCard(s) {
+  const left = s.issues - s.read;
+  return el('a', { class: 'card', href: `#/comics/series/${s.id}` }, comicCover(s.cover, s.name), el('div', { class: 't' }, s.name), el('div', { class: 's' }, plural(s.issues, 'issue')),
+    comicBegun(s) ? el('div', { class: 's live' }, left > 0 ? `${left} unread` : 'Read') : null);
+}
+// Series, Publishers and Unread are three views of the one list.
+async function comicsView(kind) {
+  setTab('comics');
+  const r = await comicsList(true);
+  if (!r.enabled) return location.replace('#/shelf');
+  const byName = (a, b) => a.name.localeCompare(b.name);
+  const all = [...r.series].sort(byName);
+  const head = [el('h1', {}, 'Comics'), el('div', { class: 'muted' }, `${all.length} series · ${plural(all.reduce((a, s) => a + s.issues, 0), 'issue')}`), subnav('comics', kind)];
+  let body;
+  if (kind === 'publishers') {
+    const g = new Map(); for (const s of all) { const k = s.publisher || ''; if (!g.has(k)) g.set(k, []); g.get(k).push(s); }
+    body = [...g.keys()].sort((a, b) => (a === '') - (b === '') || a.localeCompare(b)).map(k => [el('div', { class: 'section' }, el('h2', {}, k || 'Other'), el('span', { class: 'muted' }, `${g.get(k).length} series`)), el('div', { class: 'grid' }, g.get(k).map(comicCard))]);
+  } else {
+    const list = kind === 'unread' ? all.filter(s => s.issues > s.read).sort((a, b) => comicBegun(b) - comicBegun(a) || byName(a, b)) : all;
+    body = list.length ? el('div', { class: 'grid' }, list.map(comicCard)) : el('p', { class: 'muted' }, kind === 'unread' ? 'Nothing unread.' : 'No comics yet.');
+  }
+  show(head, body);
+}
+// One series: its cover, the button that carries on, and every issue in reading order (the main run, then each group).
+async function comicSeriesPage(id, folder = "") {
+  setTab('comics');
+  const [data, cs] = await Promise.all([api(`/api/comics/series/${id}`), comicShelf()]);
+  let cshelf = cs;
+  const box = el('div');
+  // Add or remove one series or issue; the server answers with the whole shelf (an added series absorbs its shelved issues).
+  const shelve = async (kind, tid, on, focus) => {
+    try { cshelf = await api(`/api/me/comics/shelf/${kind}/${tid}`, { method: on ? 'PUT' : 'DELETE' }); }
+    catch (x) { return toast(x.message); }
+    toast(on ? 'On your shelf' : 'Off your shelf');
+    draw(); box.querySelector(`[data-shelf="${focus}"]`)?.focus();
+  };
+  const seriesOn = () => cshelf.entries.some(e => e.kind === 'series' && e.id === id);
+  const shelvedIssue = tid => cshelf.entries.some(e => (e.kind === 'issue' && e.id === tid) || (e.kind === 'issues' && e.members.some(m => m.id === tid)));
+  // A folder's page ("shelf": its issues not read; "finished": its read ones) lists just that folder's issues; the whole series again once none of them is shelved.
+  const folderIds = new Set(folder ? cshelf.entries.filter(e => e.kind === 'issues' && e.id === id && (e.state === 'finished') === (folder === 'finished')).flatMap(e => e.members.map(m => m.id)) : []);
+  const toggle = async i => {
+    try { const p = await api(`/api/comics/issues/${i.id}/read`, { method: i.done ? 'DELETE' : 'PUT' }); Object.assign(i, { done: p.done, page: p.page, updated: p.updated }); }
+    catch (x) { return toast(x.message); }
+    const row = cache.comics?.series.find(s => s.id === id);
+    if (row) { row.read = data.issues.filter(x => x.done).length; row.reading = data.issues.filter(x => !x.done && x.page > 0).length; }
+    draw(); box.querySelector(`[data-mark="${i.id}"]`)?.focus();
+  };
+  const issueCard = i => {
+    const ok = i.status === 'ready', name = issueText(i);
+    const link = el(ok ? 'a' : 'div', ok ? { class: 'ilink', href: `#/comic/${i.id}` } : { class: 'ilink', 'aria-disabled': 'true' }, comicCover(ok ? i.id : null, ''), el('div', { class: 't' }, name),
+      !ok ? el('div', { class: 's' }, 'Cannot be read') : i.done ? el('div', { class: 's' }, 'Read')
+        : i.page > 0 ? [el('div', { class: 's live' }, `Page ${i.page + 1} of ${i.pages}`), el('div', { class: 'bar' }, el('i', { style: `width:${Math.round((i.page + 1) * 100 / i.pages)}%` }))] : null);
+    // A single issue goes on the shelf only when its series is not there and the series has more than one issue.
+    const alone = ok && cshelf.enabled && !seriesOn() && data.issues.filter(x => x.status === 'ready').length > 1, on = alone && shelvedIssue(i.id);
+    return el('div', { class: 'card icard' + (ok ? '' : ' dim') }, link,
+      alone ? el('button', { type: 'button', class: 'ghost small', 'data-shelf': i.id, 'aria-label': `${on ? 'Remove' : 'Add'} ${name} ${on ? 'from' : 'to'} my shelf`, style: 'margin-top:8px', onclick: () => shelve('issues', i.id, !on, i.id) }, on ? 'Remove from my shelf' : 'Add to my shelf') : null,
+      ok ? el('button', { type: 'button', class: 'mark' + (i.done ? ' on' : ''), 'data-mark': i.id, 'aria-label': `Mark ${name} as read`, 'aria-pressed': String(i.done), title: i.done ? 'Read. Mark unread' : 'Mark as read', onclick: () => toggle(i),
+        html: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>' }) : null);
+  };
+  function draw() {
+    const s = data.series, filtered = folderIds.size > 0 && !seriesOn() && data.issues.some(i => folderIds.has(i.id) && shelvedIssue(i.id));
+    const list = filtered ? data.issues.filter(i => folderIds.has(i.id) && shelvedIssue(i.id)) : data.issues, ready = list.filter(i => i.status === 'ready');
+    const unread = ready.filter(i => !i.done).length;
+    const years = list.map(i => i.year).filter(y => y > 0), y0 = Math.min(...years), y1 = Math.max(...years);
+    const latest = list.filter(i => i.updated > 0).reduce((a, i) => !a || i.updated > a.updated ? i : a, null);
+    const first = ready[0] || null;
+    // Where to carry on: the issue begun last when it is unfinished, else the next unread one after it.
+    const target = !latest ? null : latest.status === 'ready' && !latest.done ? latest : list.slice(list.indexOf(latest) + 1).find(i => i.status === 'ready' && !i.done) || ready.find(i => !i.done) || null;
+    const nameOf = i => issueNo(i) || issueText(i);
+    const primary = target ? el('a', { class: 'primary', href: `#/comic/${target.id}` }, `Continue ${nameOf(target)}${target === latest && target.page > 0 ? `, page ${target.page + 1} of ${target.pages}` : ''}`)
+      : first ? el('a', { class: 'primary', href: `#/comic/${first.id}/1` }, `Start ${nameOf(first)}`) : null;
+    const groups = new Map(); for (const i of list) { if (!groups.has(i.grp)) groups.set(i.grp, []); groups.get(i.grp).push(i); }
+    box.replaceChildren(el('a', { class: 'muted', href: '#/comics' }, '‹ Comics'),
+      el('div', { class: 'hero', style: 'margin-top:14px' }, el('div', {}, comicCover(s.cover || first?.id, s.name)),
+        el('div', {}, el('span', { class: 'caption' }, 'Series'), el('h1', { style: 'margin-top:8px' }, s.name),
+          el('p', { class: 'meta', style: 'font-size:16px;margin-top:4px' }, [s.publisher, years.length ? (y0 === y1 ? String(y0) : `${y0} to ${y1}`) : '', (filtered ? 'On my shelf: ' : '') + plural(list.length, 'issue'), unread ? `${unread} unread` : ''].filter(Boolean).join(' · ')),
+          el('div', { class: 'actions' }, primary, target && first && !filtered ? el('a', { class: 'outline', href: `#/comic/${first.id}/1` }, `Start from ${nameOf(first)}`) : null,
+            filtered ? el('a', { class: 'outline', href: `#/comics/series/${id}` }, 'All issues') : null,
+            filtered ? el('button', { type: 'button', class: 'outline', 'data-shelf': 'series', 'aria-label': `Add whole series, ${s.name}, to my shelf`, onclick: () => shelve('series', id, true, 'series') }, 'Add whole series') : null,
+            filtered ? el('button', { type: 'button', class: 'ghost', 'aria-label': `Remove all ${list.length} issues of ${s.name} from my shelf`, onclick: async () => {
+              try { for (const i of list) await api(`/api/me/comics/shelf/issues/${i.id}`, { method: 'DELETE' }); } catch (x) { return toast(x.message); }
+              toast('Off your shelf'); location.hash = '#/shelf';
+            } }, 'Remove all from my shelf') : null,
+            filtered ? null
+            : cshelf.enabled ? el('button', { type: 'button', class: 'outline', 'data-shelf': 'series', 'aria-label': `${seriesOn() ? 'Remove' : 'Add'} ${s.name} ${seriesOn() ? 'from' : 'to'} my shelf`, onclick: () => shelve('series', id, !seriesOn(), 'series') }, seriesOn() ? 'Remove from my shelf' : 'Add to my shelf') : null))),
+      el('div', { class: 'section' }, el('h2', {}, 'Issues'), el('span', { class: 'muted' }, `${plural(list.length, 'issue')} · ${list.filter(i => i.done).length} read`)),
+      ...[...groups].flatMap(([g, items]) => [g ? el('h3', { class: 'grp' }, g.split('/').join(' / ')) : null, el('div', { class: 'grid' }, items.map(issueCard))]).filter(Boolean)); // spread: replaceChildren turns a nested array into text
+  }
+  show(box); draw();
+}
+let comicModule = null;
+async function openComic(id, at) {
+  if (!comicModule) comicModule = await import('/comic.js?v=6');
+  const user = (store.user || (await api('/api/me').catch(() => ({}))).user)?.name || '';
+  await comicModule.open({ el, api, id, at, user, sessions, ago: places.ago, send: sendKeepalive, issueNo, issueText });
 }
 
 async function bookPage(id) {
@@ -896,7 +1112,7 @@ async function yearView(year) {
     r.finished.length ? [el('div', { class: 'section' }, el('h2', {}, `Finished in ${r.year}`), el('span', { class: 'muted' }, r.finished.length)),
       el('div', { class: 'list' }, r.finished.map(b => listRow(`#/book/${b.work}`, coverUrl(b.work), b.title, `${b.author}  ·  ${new Date(b.finishedAt).toLocaleDateString(undefined, { month: 'long', day: 'numeric' })}`)))] : [],
     r.books.length ? [el('div', { class: 'section' }, el('h2', {}, 'Most time with')),
-      el('div', { class: 'list' }, r.books.map(b => listRow(`#/book/${b.work}`, coverUrl(b.work), b.title, `${b.author}  ·  ${fmtHours(b.listenMs)} listening · ${fmtHours(b.readMs)} reading`)))] : [],
+      el('div', { class: 'list' }, r.books.map(b => listRow(statHref(b.work), b.work.startsWith('comic:') ? null : coverUrl(b.work), b.title, `${b.author}  ·  ${fmtHours(b.listenMs)} listening · ${fmtHours(b.readMs)} reading`)))] : [],
     el('div', { class: 'section' }, el('h2', {}, 'Every day, every year'), el('span', { class: 'muted' }, 'a square per day; darker is longer')),
     r.years.slice().sort((a, b) => b - a).map(y => el('div', { class: 'heatyear' }, el('a', { class: 'muted', href: `#/stats/year/${y}` }, String(y)), heatmap(y, byDate))));
   await drawPoster(canvas, r, name);
@@ -914,7 +1130,7 @@ async function statsView() {
     el('div', { class: 'section' }, el('h2', {}, 'Last four weeks'), el('span', { class: 'muted' }, 'a bar per day')),
     el('div', { class: 'days tall' }, days.map(d => el('i', { class: d.listenMs + d.readMs ? '' : 'empty', style: `height:${Math.max(2, (d.listenMs + d.readMs) / max * 100)}%`, title: `${d.date}: ${tot(d)}` }))),
     el('div', { class: 'section' }, el('h2', {}, 'Most time with')),
-    el('div', { class: 'list' }, r.books.slice(0, 10).map(b => listRow(`#/book/${b.work}`, null, b.title, `${b.author}  ·  ${tot(b)}`))));
+    el('div', { class: 'list' }, r.books.slice(0, 10).map(b => listRow(statHref(b.work), null, b.title, `${b.author}  ·  ${tot(b)}`))));
 }
 
 // Account: who I am, my password, my signed-in devices, the site's look; the household for admins.
@@ -973,14 +1189,17 @@ async function adminView() {
     el('div', { class: 'serverline' },
       el('div', {}, el('b', {}, health.works), 'books'), el('div', {}, el('b', {}, health.ready), 'read & listen'), el('div', {}, el('b', {}, health.preparing), 'syncing'), el('div', {}, el('b', {}, health.missing), 'one half only'), el('div', {}, el('b', {}, health.version), 'UnisonServer')),
     ...(health.libraryNotes || []).map(n => {
-      const partial = (health.libraryEmpty || []).includes('partial') && n.includes('were not found at the last check');
-      const lib = partial ? 'partial' : (health.libraryEmpty || []).find(l => n.startsWith(`The ${l} folder is empty`));
+      const waiting = health.libraryEmpty || [];
+      // Each note says which library it is about; the button must accept that one (books' and comics' held-back passes can wait together).
+      const partial = waiting.includes('partial') && n.includes('books the server knows were not found at the last check');
+      const comicsPartial = waiting.includes('comics-partial') && n.includes('comics the server knows were not found at the last check');
+      const lib = partial ? 'partial' : comicsPartial ? 'comics-partial' : waiting.find(l => n.startsWith(`The ${l} folder is empty`));
       return el('div', { class: 'inline', style: 'font-size:14px;color:var(--warn);align-items:center;gap:10px;flex-wrap:wrap' }, el('span', {}, n),
         lib ? el('button', { class: 'ghost', onclick: async ev => {
           const b = ev.currentTarget;
-          if (!b.dataset.sure) { b.dataset.sure = '1'; b.textContent = partial ? 'Yes, hide the books that were not found' : `Yes, the ${lib} folder is empty on purpose`; return; }
+          if (!b.dataset.sure) { b.dataset.sure = '1'; b.textContent = partial ? 'Yes, hide the books that were not found' : comicsPartial ? 'Yes, hide the comics that were not found' : `Yes, the ${lib} folder is empty on purpose`; return; }
           try { await api('/api/scan/accept-empty?library=' + lib, { method: 'POST' }); toast('Scanning the library'); setTimeout(refresh, 2500); } catch (x) { toast(x.message); }
-        } }, partial ? 'They were removed on purpose' : 'It is empty on purpose') : null);
+        } }, partial ? 'They were removed on purpose' : comicsPartial ? 'The comics were removed on purpose' : lib === 'comics' ? 'The comics folder is empty on purpose' : 'It is empty on purpose') : null);
     }),
     syncing.length ? el('div', { class: 'muted', style: 'font-size:13px' }, 'Syncing now: ' + syncing.map(sx => `${sx.title} (${sx.unitsDone}/${sx.units})`).join(', ')) : el('div', { class: 'muted', style: 'font-size:13px' }, 'Nothing syncing right now.'),
     el('div', { style: 'display:flex;gap:10px;flex-wrap:wrap' },
@@ -1310,21 +1529,25 @@ document.addEventListener('click', e => { if (!$('#whoBox').contains(e.target)) 
 
 // ---------------------------------------------------------------- Routing
 async function route() {
-  if (!store.token) return signIn();
+  if (!store.token) { cache.comics = null; drawComicsTab(); return signIn(); }
   // Browsers signed in before the cookie existed get one now, so covers and audio keep loading.
   if (!localStorage.getItem('unison.cookie')) { try { await api('/api/me/cookie', { method: 'POST' }); localStorage.setItem('unison.cookie', '1'); } catch {} }
   $('#top').hidden = false;
   drawWho();
   if (!store.user) api('/api/me').then(m => { store.user = m.user; drawWho(); }).catch(() => {});
   closeWhoMenu();
+  comicsList().catch(() => {});
   const parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
-  document.body.classList.toggle('reading', parts[0] === 'read');
-  if (parts[0] !== 'read') announceArrivals();
+  document.body.classList.toggle('reading', parts[0] === 'read' || parts[0] === 'comic');
+  if (parts[0] !== 'read' && parts[0] !== 'comic') announceArrivals();
+  if (parts[0] !== 'comic' && comicModule) comicModule.closeIfOpen();
   if (parts[0] !== 'read' && reader.module) reader.module.closeIfOpen();
   if (pageTeardown) { pageTeardown(); pageTeardown = null; }
   try {
     switch (parts[0]) {
       case 'ebooks': case 'audiobooks': return await sectionRoute(parts[0], parts.slice(1));
+      case 'comics': return parts[1] === 'series' && parts[2] ? await comicSeriesPage(parts[2], parts[3] === 'shelf' || parts[3] === 'finished' ? parts[3] : '') : await comicsView(parts[1] === 'publishers' || parts[1] === 'unread' ? parts[1] : '');
+      case 'comic': return await openComic(parts[1], parts[2]);
       case 'search': return await searchView(parts[1] || '');
       case 'journal': return location.replace('#/lists');
       // Addresses from before the sections.

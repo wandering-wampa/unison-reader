@@ -27,6 +27,14 @@ import kotlinx.serialization.Serializable
     val months: List<MonthStat>, val days: List<DayStat>, val books: List<BookStat>, val finished: List<FinishedBook>, val history: List<DayStat>,
 )
 
+/** The per-book lists group by this: a comic session (`comic:<series>:<issue>`) counts toward its series (`comic:<series>`), anything else is its own work. */
+fun bookKey(work: String): String {
+    if (!work.startsWith("comic:")) return work
+    val parts = work.split(':')
+    return if (parts.size >= 3 && parts[1].isNotEmpty()) "comic:${parts[1]}" else work
+}
+private fun missingTitle(key: String) = if (key.startsWith("comic:")) "A comic no longer on the server" else "A book no longer on the server"
+
 /**
  * Listening and reading sessions, as the app reports them, and the numbers made from them. A session
  * shorter than three seconds is noise and is dropped, and so is one longer than a day or ending more than ten minutes
@@ -57,6 +65,12 @@ class Stats(private val db: Connection, val defaultZone: ZoneId = ZoneId.systemD
     fun totals(user: Long): Triple<Long, Long, Long> {
         val rows = query("SELECT kind, SUM(ended - started), MAX(ended) FROM sessions WHERE user = ? GROUP BY kind", user) { Triple(it.getString(1), it.getLong(2), it.getLong(3)) }
         return Triple(rows.firstOrNull { it.first == "listen" }?.second ?: 0L, rows.firstOrNull { it.first == "read" }?.second ?: 0L, rows.maxOfOrNull { it.third } ?: 0L)
+    }
+
+    /** When each book was last read and last listened to, by work: (read, listen), 0 for a kind never recorded. Comic sessions are left out. */
+    fun latestSessions(user: Long): Map<String, Pair<Long, Long>> {
+        val rows = query("SELECT work, kind, MAX(ended) FROM sessions WHERE user = ? AND work NOT LIKE 'comic:%' GROUP BY work, kind", user) { Triple(it.getString(1), it.getString(2), it.getLong(3)) }
+        return rows.groupBy { it.first }.mapValues { (_, r) -> (r.firstOrNull { it.second == "read" }?.third ?: 0L) to (r.firstOrNull { it.second == "listen" }?.third ?: 0L) }
     }
 
     fun clear(user: Long): Int = exec("DELETE FROM sessions WHERE user = ?", user)
@@ -96,9 +110,9 @@ class Stats(private val db: Connection, val defaultZone: ZoneId = ZoneId.systemD
         for (d in inYear.keys.sorted()) { run = if (prev != null && prev.plusDays(1) == d) run + 1 else 1; if (run > longest) longest = run; prev = d }
         val hours = LongArray(24); for (r in rows) hours[Instant.ofEpochMilli(r.started).atZone(zone).hour] += r.ms
         val finishedInYear = finishedAt.filter { it.second > 0 && Instant.ofEpochMilli(it.second).atZone(zone).year == y }.sortedBy { it.second }
-        val named = titles(rows.map { it.work }.toSet() + finishedInYear.map { it.first })
-        val books = rows.groupBy { it.work }.map { (work, sel) ->
-            val (title, author) = named[work] ?: ("A book no longer on the server" to "")
+        val named = titles(rows.map { bookKey(it.work) }.toSet() + finishedInYear.map { it.first })
+        val books = rows.groupBy { bookKey(it.work) }.map { (work, sel) ->
+            val (title, author) = named[work] ?: (missingTitle(work) to "")
             BookStat(work, title, author, sel.filter { it.kind == "listen" }.sumOf { it.ms }, sel.filter { it.kind == "read" }.sumOf { it.ms }, sel.sumOf { it.sentences })
         }.sortedByDescending { it.listenMs + it.readMs }
         val finished = finishedInYear.mapNotNull { (work, at) -> named[work]?.let { FinishedBook(work, it.first, it.second, at) } }
@@ -139,10 +153,10 @@ class Stats(private val db: Connection, val defaultZone: ZoneId = ZoneId.systemD
         val hours = LongArray(24)
         for (r in rows) hours[Instant.ofEpochMilli(r.started).atZone(zone).hour] += r.ms
         // Only the twenty shown need a title; the order depends on time alone.
-        val busiest = rows.groupBy { it.work }.entries.sortedByDescending { (_, sel) -> sel.sumOf { it.ms } }.take(20)
+        val busiest = rows.groupBy { bookKey(it.work) }.entries.sortedByDescending { (_, sel) -> sel.sumOf { it.ms } }.take(20)
         val named = titles(busiest.map { it.key }.toSet())
         val books = busiest.map { (work, sel) ->
-            val (title, author) = named[work] ?: ("A book no longer on the server" to "")
+            val (title, author) = named[work] ?: (missingTitle(work) to "")
             BookStat(work, title, author, sel.filter { it.kind == "listen" }.sumOf { it.ms }, sel.filter { it.kind == "read" }.sumOf { it.ms }, sel.sumOf { it.sentences })
         }
         return StatsReport(

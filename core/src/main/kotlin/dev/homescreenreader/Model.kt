@@ -19,7 +19,13 @@ data class Book(
     val cover: String = "",
     val ebookUri: String = "",
     val ebookFormat: String = "epub",
+    /** The audiobook's own picture (usually square), kept beside the cover; empty when the server has none or the book is not from it. */
+    val audioCover: String = "",
 ) {
+    /** The cover to show while the audiobook is being played: the audio picture when its file exists, else the cover. */
+    val listeningCover: String
+        get() = audioCover.takeIf { it.isNotBlank() && java.io.File(it).isFile } ?: cover
+
     val duration
         get() = tracks.sumOf { it.duration }
 

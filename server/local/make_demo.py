@@ -2,14 +2,16 @@
 Ebooks (their editions and covers are dedicated to the public domain) and two LibriVox recordings (public domain)
 that go with two of them, so the server has real pairs to sync. The pictures in the README come from this library.
 
-    python server/local/make_demo.py <root> <downloads>
+    python server/local/make_demo.py <root> <downloads> [<comics>]
 
 <downloads> keeps the fetched files between runs (about 250 MB); <root> gets a Calibre-shaped library, an
 audiobook folder and a database seeded with two test accounts whose generated passwords are written to
-credentials.txt. Both folders belong under build/, which Git ignores. Syncing needs ffmpeg and ffprobe on PATH."""
-import hashlib, html, json, os, re, secrets, shutil, sqlite3, sys, time, urllib.request, zipfile
+credentials.txt. With <comics> it also lays out six public-domain comic issues from the Internet Archive there, as a
+comics folder (publisher, series, issue). All the folders belong under build/, which Git ignores. Syncing needs ffmpeg and ffprobe on PATH."""
+import hashlib, html, json, os, re, secrets, shutil, sqlite3, sys, time, urllib.parse, urllib.request, zipfile
 
 root, downloads = sys.argv[1], sys.argv[2]
+comics = sys.argv[3] if len(sys.argv) > 3 else None
 ebooks, audio, data = (os.path.join(root, d) for d in ('ebooks', 'audiobooks', 'data'))
 for d in (ebooks, audio, data, os.path.join(downloads, 'epub'), os.path.join(downloads, 'audio')):
     os.makedirs(d, exist_ok=True)
@@ -32,6 +34,14 @@ BOOKS = [  # Standard Ebooks path, title, author, series, index, first published
 RECORDINGS = [  # Internet Archive item (LibriVox), title, author, the volunteer who read it
     ('studyinscarlet_0811_librivox', 'A Study in Scarlet', 'Arthur Conan Doyle', 'Laurie Anne Walden'),
     ('timemachine_sjm_librivox', 'The Time Machine', 'H. G. Wells', 'Mark Nelson'),
+]
+COMICS = [  # Internet Archive item, file, SHA-256, size, folder and file name in the comics library
+    ('cowgirl-romances-008', 'Cowgirl Romances 008.cbz', '6108fc5a4708658619dbe63387bfec8956e818d50e657a77e2e14facc01c153c', 20765698, 'Fiction House/Cowgirl Romances (1951-1952)/Cowgirl Romances 008.cbz'),
+    ('cowgirl-romances-009', 'Cowgirl Romances 009.cbz', '4f59704c365e714dacfa9ce37603c216bcbcd51fb4980cd125b90d8bd619607a', 26155866, 'Fiction House/Cowgirl Romances (1951-1952)/Cowgirl Romances 009.cbz'),
+    ('cowgirl-romances-010', 'Cowgirl Romances 010.cbz', 'b2a1c235a88400610e2c84253edcd66b8f9c0cfe061e604df48e0a5ccaef215a', 75414247, 'Fiction House/Cowgirl Romances (1951-1952)/Cowgirl Romances 010.cbz'),
+    ('cowgirl-romances-011', 'Cowgirl Romances 011.cbz', '8e93dcd8209b29c06510b08ee20665c60c68202da7a03d938b6157ce5037ae90', 22940429, 'Fiction House/Cowgirl Romances (1951-1952)/Cowgirl Romances 011.cbz'),
+    ('hillman-pirates-comics-001', 'Hillman___Pirates_Comics_001.cbz', 'b250deff8c68883c59fa35d07b183d34f04f4e5cdca1c8d198d2d286e0bdb522', 20595974, 'Hillman Periodicals/Pirates Comics (1950)/Pirates Comics 001.cbz'),
+    ('koko-and-kola-001', 'Koko and Kola 001 (Magazine Enterprises) (1946) (c2c) (Mark Bowen) (unrefined version).cbz', '2a386507eb7bbc9eb20657d306ec13f4485b0e7f406ec7c5135fccc4160b0ee9', 66739753, 'Magazine Enterprises/Koko and Kola (1946)/Koko and Kola 001.cbz'),
 ]
 
 
@@ -107,6 +117,36 @@ for item, title, author, reader in RECORDINGS:
     # The sidecar Audiobookshelf would write: it names the reader, which the files' own tags do not.
     with open(os.path.join(folder, 'metadata.json'), 'w', encoding='utf-8') as f:
         json.dump({'title': title, 'authors': [author], 'narrators': [reader], 'publisher': 'LibriVox', 'language': 'English'}, f, indent=2)
+
+if comics:
+    # The files are only data: they are checked against the pinned hash and copied, never opened or run here.
+    for item, name, digest, size, target in COMICS:
+        kept = os.path.join(downloads, 'comics', item + '.cbz')
+        os.makedirs(os.path.dirname(kept), exist_ok=True)
+        fetch(f'https://archive.org/download/{item}/{urllib.parse.quote(name)}', kept)
+        with open(kept, 'rb') as f:
+            if hashlib.sha256(f.read()).hexdigest() != digest:
+                os.remove(kept)
+                sys.exit(f'{item}: the download does not match its pinned SHA-256; it was removed.')
+        target = os.path.join(comics, *target.split('/'))
+        if not os.path.exists(target):
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(kept, 'rb') as f:
+                is_7z = f.read(6) == b'7z\xbc\xaf\x27\x1c'
+            if is_7z:
+                # Some Internet Archive ".cbz" files are 7-Zip archives, which the server does not read: repack the pages
+                # as a ZIP (bsdtar, the `tar` that Windows ships, reads 7-Zip; the pages are images, so they are stored).
+                import subprocess, tempfile
+                with tempfile.TemporaryDirectory() as tmp:
+                    subprocess.run(['tar', '-xf', kept, '-C', tmp], check=True)
+                    with zipfile.ZipFile(target + '.part', 'w', zipfile.ZIP_STORED) as z:
+                        for dirpath, _, names in sorted(os.walk(tmp)):
+                            for n in sorted(names):
+                                full = os.path.join(dirpath, n)
+                                z.write(full, os.path.relpath(full, tmp).replace(os.sep, '/'))
+                os.replace(target + '.part', target)
+            else:
+                shutil.copyfile(kept, target)
 
 catalog = os.path.join(data, 'catalog.db')
 if not os.path.exists(catalog):

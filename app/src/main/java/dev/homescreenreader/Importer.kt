@@ -303,6 +303,7 @@ object Importer {
                         tracks = if (ebook) existing.tracks else tracks,
                         chapters = if (ebook) existing.chapters else chapters,
                         cover = book.cover.ifBlank { existing.cover },
+                        audioCover = book.audioCover.ifBlank { existing.audioCover },
                     )
             } else book = book.copy(tracks = tracks, chapters = chapters)
             val finalDir = File(context.filesDir, "library/${book.id}").apply { mkdirs() }

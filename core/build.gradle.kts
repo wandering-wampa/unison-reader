@@ -15,4 +15,6 @@ dependencies {
     api("org.jsoup:jsoup:1.21.2")
     compileOnly("com.microsoft.onnxruntime:onnxruntime:1.31.1")
     compileOnly("org.json:json:20250517")
+    testImplementation(kotlin("test-junit"))
+    testImplementation("org.json:json:20250517")
 }

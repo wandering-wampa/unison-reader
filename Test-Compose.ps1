@@ -12,8 +12,12 @@
 #                                  the published path: no build at all; pulls that image and runs it with compose.yaml and the .env, then the same
 #   .\Test-Compose.ps1 -Down       remove the container, its image (a pulled one too) and the folder
 #
+#   .\Test-Compose.ps1 -Comics D:\path\to\comics
+#                                  any of the above, with that folder as the comics library (UNISON_COMICS in the .env, mounted read-only);
+#                                  without it comics stay off, as the .env.example has them
+#
 # The libraries are the throwaway ones Start-LocalServer.ps1 makes (build\local-server) when they are there, else two empty folders.
-param([switch]$Down, [switch]$NoBuild, [switch]$FromSource, [string]$Image, [string]$Ebooks, [string]$Audiobooks)
+param([switch]$Down, [switch]$NoBuild, [switch]$FromSource, [string]$Image, [string]$Ebooks, [string]$Audiobooks, [string]$Comics)
 $ErrorActionPreference = 'Stop'
 $stage = Join-Path $PSScriptRoot 'build\compose-test'
 $marker = Join-Path $PSScriptRoot 'build\compose-test-started-docker'
@@ -67,8 +71,9 @@ if (-not $Ebooks) { $Ebooks = Join-Path $fixture 'ebooks'; if (-not (Test-Path $
 if (-not $Audiobooks) { $Audiobooks = Join-Path $fixture 'audiobooks'; if (-not (Test-Path $Audiobooks)) { $Audiobooks = New-Item -ItemType Directory -Force "$stage\audiobooks" } }
 # .env is .env.example with the two folders and the image name filled in and nothing else touched: the rest must work as it stands.
 $lines = Get-Content (Join-Path $PSScriptRoot 'server\deploy\.env.example') | ForEach-Object {
-    if ($_ -match '^UNISON_AUDIOBOOKS=') { "UNISON_AUDIOBOOKS=$("$Audiobooks" -replace '\\', '/')" } elseif ($_ -match '^UNISON_EBOOKS=') { "UNISON_EBOOKS=$("$Ebooks" -replace '\\', '/')" } elseif ($_ -match '^#\s*UNISON_IMAGE=') { "UNISON_IMAGE=$(if ($Image) { $Image } else { 'unisonserver:local' })" } else { $_ }
+    if ($_ -match '^UNISON_AUDIOBOOKS=') { "UNISON_AUDIOBOOKS=$("$Audiobooks" -replace '\\', '/')" } elseif ($_ -match '^UNISON_EBOOKS=') { "UNISON_EBOOKS=$("$Ebooks" -replace '\\', '/')" } elseif ($Comics -and $_ -match '^#\s*UNISON_COMICS=') { "UNISON_COMICS=$("$Comics" -replace '\\', '/')" } elseif ($_ -match '^#\s*UNISON_IMAGE=') { "UNISON_IMAGE=$(if ($Image) { $Image } else { 'unisonserver:local' })" } else { $_ }
 }
+if ($Comics -and -not (Test-Path $Comics -PathType Container)) { throw "The comics folder $Comics does not exist." }
 Set-Content "$stage\.env" $lines
 
 Push-Location $stage

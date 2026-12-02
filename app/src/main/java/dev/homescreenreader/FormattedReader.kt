@@ -267,6 +267,18 @@ class FormattedReader(
         }
     }
 
+    /**
+     * The window is about to change size (a rotation handled in place): the page notes the sentence it shows, so that once
+     * foliate has laid the chapter out again it can go back to it quietly (nothing is published as the reader's own move).
+     */
+    fun willResize(following: Boolean) { if (isReaderReady && !isCacheRenderer) evaluateJavascript("window.readerWillResize?.($following)", null) }
+
+    /** What the page found at its last resize, as JSON: the sentence noted before, the first one after, the flow and the size (null before any). */
+    internal fun lastResize(callback: (String) -> Unit) { if (isReaderReady) evaluateJavascript("window.readerLastResize?.()") { callback(it) } else callback("null") }
+
+    /** The first sentence the page shows, by the rule the place is published by; -1 when unknown. */
+    internal fun firstSentence(callback: (Int) -> Unit) = visible { first, _ -> callback(first) }
+
     /** The person's own highlighted sentences, drawn in the page. */
     fun setMarks(ids: List<Int>) {
         if (isReaderReady) evaluateJavascript("window.readerMarks(${JSONArray(ids)})", null)

@@ -31,7 +31,7 @@ COPY --from=fetch /fetch/foliate-js vendor/foliate-js
 RUN sh ./gradlew --configure-on-demand --no-daemon --console=plain :server:installDist
 
 FROM eclipse-temurin:21-jre-jammy
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libarchive-tools && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/server/build/install/server/ /app/
 RUN chmod +x /app/bin/server
 COPY --from=fetch /fetch/model.onnx /app/model.onnx

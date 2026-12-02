@@ -18,6 +18,19 @@ class ReaderInstrumentation : Instrumentation() {
         start()
     }
 
+    /** The newest MainActivity instance created in this process, for modes that must follow a recreation (`rotation`). */
+    @Volatile internal var liveMain: MainActivity? = null
+
+    override fun callActivityOnCreate(activity: Activity, icicle: Bundle?) {
+        if (activity is MainActivity) liveMain = activity
+        super.callActivityOnCreate(activity, icicle)
+    }
+
+    override fun callActivityOnCreate(activity: Activity, icicle: Bundle?, persistentState: PersistableBundle?) {
+        if (activity is MainActivity) liveMain = activity
+        super.callActivityOnCreate(activity, icicle, persistentState)
+    }
+
     private fun report(s: String) {
         sendStatus(0, Bundle().apply { putString("stream", s + "\n") })
     }
@@ -46,6 +59,10 @@ class ReaderInstrumentation : Instrumentation() {
                 "server" -> server()
                 "auto" -> auto()
                 "placeplay" -> placePlay()
+                "widget" -> pinWidget()
+                "comic" -> comic()
+                "rotation" -> preservingReadingPreferences { RotationChecks(this) { report(it) }.run() }
+                "layout" -> preservingReadingPreferences { LayoutChecks(this, args) { report(it) }.run() }
                 else -> error("Unknown mode")
             }
             result.putString("stream", "PASS: $mode\n")
@@ -54,6 +71,137 @@ class ReaderInstrumentation : Instrumentation() {
             result.putString("stream", "FAIL: ${e.stackTraceToString()}\n")
             finish(Activity.RESULT_CANCELED, result)
         }
+    }
+
+    /**
+     * The comic reader on an install signed in to a server with comics: opens the first ready issue of the first series by its
+     * route, turns forward three times and back once through the view, and checks that the anchor, the kept place and the
+     * number of live page bitmaps follow; then leaves the reader with the server out of reach and checks that the place stays
+     * owed and a read session was queued. The issue's place is put back at the end. Not in the default set of modes.
+     */
+    private fun comic() {
+        val c = targetContext
+        val s = ReadingState(c)
+        val client = Server.client(s) ?: error("This install is not signed in to a server")
+        val library = ServerClient.comicLibrary(client.comicsJson() ?: error("The server has no comics"))
+        check(library.enabled && library.series.isNotEmpty()) { "The server has no comic series" }
+        val series = library.series.first()
+        val issue = ServerClient.comicSeriesDetail(client.comicSeriesJson(series.id)).issues.firstOrNull { it.status == "ready" && it.pages >= 6 } ?: error("No ready issue of ${series.name} has six pages")
+        val original = client.comicPosition(issue.id)
+        val address = s.serverUrl // put back in the end, whatever happens: a failed run must not leave the install pointing at nothing
+        val store = Comics.of(c)
+        fun waitFor(what: String, seconds: Int = 20, test: () -> Boolean) { val end = SystemClock.elapsedRealtime() + seconds * 1000; while (SystemClock.elapsedRealtime() < end) { if (test()) return; Thread.sleep(150) }; error(what) }
+        fun queued() = s.pendingSessions().let { a -> (0 until a.length()).count { a.getJSONObject(it).optString("work") == "comic:${issue.id}" } }
+        val activity = startActivitySync(Intent(c, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+        try {
+            waitFor("The app did not start") { !activity.isFinishing && activity.window.decorView.isAttachedToWindow }
+            runOnMainSync { activity.open("comic:${issue.id}") }
+            var view: ComicReaderView? = null
+            waitFor("The reader did not open") { runOnMainSync { view = activity.comicScreens.readerView }; view != null }
+            val v = view!!
+            runOnMainSync { v.twoPages = false }
+            fun bitmaps(): Int { var n = 0; runOnMainSync { n = v.liveBitmaps }; return n }
+            fun anchor(): Int { var n = -1; runOnMainSync { n = v.current }; return n }
+            waitFor("The first page did not show") { bitmaps() >= 1 }
+            report("Comic ${series.name} ${Comics.issueText(issue)}: opened at page ${anchor() + 1} of ${issue.pages}")
+            // A jump to the first page is the reader's own move; the three turns forward and one back follow it.
+            runOnMainSync { v.goTo(0) }
+            waitFor("The jump to the first page did not land") { anchor() == 0 }
+            for ((call, expected) in listOf("next" to 1, "next" to 2, "next" to 3, "previous" to 2)) {
+                runOnMainSync { if (call == "next") v.next() else v.previous() }
+                waitFor("Page ${expected + 1} did not show after $call (at ${anchor() + 1})") { anchor() == expected }
+                val kept = store.place(issue.id)?.page
+                check(kept == expected) { "The kept place is $kept after $call, expected $expected" }
+                waitFor("Too many page bitmaps alive: ${bitmaps()}", 5) { bitmaps() in 1..5 }
+                Thread.sleep(700)
+            }
+            report("Turned 3 forward and 1 back: anchor, kept place and bitmaps (${bitmaps()}) agree")
+            // Panel by panel: stepping inside a scene keeps the page, one more step turns it, and going back lands on the last stop.
+            var havePanels = false
+            try { waitFor("No panel data", 20) { var d = false; runOnMainSync { d = v.panelData != null }; d }; havePanels = true } catch (e: IllegalStateException) { report("Panels: the server has none for this issue, panel part skipped") }
+            if (havePanels) {
+                val wasOn = v.panelsOn
+                try {
+                    runOnMainSync { v.panelsOn = true }
+                    fun inPanels(): Boolean { var b = false; runOnMainSync { b = v.inPanelView }; return b }
+                    fun stopIdx(): Int { var n = -9; runOnMainSync { n = v.stopIndex }; return n }
+                    fun stopCnt(): Int { var n = -9; runOnMainSync { n = v.stopCount }; return n }
+                    fun decided(): Boolean { var b = false; runOnMainSync { b = v.stopsDecided }; return b }
+                    var tries = 0
+                    while (true) {
+                        waitFor("The scene's stops were not decided") { decided() }
+                        runOnMainSync { v.enterPanelView() }
+                        if (inPanels()) break
+                        check(++tries <= 10) { "No page among ten has panels" }
+                        val from = anchor()
+                        runOnMainSync { v.next() }
+                        waitFor("The page did not turn while looking for panels") { anchor() != from }
+                    }
+                    val page = anchor(); val n = stopCnt()
+                    check(n >= 1) { "Panel view with $n stops" }
+                    while (stopIdx() < n - 1) {
+                        val at = stopIdx()
+                        runOnMainSync { v.next() }
+                        waitFor("The stop did not move on from ${at + 1} of $n") { stopIdx() == at + 1 }
+                        check(anchor() == page) { "A step inside the scene changed the page to ${anchor()}" }
+                    }
+                    runOnMainSync { v.next() }
+                    waitFor("The step past the last stop did not turn the page") { anchor() != page }
+                    waitFor("The new scene's stops were not decided") { decided() }
+                    check(!inPanels() || stopIdx() == 0) { "The next scene opened at stop ${stopIdx()}, expected the first or whole" }
+                    runOnMainSync { v.previous() }
+                    waitFor("Going back did not return to page ${page + 1}") { anchor() == page }
+                    waitFor("The earlier scene's stops were not decided") { decided() }
+                    check(inPanels() && stopIdx() == stopCnt() - 1) { "Going back landed on stop ${stopIdx()} of ${stopCnt()}, expected the last" }
+                    val kept = store.place(issue.id)?.page
+                    check(kept != null && kept in 0 until issue.pages) { "The kept place is $kept after the panel steps" }
+                    report("Panel view: $n stops on page ${page + 1} stepped inside the page, the next step turned it, back landed on the last stop; the place is page ${kept!! + 1}")
+                } finally {
+                    runOnMainSync { v.panelsOn = wasOn; v.leavePanelView() }
+                }
+                runOnMainSync { v.goTo(2) }
+                waitFor("The jump back to page 3 did not land") { anchor() == 2 }
+            }
+            Thread.sleep(3500) // a session shorter than three seconds is not queued
+            val before = queued()
+            // Leave with the server out of reach: the place stays owed and the session waits in the queue.
+            s.serverUrl = "http://127.0.0.1:9"
+            // The earlier turns have been saved by now (the place is sent about two seconds after a turn): one more turn with the server out of reach is the place that stays owed.
+            runOnMainSync { v.next() }
+            waitFor("Page 4 did not show after the last turn (at ${anchor() + 1})") { anchor() == 3 }
+            runOnMainSync { activity.open("comicSeries:${series.id}") }
+            Thread.sleep(500)
+            check(queued() == before + 1) { "Leaving the reader queued ${queued() - before} comic sessions, expected 1" }
+            check(store.place(issue.id)?.dirty == true) { "The place is not owed after leaving with no server" }
+            s.serverUrl = address
+            check(store.flush(client) >= 1 && store.place(issue.id)?.dirty == false) { "The owed place did not reach the server" }
+            Server.flushSessions(c)
+            report("Left the reader: the place stayed owed with no server, one read session was queued, both were sent when the server returned")
+            // The series on and off My shelf: kept here at once, owed with no server, sent when it returns, and the server's list says the same.
+            val wasShelved = store.seriesShelved(series.id)
+            try {
+                store.setShelved("series", series.id, !wasShelved)
+                check(store.seriesShelved(series.id) == !wasShelved) { "The shelf change did not show at once" }
+                store.pushShelf(client)
+                check(ServerClient.comicShelf(client.comicShelfJson() ?: error("No shelf route")).any { it.kind == "series" && it.id == series.id } == !wasShelved) { "The server's shelf does not say the series is ${if (wasShelved) "off" else "on"} it" }
+                store.setShelved("series", series.id, wasShelved); store.pushShelf(client)
+                check(ServerClient.comicShelf(client.comicShelfJson()!!).any { it.kind == "series" && it.id == series.id } == wasShelved) { "The series did not go back to where it was on the shelf" }
+                report("Shelf: ${series.name} went on and off My shelf and the server agreed each time")
+            } finally { runCatching { store.setShelved("series", series.id, wasShelved); store.pushShelf(client) } }
+        } finally {
+            s.serverUrl = address
+            runCatching { val p = client.putComicPosition(issue.id, original.page, null); store.adopt(issue.id, p.place, issue.pages) }
+        }
+    }
+
+    /** Asks the launcher to pin the home-screen widget (the launcher shows a dialog to accept; the test run does not press it). */
+    private fun pinWidget() {
+        // The platform only takes the request from an app with a foreground activity.
+        startActivitySync(Intent(targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        val manager = android.appwidget.AppWidgetManager.getInstance(targetContext)
+        check(manager.isRequestPinAppWidgetSupported) { "The launcher cannot pin widgets" }
+        check(manager.requestPinAppWidget(android.content.ComponentName(targetContext, UnisonWidget::class.java), null, null)) { "Pin request refused" }
+        report("Pin requested: accept the launcher's dialog")
     }
 
     private fun preservingReadingPreferences(action: () -> Unit) {
@@ -675,6 +823,32 @@ class ReaderInstrumentation : Instrumentation() {
         }
         check((js("JSON.parse(window.readerToc()).length").toIntOrNull() ?: 0) > 10) {
             "Publisher table of contents missing"
+        }
+        // A selection from inside one sentence to inside the next must name both (the menu's Highlight, Note and Listen use the span);
+        // the sentences meet with no space between their text nodes wherever the book breaks a line with a <br>. Driven here by a
+        // selection made in the page, over every pair of neighbouring sentences of the chapter on screen.
+        js(
+            "window.__spanAnswer=null;(()=>{const v=document.querySelector('foliate-view');const c=v.renderer.getContents()[0];const doc=c.doc;" +
+            "const w=doc.createTreeWalker(doc.body,NodeFilter.SHOW_TEXT);const nodes=[],offs=[];let bare='';" +
+            "while(w.nextNode()){const n=w.currentNode;if(n.parentElement.closest('script,style'))continue;for(let i=0;i<n.length;i++){if(/\\s/.test(n.data[i]))continue;bare+=n.data[i];nodes.push(n);offs.push(i)}}" +
+            "return fetch('/book-info').then(r=>r.json()).then(info=>{const ps=info.passages.filter(p=>p.section===c.index);let tested=0;const bad=[];let from=0;" +
+            "const at=p=>{const t=p.text.replace(/\\s+/g,'');const s=bare.indexOf(t,from);if(s<0||t.length<12)return null;from=s;return[s,s+t.length-1]};" +
+            "for(let k=0;k+1<ps.length&&tested<25;k++){const a=at(ps[k]);if(!a)continue;const q=ps[k+1],t=q.text.replace(/\\s+/g,''),s=bare.indexOf(t,a[1]);if(s!==a[1]+1||t.length<12)continue;" +
+            "const r=doc.createRange();r.setStart(nodes[a[1]-2],offs[a[1]-2]);r.setEnd(nodes[s+3],offs[s+3]+1);const sel=doc.getSelection();sel.removeAllRanges();sel.addRange(r);" +
+            "const span=window.readerSelectionSpan();tested++;if(!span||span[0]!==ps[k].id||span[1]!==q.id)bad.push([ps[k].id,q.id,span])}" +
+            "doc.getSelection().removeAllRanges();window.__spanAnswer=JSON.stringify({tested,bad:bad.slice(0,5)})})})()"
+        )
+        // evaluateJavascript does not wait for a promise: ask again until the page has the answer.
+        var spanAnswer = "none"
+        val spanDeadline = SystemClock.elapsedRealtime() + 8000
+        while (!spanAnswer.contains("tested") && SystemClock.elapsedRealtime() < spanDeadline) {
+            Thread.sleep(300)
+            spanAnswer = js("window.__spanAnswer||'none'")
+        }
+        // js() hands a string back JSON-encoded, so its quotes arrive as \" : read the answer without the backslashes.
+        spanAnswer = spanAnswer.replace("\\", "")
+        check(spanAnswer.contains("tested") && spanAnswer.contains("\"bad\":[]") && !spanAnswer.contains("\"tested\":0")) {
+            "A selection across two neighbouring sentences did not name both: $spanAnswer"
         }
         val highlight =
             js(

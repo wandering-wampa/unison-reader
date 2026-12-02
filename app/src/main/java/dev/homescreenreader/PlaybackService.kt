@@ -172,15 +172,16 @@ class PlaybackService : MediaLibraryService() {
                                 isPlayingSnapshot = isPlaying
                                 if (isPlaying) playedHere = book?.id
                                 lastPlayedAt = SystemClock.elapsedRealtime()
-                                if (isPlaying) { if (listenStart == 0L) listenStart = System.currentTimeMillis(); book?.id?.let { state.listened(it, System.currentTimeMillis()) } } else { closeListening(); persist(); sendPlace() }
+                                if (isPlaying) { if (listenStart == 0L) listenStart = System.currentTimeMillis(); book?.id?.let { state.listened(it, System.currentTimeMillis()); state.playedAt(it, System.currentTimeMillis()) } } else { closeListening(); persist(); sendPlace() }
                                 // Played on by hand after the timer stopped it: the shake window closes.
                                 if (isPlaying && !sleepActive() && sleepEndedAt > 0) { sleepEndedAt = 0; listenForShake(false) }
                                 persist()
+                                UnisonWidget.refresh(this@PlaybackService)
                             }
 
                             // Told to play and not sounding yet (the book is opening, the stream is filling): the play
                             // buttons show that. Held back by the system (a call, say), the player is ready, not this.
-                            override fun onEvents(player: Player, events: Player.Events) { startingSnapshot = startingNow() }
+                            override fun onEvents(player: Player, events: Player.Events) { val was = startingSnapshot; startingSnapshot = startingNow(); if (was != startingSnapshot) UnisonWidget.refresh(this@PlaybackService) }
 
                             override fun onPlayerError(error: PlaybackException) {
                                 android.util.Log.e("ReaderAudio", "Playback failed", error)
@@ -248,6 +249,7 @@ class PlaybackService : MediaLibraryService() {
                                         IllegalStateException("Import audio first")
                                     )
                             book = selected
+                            UnisonWidget.refresh(this@PlaybackService)
                             val future = com.google.common.util.concurrent.SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
                             // Nothing is loaded and nothing played here: another device may have moved a server book on.
                             placeFirst(selected.id) { _ ->
@@ -303,6 +305,7 @@ class PlaybackService : MediaLibraryService() {
                                 handler.post {
                                     closeListening(); persist()
                                     book = selected; state.active = selected.id; state.follow(selected.id, true); state.listened(selected.id, System.currentTimeMillis())
+                                    UnisonWidget.refresh(this@PlaybackService)
                                     val (index, position) = startOf(selected, state.audio(selected.id))
                                     future.set(MediaSession.MediaItemsWithStartPosition(itemsFor(selected), index, position))
                                     handler.post { if (book?.id == selected.id) player.setPlaybackSpeed(state.speed(selected.id)) }
@@ -346,7 +349,7 @@ class PlaybackService : MediaLibraryService() {
             .setMediaType(MediaMetadata.MEDIA_TYPE_AUDIO_BOOK_CHAPTER)
             .setIsBrowsable(false)
             .setIsPlayable(true)
-            .setArtworkUri(selected.cover.takeIf { it.isNotBlank() }?.let { android.net.Uri.fromFile(java.io.File(it)) })
+            .setArtworkUri(selected.listeningCover.takeIf { it.isNotBlank() }?.let { android.net.Uri.fromFile(java.io.File(it)) })
             .build()
 
     // ---- The browse tree. Only books with audio that are on this device (streamed or downloaded) can be played from it.
@@ -356,9 +359,9 @@ class PlaybackService : MediaLibraryService() {
     private val thumbs = HashMap<String, ByteArray?>()
     /** The cover as a small JPEG: a browser in another process cannot open the app's own files. */
     private fun thumb(b: Book): ByteArray? = synchronized(thumbs) {
-        thumbs.getOrPut(b.id) {
+        thumbs.getOrPut(b.id + "|" + b.listeningCover) {
             runCatching {
-                val path = b.cover.takeIf { it.isNotBlank() } ?: return@runCatching null
+                val path = b.listeningCover.takeIf { it.isNotBlank() } ?: return@runCatching null
                 val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }; android.graphics.BitmapFactory.decodeFile(path, bounds)
                 var sample = 1; while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 320) sample *= 2
                 val bitmap = android.graphics.BitmapFactory.decodeFile(path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }) ?: return@runCatching null
@@ -463,6 +466,7 @@ class PlaybackService : MediaLibraryService() {
             val (index, position) = startOf(selected, state.audio(selected.id))
             book = selected
             state.active = selected.id
+            UnisonWidget.refresh(this)
             player.setMediaItems(itemsFor(selected), index, position)
             player.prepare()
             player.setPlaybackSpeed(state.speed(selected.id))
@@ -567,6 +571,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private var lastSent = 0L
+    private var lastWidget = 0L
 
     /**
      * The place to the server, every twenty seconds while playing and on pause, so listening from the player sheet or
@@ -618,7 +623,11 @@ class PlaybackService : MediaLibraryService() {
                     val left = sleepRemaining()
                     if (left <= 0) endSleep() else player.volume = if (left < FADE_MS) (left.toFloat() / FADE_MS).coerceIn(.05f, 1f) else 1f
                 }
-                if (player.isPlaying) { persist(); if (SystemClock.elapsedRealtime() - lastSent > 20_000) sendPlace() }
+                if (player.isPlaying) {
+                    persist(); if (SystemClock.elapsedRealtime() - lastSent > 20_000) sendPlace()
+                    // The widget's progress line moves with the save, a few times a minute.
+                    if (SystemClock.elapsedRealtime() - lastWidget > 15_000) { lastWidget = SystemClock.elapsedRealtime(); UnisonWidget.refresh(this@PlaybackService, progressOnly = true) }
+                }
                 showSleep()
                 // Quarter-second steps while a timer runs, so a chapter end is met within a word or two.
                 handler.postDelayed(this, if (sleepActive()) 250 else 1000)
@@ -634,6 +643,8 @@ class PlaybackService : MediaLibraryService() {
         player.release()
         db.close()
         instance = null
+        isPlayingSnapshot = false; startingSnapshot = false
+        UnisonWidget.refresh(this)
         super.onDestroy()
     }
 
@@ -689,6 +700,18 @@ class PlaybackService : MediaLibraryService() {
             s.book = null
             runCatching { s.player.stop(); s.player.clearMediaItems() }
             isPlayingSnapshot = false
+            UnisonWidget.refresh(s)
+        }
+
+        /**
+         * Moves the loaded book by `by` milliseconds (the notification's own back and forward, for the widget) when a
+         * running service holds one; false when none does, and the caller moves the saved place instead.
+         */
+        fun skip(by: Long): Boolean {
+            val s = instance ?: return false
+            if (s.book == null) return false
+            s.handler.post { if (s.book != null) { s.seek(s.position() + by); s.persist(); UnisonWidget.refresh(s, progressOnly = true) } }
+            return true
         }
 
         private const val ROOT = "root"

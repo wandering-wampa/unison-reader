@@ -13,21 +13,50 @@ class ReadingAppearance(private val activity: Activity, private val changed: () 
     private val dialog = BottomSheetDialog(activity)
     private val body = ui.column()
     private var tab = 0
+    private val root = ui.column().apply {
+        setPadding(ui.dp(22), ui.dp(12), ui.dp(22), ui.dp(16))
+        background = ui.shape(ui.paper, 24)
+        clipToOutline = true
+    }
+    private val tabs = ui.row()
+    private val tabsHost = FrameLayout(activity)
+    private var tabButtons = emptyList<com.google.android.material.button.MaterialButton>()
+    private var bodyScroll: ScrollView? = null
+    val isShowing get() = dialog.isShowing
+
+    /** The room the sheet's content has: the sheet's own width once it is laid out (a bottom sheet is narrower than a wide screen), else the screen's, up to the sheet's widest. */
+    private fun available() = (if (root.width > 0) root.width else minOf(activity.resources.displayMetrics.widthPixels, dialog.behavior.maxWidth.takeIf { it > 0 } ?: Int.MAX_VALUE)) - ui.dp(44)
+    private fun sheetHeight() = (activity.resources.displayMetrics.heightPixels * .76).toInt()
+
+    /** The tabs in one row when they fit, else in a row that scrolls. */
+    private fun layoutTabs() {
+        tabsHost.removeAllViews(); tabs.removeAllViews()
+        val tabWidth = tabButtons.maxOf { it.paint.measureText(it.text.toString()).toInt() + ui.dp(26) }
+        val fit = tabWidth * tabButtons.size <= available()
+        tabButtons.forEach { tabs.addView(it, LinearLayout.LayoutParams(if (fit) 0 else tabWidth, -2, if (fit) 1f else 0f).apply { marginEnd = ui.dp(3) }) }
+        if (fit) tabsHost.addView(tabs, FrameLayout.LayoutParams(-1, -2)) else tabsHost.addView(HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = true; addView(tabs) }, FrameLayout.LayoutParams(-1, -2))
+    }
+
+    /** The screen was turned while the sheet is open: its height and its rows are drawn again for the new size, where it was (the same tab, the same place in it). */
+    fun configurationChanged() {
+        if (!dialog.isShowing) return
+        root.layoutParams.height = sheetHeight()
+        root.afterNextLayout {
+            val y = bodyScroll?.scrollY ?: 0
+            layoutTabs(); render()
+            bodyScroll?.post { bodyScroll?.scrollTo(0, y) }
+        }
+        root.requestLayout()
+    }
 
     fun show() {
-        val root = ui.column().apply {
-            setPadding(ui.dp(22), ui.dp(12), ui.dp(22), ui.dp(16))
-            background = ui.shape(ui.paper, 24)
-            clipToOutline = true
-        }
         val heading = ui.row()
         heading.addView(ui.text("Make it yours", 25f, true), LinearLayout.LayoutParams(0, -2, 1f))
         heading.addView(ui.icon("close", "Close reading appearance") { dialog.dismiss() })
         root.addView(heading)
         root.addView(ui.text("Your book. Your way of reading.", 13f).apply { setTextColor(ui.muted) })
         ui.space(root, 14)
-        val tabs = ui.row()
-        val tabButtons = listOf("Type & layout", "Page turns", "Controls").mapIndexed { i, label ->
+        tabButtons = listOf("Type & layout", "Page turns", "Controls").mapIndexed { i, label ->
             ui.button(label, i == tab) { tab = i; render();
                 for (n in 0 until tabs.childCount) {
                     (tabs.getChildAt(n) as com.google.android.material.button.MaterialButton).apply {
@@ -38,15 +67,12 @@ class ReadingAppearance(private val activity: Activity, private val changed: () 
                 }
             }.apply { textSize = 12f; setSingleLine(true); setPadding(ui.dp(10), 0, ui.dp(10), 0) }
         }
-        val available = activity.resources.displayMetrics.widthPixels - ui.dp(44)
-        val tabWidth = tabButtons.maxOf { it.paint.measureText(it.text.toString()).toInt() + ui.dp(26) }
-        val fit = tabWidth * tabButtons.size <= available
-        tabButtons.forEach { tabs.addView(it, LinearLayout.LayoutParams(if (fit) 0 else tabWidth, -2, if (fit) 1f else 0f).apply { marginEnd = ui.dp(3) }) }
-        if (fit) root.addView(tabs) else root.addView(HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = true; addView(tabs) })
+        root.addView(tabsHost)
         ui.space(root, 8)
-        root.addView(ScrollView(activity).apply { isFillViewport = false; addView(body) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(ScrollView(activity).apply { isFillViewport = false; addView(body); bodyScroll = this }, LinearLayout.LayoutParams(-1, 0, 1f))
         dialog.setContentView(root)
-        root.layoutParams.height = (activity.resources.displayMetrics.heightPixels * .76).toInt()
+        layoutTabs()
+        root.layoutParams.height = sheetHeight()
         dialog.behavior.state = com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED
         dialog.behavior.skipCollapsed = true
         render(); dialog.show()
@@ -55,7 +81,7 @@ class ReadingAppearance(private val activity: Activity, private val changed: () 
     private fun apply() { changed() }
     private fun title(text: String) { ui.space(body, 16); body.addView(ui.caption(text.uppercase())); ui.space(body, 8) }
     private fun choices(labels: List<String>, selected: Int, onSelect: (Int) -> Unit) {
-        val available = activity.resources.displayMetrics.widthPixels - ui.dp(44)
+        val available = available()
         val labelPaint = ui.text("", 12f).paint
         val itemWidth = labels.maxOf { labelPaint.measureText(it).toInt() + ui.dp(22) }.coerceAtLeast(ui.dp(48))
         val columns = (available / itemWidth).coerceAtLeast(1).coerceAtMost(if (labels.size > 4) 3 else labels.size.coerceAtMost(4))
@@ -75,7 +101,7 @@ class ReadingAppearance(private val activity: Activity, private val changed: () 
         heading.addView(ui.text(label, 14f), LinearLayout.LayoutParams(0, -2, 1f))
         val number = ui.text(unit(value), 13f).apply { setTextColor(ui.muted) }
         heading.addView(number); body.addView(heading)
-        body.addView(SeekBar(activity).apply {
+        val bar = SeekBar(activity).apply {
             this.min = min; this.max = max; progress = value; contentDescription = label
             progressTintList = ColorStateList.valueOf(ui.olive); thumbTintList = ColorStateList.valueOf(ui.olive)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -83,7 +109,9 @@ class ReadingAppearance(private val activity: Activity, private val changed: () 
                 override fun onStopTrackingTouch(s: SeekBar) { update(s.progress); apply() }
                 override fun onProgressChanged(s: SeekBar, v: Int, user: Boolean) { number.text = unit(v) }
             })
-        }, LinearLayout.LayoutParams(-1, ui.dp(44)))
+        }
+        // The bar keeps room for its thumb at both ends: the margin takes that room back, so the track runs from the label's left edge to the figure's right edge.
+        body.addView(bar, LinearLayout.LayoutParams(-1, ui.dp(44)).apply { marginStart = -bar.paddingLeft; marginEnd = -bar.paddingRight })
     }
     private fun toggle(label: String, checked: Boolean, update: (Boolean) -> Unit) {
         body.addView(MaterialSwitch(activity).apply {
@@ -137,4 +165,11 @@ class ReadingAppearance(private val activity: Activity, private val changed: () 
         }
         ui.space(body, 20)
     }
+}
+
+/** Runs [action] once after this view has next been laid out (a change of size, say), outside the layout pass itself. */
+internal fun View.afterNextLayout(action: () -> Unit) {
+    addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+        override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int, oldL: Int, oldT: Int, oldR: Int, oldB: Int) { v.removeOnLayoutChangeListener(this); v.post(action) }
+    })
 }

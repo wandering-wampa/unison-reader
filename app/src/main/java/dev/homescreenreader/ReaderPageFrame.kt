@@ -332,7 +332,15 @@ class ReaderPageFrame(context: Context, val reader: FormattedReader) : FrameLayo
         cache.schedule()
     }
     fun cancelTurn() { if (curling && !resolving) resolve(false) else if (!curling) cleanUp() }
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) { super.onSizeChanged(w,h,oldw,oldh); if (busy && (w != oldw || h != oldh)) cancelTurn() }
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w,h,oldw,oldh)
+        if (w == oldw && h == oldh) return
+        if (busy) cancelTurn()
+        // A rotation in place: the cached neighbouring pages (and the meshes made from them) are pictures at the old size. They are
+        // never shown (the cache's layout key includes the frame's size), but they are dropped now and made again once the page has settled.
+        // A curl that is still resolving holds one of those pictures: the drop waits for it (cleanUp).
+        if (oldw > 0 && oldh > 0) { if (busy) resetCacheOnIdle = true else { cache.invalidate(); cache.schedule() } }
+    }
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(visibility)
         if(visibility==VISIBLE)cache.schedule() else { cache.pause(); cancelTurn() }

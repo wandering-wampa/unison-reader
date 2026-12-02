@@ -2,6 +2,26 @@
 
 Versions before 0.11.0 were not published: the first release in this repository is 0.11.0. They are listed for the record.
 
+## 0.15.1 (2026-12-02)
+
+- Phone: the wordmark at the top of the app and on the sign-in screen reads "Unison".
+- Phone: with three continue cards, Home opens with all three whole above the bottom bar. The spacing around and inside the cards gives way, never the text or the buttons; on a screen too short for that the cards keep their size and the page scrolls.
+- Phone: on a wide screen (a tablet, a phone in landscape) Home is a centred column instead of stretching across, and on a narrow card the continue buttons read "Read", "Listen" and "Continue".
+
+## 0.15.0 (2026-12-02)
+
+- The comic reader, on the phone and on the web, can show one panel at a time. The server works out the panels of every comic page in the background; double tap (phone) or double click (web) a panel to zoom to it with the rest dimmed, step with taps on the edges, swipes or the arrow keys, and leave by pinching out, double tapping the middle, pressing Escape or turning off the "Panel by panel" switch. Pages with no clear panels stay whole. The choice is remembered per person, and issues kept on the phone carry their panels for reading offline.
+- Phone: the app works in portrait and landscape, and a rotation keeps the page, typed text, open dialogs and playback. Wide screens show lists in columns and put a book's cover beside its details. Journal moved from the bottom bar to an icon in the top bar. Large system text no longer wraps tab labels or buttons or cuts the mini player, and a name in Settings is never cut beside its buttons.
+- Home shows up to three continue cards, one per kind (reading, listening, comics; a paired book that is both is one card with Read and Listen), newest first, in place of the single "Continue your story" hero, on the web (My Shelf) and the phone. The server's new `GET /api/me/continue` answers the list; an issue never opened shows 0%, and a cover with no picture never breaks its title inside a word.
+- Phone: a home-screen widget (2 cells wide, 3 high, resizable) shows the audiobook's whole cover and progress with back 15 seconds, play or pause and forward 30 seconds buttons; tapping the cover opens the player.
+- The server keeps an audiobook's own picture (usually square) beside a work's cover, even when an ebook's cover is the one shown, and serves it at `/api/works/{id}/cover?kind=audio`; the phone shows it in the player, widget and media notification while an audiobook plays.
+- Web: a Comics section when the server has a comics folder, with the series grid, a series page, a reader (one or two pages, right to left, zoom), a saved place per person that asks before it moves, and comic reading in the statistics.
+- Phone and web: comics can be put on My shelf, as a whole series or as single issues, and sit among the books in On my shelf and in Finished. Two or more shelved issues of one series become one folder tile (one for the issues still to read, one for the read ones); a folder's page lists its issues, with All issues and Add whole series. The server keeps the shelf per person (`/api/me/comics/shelf`).
+- My shelf: the Finished section folds. It is closed each time the page is opened. On the web, shelf cards have an options button to remove a book, a comic or a folder from the shelf, and a folder's page has Remove all.
+- Fixes: a selection across sentences names each sentence even when the line was cut between two text nodes; a button whose label changes (Want to read) is no longer cut at large text sizes; buttons and text fields are at least 48 dp each way; the comic reader's page counters stay on one line.
+- Phone: a Comics section when the server has a comics folder (an item in the bottom bar): the series grid with Series, Publishers and Unread views, a series page with mark read or unread, a reader with zoom, two pages side by side in landscape, right to left, a saved place per device that asks before it moves, Continue your story on Home and the reading in the statistics. An issue can be kept on the phone and read with no connection; Settings lists what is kept and removes it.
+- Server: `GET /api/comics/issues/{id}/download` sends an issue as one zip of its pages whatever the archive's own container, and the issue rows carry `size`.
+
 ## 0.14.0 (2026-11-27)
 
 - The web client and the phone app have four sections: My Shelf (Home on the phone), eBooks, Audiobooks and Journal. Genres can be browsed for the first time, in eBooks and in Audiobooks, and a genre page on the phone offers the same genre in the other section. A series page counts finished books within its own section. On the web the header stays on one row down to 780 px.

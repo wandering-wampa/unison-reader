@@ -20,6 +20,8 @@ data class Work(
     val ebookFormat: String? = null,
     val audioDir: String? = null,
     val cover: Boolean = false,
+    /** The audiobook's own picture (usually square) is kept apart from the cover: `GET /api/works/{id}/cover?kind=audio`. */
+    val audioCover: Boolean = false,
     val duration: Long = 0,
     val passages: Int = 0,
     val status: String = "",
@@ -105,7 +107,7 @@ class Catalog(file: File) {
             // An audiobook the admin decided has no ebook to pair with: it stops counting as half a book.
             s.execute("CREATE TABLE IF NOT EXISTS audio_only (title_key TEXT NOT NULL, author_key TEXT NOT NULL, decided INTEGER NOT NULL, PRIMARY KEY (title_key, author_key))")
             // Richer metadata (added after the first release): columns are added to existing catalogs.
-            for (column in listOf("subtitle TEXT NOT NULL DEFAULT ''", "description TEXT NOT NULL DEFAULT ''", "published_year TEXT NOT NULL DEFAULT ''", "publisher TEXT NOT NULL DEFAULT ''", "language TEXT NOT NULL DEFAULT ''", "rating REAL NOT NULL DEFAULT 0", "genres TEXT NOT NULL DEFAULT ''", "meta_source INTEGER NOT NULL DEFAULT 0", "series_source INTEGER NOT NULL DEFAULT 0", "missing_since INTEGER", "cover_checked INTEGER NOT NULL DEFAULT 0"))
+            for (column in listOf("subtitle TEXT NOT NULL DEFAULT ''", "description TEXT NOT NULL DEFAULT ''", "published_year TEXT NOT NULL DEFAULT ''", "publisher TEXT NOT NULL DEFAULT ''", "language TEXT NOT NULL DEFAULT ''", "rating REAL NOT NULL DEFAULT 0", "genres TEXT NOT NULL DEFAULT ''", "meta_source INTEGER NOT NULL DEFAULT 0", "series_source INTEGER NOT NULL DEFAULT 0", "missing_since INTEGER", "cover_checked INTEGER NOT NULL DEFAULT 0", "audio_cover_path TEXT"))
                 runCatching { s.execute("ALTER TABLE works ADD COLUMN $column") }
             // A library an admin accepted as empty on purpose (cleared when it lists something again).
             s.execute("CREATE TABLE IF NOT EXISTS accepted_empty (library TEXT PRIMARY KEY)")
@@ -148,7 +150,7 @@ class Catalog(file: File) {
     private fun work(r: ResultSet) = Work(
         id = r.getString("id"), title = r.getString("title"), author = r.getString("author"), narrator = r.getString("narrator"),
         ebookPath = r.getString("ebook_path"), ebookFormat = r.getString("ebook_format"), audioDir = r.getString("audio_dir"),
-        cover = r.getString("cover_path") != null, duration = r.getLong("duration"), passages = r.getInt("passages"),
+        cover = r.getString("cover_path") != null, audioCover = r.getString("audio_cover_path") != null, duration = r.getLong("duration"), passages = r.getInt("passages"),
         status = r.getString("status"), syncedPercent = r.getInt("synced"), updated = r.getLong("updated"),
         subtitle = r.getString("subtitle"), description = r.getString("description"), publishedYear = r.getString("published_year"),
         publisher = r.getString("publisher"), language = r.getString("language"), rating = r.getDouble("rating"),
@@ -408,6 +410,10 @@ class Catalog(file: File) {
     /** The cover an admin chose in the overlay, else the library's. */
     fun coverPath(id: String): String? = query("SELECT value FROM overrides WHERE work = ? AND field = 'cover'", id) { it.getString(1) }.firstOrNull()?.takeIf { File(it).isFile }
         ?: query("SELECT cover_path FROM works WHERE id = ?", id) { it.getString(1) }.firstOrNull()
+    /** The audiobook's own picture, kept beside the main cover (which an ebook's or an admin's cover wins). */
+    fun audioCoverPath(id: String): String? = query("SELECT audio_cover_path FROM works WHERE id = ?", id) { it.getString(1) }.firstOrNull()
+    /** Sets the audiobook's picture; `updated` moves only when it changed, so clients that list works notice a new one. */
+    fun setAudioCover(id: String, path: String) { exec("UPDATE works SET audio_cover_path = ?, updated = ? WHERE id = ? AND audio_cover_path IS NOT ?", path, System.currentTimeMillis(), id, path) }
     /** The library's own cover path for the work (ebook or audiobook), ignoring the admin's overlay. */
     fun libraryCover(id: String): String? = query("SELECT cover_path FROM works WHERE id = ?", id) { it.getString(1) }.firstOrNull()
     /** The audio stamp for which art embedded in the audio files was last looked for (0: never). */

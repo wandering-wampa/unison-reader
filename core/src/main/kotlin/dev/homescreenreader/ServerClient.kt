@@ -31,6 +31,8 @@ class ServerClient(base: String, private val token: String, private val device: 
         val genres: List<String> = emptyList(), val series: List<SeriesRef> = emptyList(), val authors: List<String> = emptyList(), val narrators: List<String> = emptyList(),
         /** Not 0 when an admin chose the cover on the server: part of the name the cover is kept under, so a new choice is fetched. */
         val coverVersion: Long = 0,
+        /** The server has the audiobook's own picture (`/cover?kind=audio`). */
+        val audioCover: Boolean = false,
     )
     class TrackInfo(val index: Int, val name: String, val duration: Long)
     class Detail(val work: Work, val tracks: List<TrackInfo>, val chapters: List<Chapter>, val sentencesAligned: Int, val position: Position?)
@@ -205,6 +207,89 @@ class ServerClient(base: String, private val token: String, private val device: 
         } finally { c.disconnect() }
     }
 
+    // ---- Comics (routes under /api/comics; the field names are those of ComicRoutes.kt on the server)
+
+    class ComicSeriesRow(val id: String, val name: String, val year: String, val publisher: String, val direction: String, val issues: Int, val read: Int, val reading: Int, val cover: String?)
+    /** `enabled` false (or a server that answers 404 for `/api/comics`) means the server has no comics. */
+    class ComicLibrary(val enabled: Boolean, val series: List<ComicSeriesRow>)
+    /** `page` counts from 0; `updated` is the server's clock for this person's place; `status` is "ready" for an issue that can be read. */
+    class ComicIssueRow(val id: String, val grp: String, val number: Double?, val numberLabel: String, val title: String, val year: Int, val month: Int, val pages: Int, val status: String, val page: Int, val done: Boolean, val updated: Long, val size: Long = 0)
+    class ComicSeriesDetail(val series: ComicSeriesRow, val issues: List<ComicIssueRow>)
+    /** A person's place in an issue as the server holds it: `page` from 0, `done` when finished on any device, `updated` its server time, `by` the device's name. */
+    class ComicPlace(val page: Int, val done: Boolean, val updated: Long, val by: String = "")
+    class ComicIssueDetail(val issue: ComicIssueRow, val summary: String, val writers: String, val error: String, val series: String, val seriesName: String, val direction: String, val previous: String?, val next: String?, val position: ComicPlace)
+    /** What Home may offer: `page` from 0, `updated` the server time of the place. */
+    data class ComicContinueItem(val issue: String, val series: String, val seriesName: String, val numberLabel: String, val title: String, val writers: String, val page: Int, val pages: Int, val updated: Long)
+    /**
+     * One comic on My shelf, as `GET /api/me/comics/shelf` gives it (see ComicShelf.kt on the server): `kind` is "series", "issue" or "issues" (a folder of two or more shelved issues of a series, with `members`), `id` that series' or issue's id,
+     * `state` "queued", "reading" or "finished", `cover` the issue whose cover to draw; a series has `issues` (readable), `read`, `next` and `nextIndex` (from 1, 0 when
+     * none), an issue its `issueLabel`, `title`, `page` (from 0) and `pages`.
+     */
+    data class ComicShelfEntry(
+        val kind: String, val id: String, val series: String, val seriesName: String, val issueLabel: String, val title: String, val cover: String?,
+        val state: String, val added: Long, val finishedAt: Long?, val issues: Int, val read: Int, val next: String?, val nextIndex: Int, val page: Int, val pages: Int,
+        val members: List<ComicShelfMember> = emptyList(),
+    )
+    /** One shelved issue inside a folder (`kind` "issues": two or more shelved issues of one series, `id` the series' id, `issues` the count), in issue order. */
+    data class ComicShelfMember(val id: String, val issueLabel: String, val title: String, val cover: String?, val state: String, val page: Int, val pages: Int)
+    /** A comic place saved, or refused (409) because another device saved after `base`; either way the place the server answered with. */
+    class ComicSaved(val saved: Boolean, val place: ComicPlace)
+
+    /** The raw answer of `GET /api/comics`, or null when the server has no such route (an older server: no comics). */
+    fun comicsJson(): String? = try { text("/api/comics") } catch (e: IllegalStateException) { if (e.message.orEmpty().startsWith("Server answered 404")) null else throw e }
+    fun comicSeriesJson(id: String): String = text("/api/comics/series/$id")
+    fun comicContinueJson(): String = text("/api/comics/continue")
+
+    /** The raw answer of GET /api/me/continue, or null when the server has no such route (an older server). */
+    fun continueJson(): String? = try { text("/api/me/continue") } catch (e: IllegalStateException) { if (e.message.orEmpty().startsWith("Server answered 404")) null else throw e }
+    fun comicIssue(id: String): ComicIssueDetail = comicIssueDetail(JSONObject(text("/api/comics/issues/$id")))
+    fun comicPosition(id: String): ComicPlace = comicPlace(JSONObject(text("/api/comics/issues/$id/position")))
+
+    /** Saves a page. With `base` (the server time of the place this device last had) another device's newer place refuses it; null forces it. */
+    fun putComicPosition(id: String, page: Int, base: Long?): ComicSaved {
+        val c = open("/api/comics/issues/$id/position" + (base?.let { "?base=$it" } ?: ""), "PUT")
+        try {
+            c.doOutput = true; c.setRequestProperty("Content-Type", "application/json")
+            c.outputStream.use { it.write(JSONObject().put("page", page).toString().toByteArray()) }
+            val code = c.responseCode
+            val answer = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.readText().orEmpty()
+            check(code in 200..299 || code == 409) { "Server answered $code for the place" }
+            return ComicSaved(code != 409, comicPlace(JSONObject(answer)))
+        } finally { c.disconnect() }
+    }
+    /** Marks an issue read or unread for this person; answers the place that results. */
+    fun setComicRead(id: String, read: Boolean): ComicPlace = comicPlace(JSONObject(text("/api/comics/issues/$id/read", if (read) "PUT" else "DELETE")))
+    /** The raw answer of `GET /api/me/comics/shelf`, or null when the server has no such route (an older server). */
+    fun comicShelfJson(): String? = try { text("/api/me/comics/shelf") } catch (e: IllegalStateException) { if (e.message.orEmpty().startsWith("Server answered 404")) null else throw e }
+    /** Puts a series (`kind` "series") or an issue ("issues") on My shelf, or takes it off; answers the whole shelf as text. A 404 means it is gone from the server. */
+    fun setComicShelved(kind: String, id: String, on: Boolean): String = text("/api/me/comics/shelf/${if (kind == "series") "series" else "issues"}/$id", if (on) "PUT" else "DELETE")
+    /** `direction` is "ltr", "rtl" or "" (follow the files); answers the series row with the direction now in effect. */
+    fun setComicDirection(series: String, direction: String): ComicSeriesRow = comicSeriesRow(JSONObject(text("/api/comics/series/$series/direction", "PUT", JSONObject().put("direction", direction).toString())))
+    /** The panels answer of an issue as text (see `ComicPanelRules.parse`); `from` is the page on screen, which the server works out first. */
+    fun comicPanelsJson(id: String, from: Int = 0): String = text("/api/comics/issues/$id/panels?from=$from")
+    /** Whether the server finds panels at all, as text: `{enabled, mode, version, pages, done, running}`. */
+    fun comicPanelsOverviewJson(): String = text("/api/comics/panels")
+    fun downloadComicCover(issue: String, dest: File) { download("/api/comics/issues/$issue/cover", dest) }
+    /** Page `n` (from 0) exactly as the archive stores it. */
+    fun downloadComicPage(issue: String, n: Int, dest: File) { download("/api/comics/issues/$issue/pages/$n", dest) }
+
+    /**
+     * Opens the whole issue as one zip (`/api/comics/issues/{id}/download`: stored entries named by page number, no length known
+     * up front) and hands the response stream to `read`, which runs on the calling thread; the connection is closed afterwards.
+     * `opened` is given a function that cancels the transfer from any thread (a read blocked on the network then fails at once).
+     * A refusal is the same "Server answered N for path" as every other download.
+     */
+    fun <T> streamComicIssue(issue: String, opened: (cancel: () -> Unit) -> Unit = {}, panels: Boolean = false, read: (java.io.InputStream) -> T): T {
+        val path = "/api/comics/issues/$issue/download" + if (panels) "?panels=1" else ""
+        val c = open(path, "GET")
+        c.setRequestProperty("Accept", "application/zip")
+        try {
+            opened { runCatching { c.disconnect() } }
+            check(c.responseCode in 200..299) { "Server answered ${c.responseCode} for $path" }
+            return c.inputStream.use(read)
+        } finally { c.disconnect() }
+    }
+
     fun audioUrl(id: String, index: Int) = "$base/api/works/$id/audio/$index"
 
     /** Streams a served file to disk. */
@@ -239,7 +324,7 @@ class ServerClient(base: String, private val token: String, private val device: 
         subtitle = w.optString("subtitle", ""), description = w.optString("description", ""), publishedYear = w.optString("publishedYear", ""),
         publisher = w.optString("publisher", ""), rating = w.optDouble("rating", 0.0), genres = strings(w.optJSONArray("genres")),
         series = w.optJSONArray("series")?.let { a -> List(a.length()) { i -> val s = a.getJSONObject(i); SeriesRef(s.getString("name"), if (s.isNull("sequence")) null else s.getDouble("sequence")) } } ?: emptyList(),
-        authors = strings(w.optJSONArray("authors")), narrators = strings(w.optJSONArray("narrators")), coverVersion = w.optLong("coverVersion"),
+        authors = strings(w.optJSONArray("authors")), narrators = strings(w.optJSONArray("narrators")), coverVersion = w.optLong("coverVersion"), audioCover = w.optBoolean("audioCover"),
     ) }
 
     private fun position(o: JSONObject) = Position(o.getInt("passage"), o.getLong("audio"), o.optLong("updated"), o.optString("by"))
@@ -268,6 +353,31 @@ class ServerClient(base: String, private val token: String, private val device: 
         }
 
     companion object {
+        /** From the answer of GET /api/me/continue: for each book it names, the server's work id and when it was last read and last listened to (0 for never). */
+        fun continueTimes(json: String): Map<String, Pair<Long, Long>> = JSONObject(json).let { o ->
+            // `times` names every begun book; an older answer has only the books of its items.
+            val a = o.optJSONArray("times") ?: org.json.JSONArray().also { r -> o.optJSONArray("items")?.let { items -> for (i in 0 until items.length()) items.getJSONObject(i).optJSONObject("book")?.let { r.put(it) } } }
+            (0 until a.length()).associate { i -> a.getJSONObject(i).let { b -> b.getString("work") to (b.optLong("readAt") to b.optLong("listenAt")) } }
+        }
+        fun comicLibrary(json: String): ComicLibrary = JSONObject(json).let { o -> o.getJSONArray("series").let { a -> ComicLibrary(o.optBoolean("enabled"), List(a.length()) { comicSeriesRow(a.getJSONObject(it)) }) } }
+        fun comicSeriesDetail(json: String): ComicSeriesDetail = JSONObject(json).let { o -> o.getJSONArray("issues").let { a -> ComicSeriesDetail(comicSeriesRow(o.getJSONObject("series")), List(a.length()) { comicIssueRow(a.getJSONObject(it)) }) } }
+        /** The item Home may offer, or null when the server offers none. */
+        fun comicContinue(json: String): ComicContinueItem? = JSONObject(json).optJSONObject("item")?.let { o ->
+            ComicContinueItem(o.getString("issue"), o.getString("series"), o.optString("seriesName"), o.optString("numberLabel"), o.optString("title"), o.optString("writers"), o.getInt("page"), o.getInt("pages"), o.optLong("updated"))
+        }
+        fun comicShelf(json: String): List<ComicShelfEntry> = JSONObject(json).optJSONArray("entries")?.let { a -> List(a.length()) { comicShelfEntry(a.getJSONObject(it)) } } ?: emptyList()
+        fun comicShelfEntry(o: JSONObject) = ComicShelfEntry(
+            o.getString("kind"), o.getString("id"), o.optString("series"), o.optString("seriesName"), o.optString("issueLabel"), o.optString("title"), if (o.isNull("cover")) null else o.optString("cover").takeIf { it.isNotBlank() },
+            o.optString("state"), o.optLong("added"), if (o.isNull("finishedAt")) null else o.optLong("finishedAt"), o.optInt("issues"), o.optInt("read"), if (o.isNull("next")) null else o.optString("next").takeIf { it.isNotBlank() }, o.optInt("nextIndex"), o.optInt("page"), o.optInt("pages"),
+            o.optJSONArray("members")?.let { a -> List(a.length()) { a.getJSONObject(it).let { m -> ComicShelfMember(m.getString("id"), m.optString("issueLabel"), m.optString("title"), if (m.isNull("cover")) null else m.optString("cover").takeIf { c -> c.isNotBlank() }, m.optString("state"), m.optInt("page"), m.optInt("pages")) } } } ?: emptyList(),
+        )
+        fun comicSeriesRow(o: JSONObject) = ComicSeriesRow(o.getString("id"), o.getString("name"), o.optString("year"), o.optString("publisher"), o.optString("direction"), o.getInt("issues"), o.optInt("read"), o.optInt("reading"), if (o.isNull("cover")) null else o.optString("cover").takeIf { it.isNotBlank() })
+        fun comicIssueRow(o: JSONObject) = ComicIssueRow(o.getString("id"), o.optString("grp"), if (o.isNull("number")) null else o.optDouble("number"), o.optString("numberLabel"), o.optString("title"), o.optInt("year"), o.optInt("month"), o.optInt("pages"), o.optString("status"), o.optInt("page"), o.optBoolean("done"), o.optLong("updated"), o.optLong("size"))
+        fun comicPlace(o: JSONObject) = ComicPlace(o.optInt("page"), o.optBoolean("done"), o.optLong("updated"), o.optString("by"))
+        fun comicIssueDetail(o: JSONObject) = ComicIssueDetail(
+            comicIssueRow(o.getJSONObject("issue")), o.optString("summary"), o.optString("writers"), o.optString("error"), o.optString("series"), o.optString("seriesName"), o.optString("direction", "ltr"),
+            if (o.isNull("previous")) null else o.optString("previous"), if (o.isNull("next")) null else o.optString("next"), comicPlace(o.getJSONObject("position")),
+        )
         /** "unison.example.org" → "https://unison.example.org"; trailing slashes go. */
         fun normalize(url: String): String {
             val t = url.trim().trimEnd('/')

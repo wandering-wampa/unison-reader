@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comic panels preview</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 0; background: #1b1b1f; color: #e8e8ea; }
+  header { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 8px 12px; background: #26262c; border-bottom: 1px solid #3a3a42; }
+  select, button { font: inherit; padding: 4px 8px; background: #33333b; color: inherit; border: 1px solid #4a4a54; border-radius: 4px; }
+  #grid { display: flex; flex-wrap: wrap; gap: 12px; padding: 12px; align-items: flex-start; }
+  .card { width: 320px; background: #26262c; border-radius: 6px; padding: 6px; box-sizing: content-box; }
+  .card.big { width: min(92vw, 900px); }
+  .stage { position: relative; line-height: 0; cursor: zoom-in; min-height: 60px; background: #111; }
+  .stage img { width: 100%; display: block; }
+  .box { position: absolute; border: 2px solid #ffb000; background: rgba(255, 176, 0, .12); box-sizing: border-box; pointer-events: none; }
+  .box b { position: absolute; left: 0; top: 0; background: #ffb000; color: #000; font: bold 12px/1 system-ui; padding: 2px 4px; }
+  .meta { font-size: 12px; padding-top: 4px; color: #b8b8c0; line-height: 1.35; }
+  .state-pending { color: #8aa; } .state-none { color: #e88; } .state-ready { color: #8c8; }
+  #msg { font-size: 12px; color: #b8b8c0; }
+</style>
+</head>
+<body>
+<header>
+  <label>Series <select id="series"></select></label>
+  <label>Issue <select id="issue"></select></label>
+  <label>Numbering <select id="dir"><option value="ltr">left to right</option><option value="rtl">right to left</option></select></label>
+  <span id="msg"></span>
+</header>
+<div id="grid"></div>
+<script src="/dev/panels.js"></script>
+</body>
+</html>

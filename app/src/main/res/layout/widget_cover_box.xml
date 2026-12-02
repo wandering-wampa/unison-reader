@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The cover, whole (fitCenter), on the tile's surface; with no cover the mark shows on the dimmed glyph colour. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent" android:layout_height="match_parent">
+  <FrameLayout android:id="@+id/widget_nocover" android:layout_width="match_parent" android:layout_height="match_parent" android:background="@color/widget_track" android:visibility="gone">
+    <ImageView android:layout_width="56dp" android:layout_height="56dp" android:layout_gravity="center" android:importantForAccessibility="no"
+        android:src="@drawable/ic_unison_monochrome" android:tint="@color/widget_on_surface" tools:ignore="UseAppTint" />
+  </FrameLayout>
+  <ImageView android:id="@+id/widget_cover" android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" />
+</FrameLayout>

@@ -15,6 +15,32 @@ object Server {
     /** Local book id for a server work: stable, so adding twice updates rather than duplicates. */
     fun bookId(workId: String) = "srv-$workId"
 
+    /** Where a server book keeps the audiobook's own picture, beside its cover. */
+    fun audioCoverFile(context: Context, bookId: String) = File(context.filesDir, "library/$bookId/cover-audio.jpg")
+
+    /**
+     * Fetches the audiobook's own picture of a server book that is kept here when its file is missing, and records the
+     * path on the book. A file that is there is the only thing looked at (no book is loaded). The record gets the path
+     * first (the listening cover falls back to the cover while the file is missing), then the download goes to a
+     * temporary name and is renamed into place, so dying in between leaves a missing file that the next refresh fetches
+     * again. True when a file was put in place. Blocking; call off the main thread.
+     */
+    fun fetchAudioCover(context: Context, client: ServerClient, db: Library, workId: String): Boolean {
+        val id = bookId(workId)
+        val file = audioCoverFile(context, id)
+        if (file.isFile) return false
+        val book = db.load(id) ?: return false
+        try {
+            if (book.audioCover != file.path) db.save(book.copy(audioCover = file.path))
+            val part = File(file.parentFile, "cover-audio.part")
+            try {
+                client.download("/api/works/$workId/cover?kind=audio", part)
+                if (part.length() == 0L || !part.renameTo(file)) return false
+            } finally { part.delete() }
+            return true
+        } finally { db.evict(id) }
+    }
+
     /**
      * Brings a synced server work into the local library: the EPUB (kept for the reader; the sentence list
      * and table of contents come from the server so sentence ids agree, and the phone parses the EPUB itself only when
@@ -56,6 +82,8 @@ object Server {
         }
         val cover = File(dir, "cover.jpg")
         if (work.cover) runCatching { client.download("/api/works/${work.id}/cover", cover) }
+        val audioCover = audioCoverFile(context, id)
+        if (work.audioCover && detail.work.hasAudio) runCatching { client.download("/api/works/${work.id}/cover?kind=audio", audioCover) }
         val tracks = detail.tracks.mapIndexed { i, t ->
             val uri = if (download) {
                 progress("Downloading audio ${i + 1} of ${detail.tracks.size}…")
@@ -67,7 +95,7 @@ object Server {
         }
         val book = parsed.copy(
             id = id, title = work.title.ifBlank { parsed.title }, author = work.author.ifBlank { parsed.author }, narrator = work.narrator,
-            tracks = tracks, chapters = detail.chapters, cover = if (cover.isFile) cover.path else "", ebookUri = if (audioOnly) "" else epub.toURI().toString(), ebookFormat = if (audioOnly) "" else "epub",
+            tracks = tracks, chapters = detail.chapters, cover = if (cover.isFile) cover.path else "", audioCover = if (audioCover.isFile) audioCover.path else "", ebookUri = if (audioOnly) "" else epub.toURI().toString(), ebookFormat = if (audioOnly) "" else "epub",
         )
         if (!audioOnly && tracks.isNotEmpty()) progress("Fetching the sync…")
         // An ebook with no audiobook on the server has nothing to be matched to.
@@ -124,7 +152,7 @@ object Server {
         val answer = if (force) runCatching { client.putPosition(workId, passage, audio) }.getOrNull()?.let { ServerClient.Saved(true, it) }
             else runCatching { client.putPosition(workId, passage, audio, state.serverUpdated(bookId)) }.getOrNull()
         answer ?: return
-        if (answer.saved) { state.markPushed(bookId, passage, audio, answer.position.updated); return }
+        if (answer.saved) { state.markPushed(bookId, passage, audio, answer.position.updated); state.placePushedAt = System.currentTimeMillis(); return }
         val playingHere = PlaybackService.playingBook() == bookId && PlaybackService.playing()
         if (playingHere || !apart(passage, audio, answer.position)) push(context, bookId, force = true)
     }
@@ -202,6 +230,8 @@ object Server {
                 if (sent.isSuccess || refused(sent.exceptionOrNull())) state.markSettled(entry) else break
             }
             for (id in state.serverBooks()) if (state.shelfOwed(id)) pushShelf(context, id)
+            // Comic places read with no connection are owed to the server too (the store sends each place once, however many callers).
+            Comics.of(context).let { c -> if (c.enabled) runCatching { c.flush(client) } }
         }
     }
 

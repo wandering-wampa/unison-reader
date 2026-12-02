@@ -13,6 +13,8 @@ class Config(
     val token: String,
     val workers: Int,
     val port: Int,
+    /** The optional comics folder (UNISON_COMICS). Null leaves the feature off: nothing is read, listed or asked for. */
+    val comics: File? = null,
 ) {
     companion object {
         fun fromEnvironment(): Config {
@@ -27,6 +29,7 @@ class Config(
                 token = System.getenv("UNISON_TOKEN")?.takeIf { it.isNotBlank() } ?: tokenFile(data),
                 workers = env("UNISON_WORKERS", (cores / 3).coerceIn(1, 4).toString()).toInt(),
                 port = env("PORT", "8080").toInt(),
+                comics = env("UNISON_COMICS", "").takeIf { it.isNotBlank() }?.let(::File),
             )
         }
 
@@ -49,8 +52,9 @@ fun main() {
     dev.homescreenreader.Ebooks.maxBytes = (System.getenv("UNISON_MAX_EBOOK_MB")?.toLongOrNull() ?: 400L) shl 20
     require(config.audiobooks.isDirectory) { "Audiobook library not found at ${config.audiobooks}" }
     require(config.ebooks.isDirectory) { "Ebook library not found at ${config.ebooks}" }
+    config.comics?.let { require(it.isDirectory) { "Comics folder not found at $it" } }
     require(config.model.isFile) { "Speech model not found at ${config.model}" }
-    log.info("UnisonServer ${Version.NAME}: audiobooks=${config.audiobooks} ebooks=${config.ebooks} data=${config.data} workers=${config.workers} port=${config.port}")
+    log.info("UnisonServer ${Version.NAME}: audiobooks=${config.audiobooks} ebooks=${config.ebooks} data=${config.data} workers=${config.workers} port=${config.port}${config.comics?.let { " comics=$it" }.orEmpty()}")
     val catalog = Catalog(File(config.data, "catalog.db"))
     val users = Users(catalog.connection, config.token)
     // A file named reset-admin in the data folder, once, for a forgotten admin password (see Setup.resetAdmin).
@@ -60,6 +64,7 @@ fun main() {
     val stats = Stats(catalog.connection)
     val scanner = Scanner(config, catalog)
     val sync = SyncService(config, catalog, scanner)
+    val comics = config.comics?.let { ComicLibrary.open(config, catalog) }
     val lists = Lists(catalog.connection)
     // The still-wanted requests as a file beside the database, rewritten whenever the list changes, so another
     // program on the same host can act on them without a key to this server. Written whole and moved into place: a
@@ -89,6 +94,13 @@ fun main() {
         if (arrived.isNotEmpty()) log.info("Wanted list: ${arrived.size} arrived")
         // A post that failed earlier is tried again with every scan.
         wantedPost?.flushSoon()
+        // The comics come after the books, so a slow pass over a large comics folder never delays them.
+        comics?.let { c ->
+            try {
+                val n = c.scanner.scan()
+                if (n > 0) log.info("Comics scan: $n issues changed")
+            } catch (e: Exception) { log.error("Comics scan failed", e) }
+        }
     }
     // A scan on start and every two minutes (a book that has just landed in the libraries should not wait long to show); anything paired and unsynced is queued as it is found.
     runCatching { sync.rejudgeSynced() }.onFailure { log.warn("Start-up check of synced works failed: ${it.message}") }
@@ -114,10 +126,10 @@ fun main() {
             runCatching { catalog.backup(File(config.data, "backups")) }.onSuccess { log.info("Backup written: ${it.name}") }.onFailure { log.warn("Backup failed: ${it.message}") }
         }
     }, "backup").apply { isDaemon = true }.start()
-    api(config, catalog, scanner, sync, users, stats, lists, rescan)
+    api(config, catalog, scanner, sync, users, stats, lists, rescan, comics)
 }
 
 object Version {
     // Kept in step with the app's version at each release (it had stayed at 0.1.0 through nine phases).
-    const val NAME = "0.14.0"
+    const val NAME = "0.15.1"
 }

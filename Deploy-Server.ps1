@@ -21,11 +21,13 @@ Copy-Item 'server\deploy\compose.yaml' "$stage\compose.yaml"
 $local = @{}; Get-Content 'local.properties' -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s*(unison\.[A-Za-z]+)\s*=\s*(.+?)\s*$' } | ForEach-Object { $null = $_ -match '^\s*(unison\.[A-Za-z]+)\s*=\s*(.+?)\s*$'; $local[$Matches[1]] = $Matches[2] }
 foreach ($k in 'unison.audiobooks', 'unison.ebooks') { if (-not $local[$k]) { throw "local.properties needs $k (the folder on the server)." } }
 # Optional: unison.wantedWebhook, the Discord channel webhook new wanted-list requests are posted to (a secret; off when absent),
-# and unison.timezone, the IANA zone statistics fall back on (UTC when absent).
+# unison.timezone, the IANA zone statistics fall back on (UTC when absent),
+# and unison.comics, a comics folder on the server (comics stay off when absent).
 # The .env can hold a secret (the webhook): on the server it is made readable by root alone, below.
 # The data folder and the port are written out in full, so this stack does not depend on compose.yaml's defaults
 # (./data and 8095, for someone who copies .env.example by hand): a data folder that moved would start an empty database.
-[IO.File]::WriteAllText("$stage\.env", "UNISON_AUDIOBOOKS=$($local['unison.audiobooks'])`nUNISON_EBOOKS=$($local['unison.ebooks'])`nUNISON_IMAGE=unisonserver:local`nUNISON_DATA=/opt/stacks/unisonserver/data`nUNISON_PORT=8095`nUNISON_WANTED_WEBHOOK=$($local['unison.wantedWebhook'])`nTZ=$($local['unison.timezone'])`n")
+$comicsLine = if ($local['unison.comics']) { "UNISON_COMICS=$($local['unison.comics'])`n" } else { '' }
+[IO.File]::WriteAllText("$stage\.env", "UNISON_AUDIOBOOKS=$($local['unison.audiobooks'])`nUNISON_EBOOKS=$($local['unison.ebooks'])`nUNISON_IMAGE=unisonserver:local`nUNISON_DATA=/opt/stacks/unisonserver/data`nUNISON_PORT=8095`nUNISON_WANTED_WEBHOOK=$($local['unison.wantedWebhook'])`nTZ=$($local['unison.timezone'])`n$comicsLine")
 tar -czf "$env:TEMP\unisonserver.tgz" -C $stage .
 if ($LASTEXITCODE -ne 0) { throw 'Packaging failed.' }
 
