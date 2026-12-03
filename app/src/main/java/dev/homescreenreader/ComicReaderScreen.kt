@@ -9,10 +9,10 @@ import android.os.Looper
 import android.text.format.DateUtils
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
@@ -101,8 +101,15 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
     private lateinit var seek: SeekBar
     private lateinit var seekLabel: TextView
     private lateinit var systemBars: WindowInsetsControllerCompat
-    private val pills = ArrayList<Pair<TextView, () -> Boolean>>()
-    private lateinit var panelPill: TextView
+    private val halves = ArrayList<Pair<TextView, () -> Boolean>>()
+    private lateinit var pageView: LinearLayout
+    private lateinit var pageViewScroll: CappedScroll
+    private lateinit var pageViewBody: LinearLayout
+    private lateinit var pageViewTitle: TextView
+    private lateinit var pageButton: View
+    private lateinit var panelRow: LinearLayout
+    private lateinit var panelSwitch: androidx.appcompat.widget.SwitchCompat
+    private var pageViewOpen = false
     private var panelFeed: ComicPanelFeed? = null
     /** The server has said something of this issue's panels (now or earlier, kept on this phone) and has them on. */
     private var panelsAvailable = false
@@ -269,7 +276,7 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
         seek.max = max(0, i.pages - 1)
         seek.isEnabled = i.pages > 1
         seek.layoutDirection = if (i.direction == "rtl") View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
-        refreshTitles(); refreshLabels(); refreshPills(); refreshKeep()
+        refreshTitles(); refreshLabels(); refreshPageView(); refreshKeep()
         if (controls) setControls(true)
         view.requestFocus()
     }
@@ -507,6 +514,7 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
     fun back(): Boolean = when {
         closed -> false
         endShown -> { hideEnd(); true }
+        pageViewOpen -> { closePageView(true); true }
         controls && opened -> { setControls(false); true }
         else -> false
     }
@@ -551,58 +559,167 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
         setOnClickListener { action() }
     }
 
-    /** A pill that is one of two choices; it reads as a radio button of its pair to TalkBack. */
-    private fun pill(text: String, description: String, on: () -> Boolean, asSwitch: Boolean = false, tap: () -> Unit) = TextView(a).apply {
-        this.text = text; textSize = 12f; includeFontPadding = false; gravity = Gravity.CENTER
-        setPadding(dp(12), dp(9), dp(12), dp(9)); minHeight = dp(36)
-        contentDescription = description; isClickable = true; isFocusable = true; touchTarget()
-        setOnClickListener { tap(); refreshPills() }
+    /** One half of a two-part control: a radio button of its pair to TalkBack, cream when chosen. */
+    private fun half(text: String, description: String, on: () -> Boolean, tap: () -> Unit) = TextView(a).apply {
+        this.text = text; textSize = 14f; includeFontPadding = false; gravity = Gravity.CENTER
+        setPadding(dp(8), dp(10), dp(8), dp(10)); minimumHeight = dp(48) // the View-level minimum: TextView.minHeight would be replaced by a one-line limit
+        maxLines = 1
+        // A little smaller (down to 12 sp) rather than a second line when a half is narrow at a large text size.
+        androidx.core.widget.TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(this, 12, 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+        contentDescription = description; isClickable = true; isFocusable = true
+        setOnClickListener { tap(); refreshPageView() }
         ViewCompat.setAccessibilityDelegate(this, object : AccessibilityDelegateCompat() {
             override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfoCompat) {
                 super.onInitializeAccessibilityNodeInfo(host, info)
-                info.className = if (asSwitch) "android.widget.Switch" else "android.widget.RadioButton"; info.isCheckable = true; info.isChecked = on()
+                info.className = "android.widget.RadioButton"; info.isCheckable = true; info.isChecked = on()
             }
         })
-    }.also { pills += it to on }
+    }.also { halves += it to on }
 
-    private fun refreshPills() {
-        for ((v, on) in pills) {
+    /** Two equal halves in one rounded outline. */
+    private fun twoPart(first: TextView, second: TextView) = LinearLayout(a).apply {
+        orientation = LinearLayout.HORIZONTAL; setPadding(dp(1), dp(1), dp(1), dp(1))
+        background = shape(Color.TRANSPARENT, 14, 0x80E9E6DC.toInt())
+        addView(first, LinearLayout.LayoutParams(0, -2, 1f)); addView(second, LinearLayout.LayoutParams(0, -2, 1f))
+    }
+
+    private fun refreshPageView() {
+        if (!::pageView.isInitialized) return
+        for ((v, on) in halves) {
             val sel = on()
-            v.background = if (sel) shape(CREAM, 18) else shape(CHIP, 18, 0x59E9E6DC)
+            v.background = if (sel) shape(CREAM, 13) else null
             v.setTextColor(if (sel) INK else LIGHT)
             v.typeface = Typeface.create("sans-serif", if (sel) Typeface.BOLD else Typeface.NORMAL)
         }
+        panelRow.visibility = if (panelsAvailable) View.VISIBLE else View.GONE
+        panelSwitch.isChecked = panelsOn()
     }
 
-    /** Lays children out in rows, as many to a row as fit; a group (the view's tag) that fits on a row of its own is not split. */
-    private class Flow(context: Context, private val gap: Int) : ViewGroup(context) {
-        fun add(c: View, group: Int) { c.tag = group; addView(c) }
-        private fun place(limit: Int, put: (View, Int, Int) -> Unit): Int {
-            var x = 0; var y = 0; var row = 0; var last = -1
-            for (i in 0 until childCount) {
-                val c = getChildAt(i); if (c.visibility == GONE) continue
-                val g = c.tag as Int
-                if (g != last) {
-                    last = g
-                    val w = (i until childCount).map { getChildAt(it) }.filter { it.visibility != GONE && it.tag == g }.sumOf { it.measuredWidth + gap } - gap
-                    if (x > 0 && x + w > limit && w <= limit) { x = 0; y += row + gap; row = 0 }
-                }
-                if (x > 0 && x + c.measuredWidth > limit) { x = 0; y += row + gap; row = 0 }
-                put(c, x, y); x += c.measuredWidth + gap; row = max(row, c.measuredHeight)
-            }
-            return y + row
-        }
+    /** A scroll view that never grows past [maxHeight] (the room under the top bar and above the bottom inset). */
+    private class CappedScroll(context: Context) : ScrollView(context) {
+        var maxHeight = 0
         override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-            // At most 560 dp wide (its parent puts it in the middle of the bar).
-            val width = minOf(MeasureSpec.getSize(widthSpec), (FitColumn.NARROW_DP * resources.displayMetrics.density).toInt())
-            val limit = width - paddingLeft - paddingRight
-            for (i in 0 until childCount) { val c = getChildAt(i); if (c.visibility != GONE) c.measure(MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST), MeasureSpec.UNSPECIFIED) }
-            setMeasuredDimension(width, place(limit) { _, _, _ -> } + paddingTop + paddingBottom)
-        }
-        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-            place(r - l - paddingLeft - paddingRight) { c, x, y -> c.layout(paddingLeft + x, paddingTop + y, paddingLeft + x + c.measuredWidth, paddingTop + y + c.measuredHeight) }
+            val cap = if (maxHeight > 0) MeasureSpec.makeMeasureSpec(maxHeight, MeasureSpec.AT_MOST) else heightSpec
+            super.onMeasure(widthSpec, cap)
         }
     }
+
+    /** The "Page view" panel: the choices that were pills in the bottom bar, drawn in the reader's own colours over the stage. */
+    private fun buildPageView(): View {
+        val wide = a.resources.displayMetrics.let { it.widthPixels > it.heightPixels }
+        val gap = dp(if (wide) 12 else 16)
+        val column = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
+        val handle = View(a).apply { background = shape(0x66E9E6DC, 2); importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+        column.addView(handle, LinearLayout.LayoutParams(dp(36), dp(4)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        pageViewTitle = label("Page view", 16f, true).apply { isFocusable = true; ViewCompat.setAccessibilityHeading(this, true) }
+        column.addView(pageViewTitle, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(if (wide) 8 else 12) })
+        fun heading(text: String) = label(text, 13f).apply { alpha = .75f }
+        fun group(parent: LinearLayout, text: String, control: View) {
+            parent.addView(heading(text), LinearLayout.LayoutParams(-2, -2).apply { topMargin = gap; bottomMargin = dp(6) })
+            parent.addView(control, LinearLayout.LayoutParams(-1, -2))
+        }
+        val fit = twoPart(
+            half("Whole page", "Fit the whole page on the screen", { !view.fitWidth }) { setFit(false) },
+            half("Width", "Fit the page to the width of the screen", { view.fitWidth }) { setFit(true) })
+        panelSwitch = androidx.appcompat.widget.SwitchCompat(a).apply {
+            isClickable = false; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+            thumbTintList = android.content.res.ColorStateList(states, intArrayOf(CREAM, LIGHT))
+            trackTintList = android.content.res.ColorStateList(states, intArrayOf(TEAL, 0x40E9E6DC))
+        }
+        panelRow = LinearLayout(a).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(48)
+            visibility = View.GONE; isClickable = true; isFocusable = true
+            contentDescription = "Panel by panel: read one panel at a time"
+            setOnClickListener { setPanelMode(!panelsOn()); refreshPageView() }
+            ViewCompat.setAccessibilityDelegate(this, object : AccessibilityDelegateCompat() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfoCompat) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = "android.widget.Switch"; info.isCheckable = true; info.isChecked = panelsOn()
+                }
+            })
+            addView(label("Panel by panel", 16f), LinearLayout.LayoutParams(0, -2, 1f))
+            addView(panelSwitch, LinearLayout.LayoutParams(-2, -2))
+        }
+        val spread = if (wide) twoPart(
+            half("One page", "Show one page at a time", { !view.twoPages }) { setSpread(false) },
+            half("Two pages", "Show two pages side by side", { view.twoPages }) { setSpread(true) }) else null
+        val direction = twoPart(
+            half("Left to right", "Read from left to right", { view.direction == "ltr" }) { setDirection("ltr") },
+            half("Right to left", "Read from right to left", { view.direction == "rtl" }) { setDirection("rtl") })
+        if (wide) {
+            // Landscape has little height: two columns, the switch row level with the direction control.
+            val left = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
+            val right = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
+            group(left, "Fit", fit)
+            left.addView(View(a), LinearLayout.LayoutParams(0, 0, 1f))
+            left.addView(panelRow, LinearLayout.LayoutParams(-1, -2))
+            group(right, "Pages shown", spread!!)
+            group(right, "Reading direction", direction)
+            val both = LinearLayout(a).apply { orientation = LinearLayout.HORIZONTAL }
+            both.addView(left, LinearLayout.LayoutParams(0, -1, 1f))
+            both.addView(right, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(24) })
+            column.addView(both, LinearLayout.LayoutParams(-1, -2))
+        } else {
+            group(column, "Fit", fit)
+            column.addView(panelRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+            group(column, "Reading direction", direction)
+        }
+        pageViewBody = column
+        pageViewScroll = CappedScroll(a).apply {
+            isVerticalScrollBarEnabled = false
+            addView(column)
+        }
+        // Like the bottom bar: the container carries the colour, the rounded top and the bottom inset; the scroll view sits inside the insets.
+        val r = dp(20).toFloat()
+        pageView = LinearLayout(a).apply {
+            orientation = LinearLayout.VERTICAL; visibility = View.GONE
+            // A touch on an empty part of the panel ends here, not on the page under it. Not "clickable": the panel is no control,
+            // and its colour runs under the gesture bar as the bottom bar's does.
+            setOnTouchListener { _, _ -> true }
+            background = GradientDrawable().apply { setColor(BAR or 0xFF000000.toInt()); cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f) }
+            addView(pageViewScroll, LinearLayout.LayoutParams(-1, -2))
+        }
+        return pageView
+    }
+
+    /** Sizes and places the panel: inside the insets, narrow and in the middle, and no taller than the room under the top bar. */
+    private fun placePageView() {
+        if (!::pageView.isInitialized) return
+        val e = insets
+        val landscape = a.resources.displayMetrics.let { it.widthPixels > it.heightPixels }
+        val room = a.resources.displayMetrics.widthPixels - e.left - e.right
+        val cap = dp(if (landscape) 720 else FitColumn.NARROW_DP)
+        (pageView.layoutParams as FrameLayout.LayoutParams).apply { width = if (room > cap) cap else -1; leftMargin = e.left; rightMargin = e.right; gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL }
+        pageView.setPadding(0, 0, 0, e.bottom)
+        pageViewBody.setPadding(dp(20), dp(10), dp(20), dp(if (landscape) 12 else 20))
+        val top = if (topBar.height > 0) topBar.height else e.top + dp(56)
+        pageViewScroll.maxHeight = max(dp(96), shell.height - top - e.bottom)
+        pageView.requestLayout()
+    }
+
+    private fun openPageView() {
+        if (pageViewOpen || !controls || !opened) return
+        pageViewOpen = true
+        applyInsets()
+        refreshPageView()
+        pageView.visibility = View.VISIBLE
+        bottomBar.visibility = View.GONE
+        ViewCompat.setStateDescription(pageButton, "Open")
+        pageViewTitle.post { pageViewTitle.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null) }
+    }
+
+    private fun closePageView(focusIcon: Boolean) {
+        if (!pageViewOpen) return
+        pageViewOpen = false
+        pageView.visibility = View.GONE
+        bottomBar.visibility = if (controls && opened) View.VISIBLE else View.GONE
+        ViewCompat.setStateDescription(pageButton, "Closed")
+        if (focusIcon) pageButton.post { pageButton.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null) }
+    }
+
+    /** For the layout audit: the panel is put away before another screen is walked. */
+    internal fun closePageViewForAudit() = closePageView(false)
 
     private fun build() {
         // The activity's own screen first (it ends the previous screen's work and resets the window); the stage then fills it edge to edge.
@@ -624,9 +741,11 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
             isFocusableInTouchMode = true
             onShown = { an, la, byReader -> pageShown(an, la, byReader) }
             onMiddleTap = { setControls(!controls) }
+            tapBlocker = { pageViewOpen }
+            onBlockedTap = { closePageView(true) }
             onPastEnd = { pastEnd() }
             onBeforeStart = { say("First page") }
-            onPanelMode = { on -> savePanels(on); refreshPills() }
+            onPanelMode = { on -> savePanels(on); refreshPageView() }
             onStop = { page, index, inScene -> stopShown(page, index, inScene) }
         }
         shell.addView(view, FrameLayout.LayoutParams(-1, -1))
@@ -657,26 +776,18 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
         val titles = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; addView(titleLine); addView(subtitleLine, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(3) }) }
         keepButton = a.ui.icon("download", "Keep on this phone", LIGHT) { keepAction() }
         keepProgress = label("", 12f).apply { visibility = View.GONE; setPadding(0, 0, dp(2), 0) }
+        pageButton = a.ui.icon("sliders", "Page view", LIGHT) { if (pageViewOpen) closePageView(true) else openPageView() }
+        ViewCompat.setStateDescription(pageButton, "Closed")
         val hide = a.ui.icon("close", "Hide controls", LIGHT) { setControls(false) }
         topBar = LinearLayout(a).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setBackgroundColor(BAR); visibility = View.GONE
-            addView(back); addView(titles, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(4) }); addView(keepProgress); addView(keepButton); addView(hide)
+            addView(back); addView(titles, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(4) }); addView(keepProgress); addView(keepButton); addView(pageButton); addView(hide)
         }
+        // The page view panel sits at the bottom like the bottom bar, over the page.
+        shell.addView(buildPageView(), FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         shell.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
-        // The bottom bar: the choices, then the scrubber and the page.
-        val flow = Flow(a, dp(8)).apply { setPadding(dp(16), dp(8), dp(16), 0) }
-        flow.add(pill("Fit page", "Fit the whole page on the screen", { !view.fitWidth }) { setFit(false) }, 1)
-        flow.add(pill("Fit width", "Fit the page to the width of the screen", { view.fitWidth }) { setFit(true) }, 1)
-        panelPill = pill("Panel by panel", "Panel by panel: read one panel at a time", { panelsOn() }, asSwitch = true) { setPanelMode(!panelsOn()) }.apply { visibility = View.GONE }
-        flow.add(panelPill, 2)
-        val wide = a.resources.displayMetrics.let { it.widthPixels > it.heightPixels }
-        if (wide) {
-            flow.add(pill("One page", "Show one page at a time", { !view.twoPages }) { setSpread(false) }, 3)
-            flow.add(pill("Two pages", "Show two pages side by side", { view.twoPages }) { setSpread(true) }, 3)
-        }
-        flow.add(pill("Left to right", "Read from left to right", { view.direction == "ltr" }) { setDirection("ltr") }, 4)
-        flow.add(pill("Right to left", "Read from right to left", { view.direction == "rtl" }) { setDirection("rtl") }, 4)
+        // The bottom bar: the scrubber and the page.
         seek = SeekBar(a).apply {
             contentDescription = "Go to page"
             progressTintList = android.content.res.ColorStateList.valueOf(TEAL); thumbTintList = android.content.res.ColorStateList.valueOf(TEAL)
@@ -697,7 +808,7 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(2), dp(16), dp(4))
             addView(seek, LinearLayout.LayoutParams(0, dp(48), 1f)); addView(seekLabel)
         }
-        bottomBar = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BAR); visibility = View.GONE; addView(flow, LinearLayout.LayoutParams(-1, -2).apply { gravity = Gravity.CENTER_HORIZONTAL }); addView(scrub, LinearLayout.LayoutParams(-1, -2).apply { gravity = Gravity.CENTER_HORIZONTAL }) }
+        bottomBar = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BAR); visibility = View.GONE; addView(scrub, LinearLayout.LayoutParams(-1, -2).apply { gravity = Gravity.CENTER_HORIZONTAL }) }
         shell.addView(bottomBar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
 
         ViewCompat.setOnApplyWindowInsetsListener(outer) { _, w ->
@@ -707,7 +818,7 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
         }
         ViewCompat.requestApplyInsets(outer)
         ComicKeep.listen(keepListener)
-        refreshPills(); refreshKeep()
+        refreshPageView(); refreshKeep()
     }
 
     private fun applyInsets() {
@@ -718,6 +829,7 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
         if (landscape) topBar.setPadding(e.left + dp(12), e.top + dp(8), e.right + dp(12), dp(6))
         else topBar.setPadding(e.left + dp(4), e.top, e.right + dp(4), 0)
         bottomBar.setPadding(e.left, 0, e.right, e.bottom + dp(6))
+        placePageView()
         // A margin, not padding: the view itself stays out of the system bars' strips (the text was always clear of them).
         (corner.layoutParams as FrameLayout.LayoutParams).apply { leftMargin = e.left + dp(16); bottomMargin = e.bottom + dp(8) }
         corner.requestLayout()
@@ -729,7 +841,8 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
     private fun setControls(show: Boolean) {
         controls = show
         topBar.visibility = if (show) View.VISIBLE else View.GONE
-        bottomBar.visibility = if (show && opened) View.VISIBLE else View.GONE
+        if (!show) closePageView(false)
+        bottomBar.visibility = if (show && opened && !pageViewOpen) View.VISIBLE else View.GONE
         corner.visibility = if (show || !opened) View.GONE else View.VISIBLE
         if (show) systemBars.show(WindowInsetsCompat.Type.systemBars()) else systemBars.hide(WindowInsetsCompat.Type.systemBars())
         setControlsAction()
@@ -836,13 +949,7 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
         if (closed || a.gone()) return
         panelsAvailable = p.enabled
         view.panelData = if (p.enabled) p.lookup() else null
-        refreshPanelPill()
-    }
-
-    private fun refreshPanelPill() {
-        if (!::panelPill.isInitialized) return
-        panelPill.visibility = if (panelsAvailable) View.VISIBLE else View.GONE
-        refreshPills()
+        refreshPageView()
     }
 
     /** A stop the reader moved to: remembered; a step inside a scene keeps the session alive and saves the place when it is not already this page. */
@@ -871,7 +978,7 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
             if (!closed && !a.gone()) {
                 view.direction = old; info?.direction = old
                 seek.layoutDirection = if (old == "rtl") View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
-                refreshPills()
+                refreshPageView()
                 say("Could not save the direction")
             }
         }, quiet = true) { }

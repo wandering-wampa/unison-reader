@@ -409,6 +409,8 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
         // The comic reader (it was not walked before): the page counter in the corner, and the bar with the scrubber's counter, with two pages showing in landscape.
         Screen("comic-reader") { comicReader(false) },
         Screen("comic-reader-controls") { comicReader(true) },
+        // The "Page view" panel open over the page, in place of the slider bar.
+        Screen("comic-reader-page-view") { comicReader(true, pageView = true) },
         // A folder's page: the series page with only the issues shelved on their own (two put on the shelf here, taken off again at the end of the audit).
         Screen("comics-series-folder") {
             if (!main { act.comicScreens.enabled }) throw Skip("this server has no comics")
@@ -470,7 +472,7 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
     }
 
     /** The comic reader on a ready issue with at least 14 pages, opened at a page in the middle by its route (nothing is turned, so no place is saved), controls hidden or shown. In landscape it shows two pages and the counter reads "13-14 / 24". */
-    private fun comicReader(controls: Boolean) {
+    private fun comicReader(controls: Boolean, pageView: Boolean = false) {
         val (id, pages) = comicIssue ?: throw Skip("the comics library has no ready issue of 14 pages")
         if (!main { act.comicScreens.enabled }) throw Skip("this server has no comics")
         val page = (pages - 3).coerceAtMost(12) // 13-14 in a 24-page issue; always with a page after it
@@ -481,6 +483,7 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
         // The issue opens on whatever place it has (often the first page, which is alone), so the counters are drawn with the longest
         // thing they say in landscape, "13-14 / 24", as they would be in the middle of the issue; no page is turned and no place saved.
         main { act.comicScreens.reader?.showCounters("${pages / 2}-${pages / 2 + 1} / $pages", pages) }
+        main { act.comicScreens.reader?.closePageViewForAudit() } // a screen walked before may have left the panel open
         val shown = { main { all(act.window.decorView).any { it.contentDescription?.toString() == "Hide controls" && it.isShown } } }
         var tries = 0
         while (shown() != controls) {
@@ -493,6 +496,11 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
                 test.uiAutomation.injectInputEvent(e, true); e.recycle()
             }
             Thread.sleep(1200)
+        }
+        if (pageView) {
+            clickDescription("Page view")
+            waitFor("the Page view panel did not open", 10) { main { all(act.window.decorView).any { (it as? android.widget.TextView)?.text?.toString() == "Page view" && it.isShown } } }
+            Thread.sleep(600)
         }
     }
 

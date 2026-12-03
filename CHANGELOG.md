@@ -2,6 +2,10 @@
 
 Versions before 0.11.0 were not published: the first release in this repository is 0.11.0. They are listed for the record.
 
+## Unreleased
+
+- Phone, comics: the reader's bottom bar is the page slider and the page count. Fit, panel by panel, pages shown and reading direction are in a Page view panel that the sliders icon in the top bar opens; a choice applies at once, and the panel closes on the icon, the back key or a tap on the page. This replaces the row of chips.
+
 ## 0.15.2 (2026-12-03)
 
 - Phone: every screen is laid out for other screen sizes, from a 360 dp phone to a 10 inch tablet. Pages keep one width, text and forms stop at a readable width on wide screens, and the player fits tall and short screens.

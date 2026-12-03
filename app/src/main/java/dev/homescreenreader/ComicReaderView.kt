@@ -55,6 +55,12 @@ class ComicReaderView(context: Context) : View(context) {
     var onPastEnd: () -> Unit = {}
     /** The reader asked for the page before the first. */
     var onBeforeStart: () -> Unit = {}
+    /** While this says true, a touch on the page does nothing but a tap, which goes to [onBlockedTap] (the screen's panel is open over the page). */
+    var tapBlocker: () -> Boolean = { false }
+    var onBlockedTap: () -> Unit = {}
+    private var blocked = false
+    private var blockX = 0f
+    private var blockY = 0f
 
     /** The preference "Panel by panel", kept by the host: a scene the reader arrives on that has stops opens in panel view. */
     var panelsOn: Boolean = false
@@ -792,6 +798,12 @@ class ComicReaderView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) { blocked = tapBlocker(); blockX = ev.x; blockY = ev.y }
+        if (blocked) {
+            if (ev.actionMasked == MotionEvent.ACTION_UP) { blocked = false; if (abs(ev.x - blockX) <= slop && abs(ev.y - blockY) <= slop) onBlockedTap() }
+            else if (ev.actionMasked == MotionEvent.ACTION_CANCEL) blocked = false
+            return true
+        }
         if (source == null) return super.onTouchEvent(ev)
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
