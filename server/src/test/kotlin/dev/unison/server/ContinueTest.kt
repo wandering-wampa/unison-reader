@@ -28,7 +28,7 @@ class ContinueTest {
         }
         fun session(id: String, kind: String, ended: Long) { stats.record(1, "d", listOf(SessionIn(id, kind, ended - 60_000, ended))) }
         fun comic(page: Int, updated: Long): String {
-            comics.putSeries(ComicSeries("s1", "Night Owl", "", "", "", "ltr"), updated)
+            comics.putSeries(ComicSeries("s1", "Night Owl", "", "", "ltr"), updated)
             val i = ComicIssue("i1", "s1", "", 1.0, "1", "", "", "", 0, 0, "/c/1.cbz", 1, "cbz", 8, List(8) { "p$it.png" }, "ready", "", null, "ltr", updated, updated)
             comics.putIssue(i)
             comics.savePlace(1, i, "d", "", page, null, updated)
@@ -155,6 +155,18 @@ class ContinueTest {
         assertEquals("/api/works/tape/cover?kind=audio", covers["tape"])
         e.place("tape", 0, 5, now - 3 * hour)
         assertEquals("/api/works/plain/cover", e.answer().items.single().cover)
+    }
+
+    @Test fun `three shelved books are loaded together and a percent rounds down`() = env { e ->
+        e.add("a", ebook = true, audio = false, passages = 36); e.add("b", ebook = false, audio = true, duration = 300)
+        e.add("c", ebook = true, audio = false, passages = 36)
+        e.place("a", 5, 0, now - hour); e.place("b", 0, 299, now - 2 * hour); e.place("c", 30, 0, now - 3 * hour)
+        val a = e.answer(withComics = false)
+        assertEquals(listOf("reading", "listening"), kinds(a))
+        assertEquals(listOf("a", "b"), a.items.map { it.book!!.work })
+        assertEquals(13, a.items[0].book!!.percent)
+        assertEquals(99, a.items[1].book!!.percent)
+        assertEquals(setOf("a", "b", "c"), a.times.map { it.work }.toSet())
     }
 
     @Test fun `the comics continue answer keeps its shape`() {

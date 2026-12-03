@@ -37,7 +37,8 @@ class BookishChecks(private val test: Instrumentation, private val report: (Stri
         Thread.sleep(350)
     }
     private fun clickText(label: String) {
-        val node = test.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText(label).firstOrNull { it.text?.toString() == label }
+        val node = test.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText(label)
+            .firstOrNull { it.text?.toString() == label || it.contentDescription?.toString() == label }
             ?: error("Missing sheet option: $label")
         check(node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
         Thread.sleep(350)

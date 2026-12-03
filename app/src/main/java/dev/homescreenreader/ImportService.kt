@@ -10,6 +10,8 @@ class ImportService : Service() {
 
     override fun onBind(intent: Intent?) = null
 
+    // The job is committed (written before this goes on), not applied: the original files are touched next and a killed process must find the job to resume.
+    @android.annotation.SuppressLint("ApplySharedPref")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (busy) return START_NOT_STICKY
         val uris = intent?.getStringArrayListExtra("uris") ?: return START_NOT_STICKY

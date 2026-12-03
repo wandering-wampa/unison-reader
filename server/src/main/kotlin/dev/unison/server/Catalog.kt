@@ -106,7 +106,7 @@ class Catalog(file: File) {
             s.execute("CREATE TABLE IF NOT EXISTS pairing (title_key TEXT NOT NULL, author_key TEXT NOT NULL, ebook_path TEXT NOT NULL, PRIMARY KEY (title_key, author_key))")
             // An audiobook the admin decided has no ebook to pair with: it stops counting as half a book.
             s.execute("CREATE TABLE IF NOT EXISTS audio_only (title_key TEXT NOT NULL, author_key TEXT NOT NULL, decided INTEGER NOT NULL, PRIMARY KEY (title_key, author_key))")
-            // Richer metadata (added after the first release): columns are added to existing catalogs.
+            // Richer metadata: each column is added to a catalog made without it (the statement fails harmlessly when it is there).
             for (column in listOf("subtitle TEXT NOT NULL DEFAULT ''", "description TEXT NOT NULL DEFAULT ''", "published_year TEXT NOT NULL DEFAULT ''", "publisher TEXT NOT NULL DEFAULT ''", "language TEXT NOT NULL DEFAULT ''", "rating REAL NOT NULL DEFAULT 0", "genres TEXT NOT NULL DEFAULT ''", "meta_source INTEGER NOT NULL DEFAULT 0", "series_source INTEGER NOT NULL DEFAULT 0", "missing_since INTEGER", "cover_checked INTEGER NOT NULL DEFAULT 0", "audio_cover_path TEXT"))
                 runCatching { s.execute("ALTER TABLE works ADD COLUMN $column") }
             // A library an admin accepted as empty on purpose (cleared when it lists something again).

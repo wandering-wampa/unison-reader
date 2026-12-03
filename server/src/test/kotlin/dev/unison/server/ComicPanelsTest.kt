@@ -50,7 +50,7 @@ class ComicPanelsTest {
             catalog.connection.createStatement().use { s -> s.executeQuery("SELECT COUNT(*) FROM comic_panels" + (issue?.let { " WHERE issue = '$it'" } ?: "")).use { it.next(); it.getInt(1) } }
         }
         fun close() { catalog.connection.close(); root.deleteRecursively() }
-        fun issue(name: String) = store.allIssues().first { File(it.path).name == name }
+        fun issue(name: String) = store.everyIssue().first { File(it.path).name == name }
     }
 
     private fun env(block: (Env) -> Unit) {
@@ -82,6 +82,28 @@ class ComicPanelsTest {
         assertEquals(listOf(0, 1), a.pages[1].rtl.sorted())
         assertEquals(listOf("pending", "ready", "pending", "pending"), a.pages.map { it.state })
         assertFalse(a.complete)
+    }
+
+    @Test fun `a batch that fails part-way leaves no rows, and inside an open transaction the caller decides`() = env { e ->
+        comic(e, "Night Owl 001.cbz", 'A'); e.scanner.scan()
+        val p = e.service(); val i = e.issue("Night Owl 001.cbz")
+        val good = PanelPage(10, 10, listOf(PanelRect(0.0, 0.0, 1.0, 1.0)), 0.5, "")
+        // A trigger refuses page 2, so the batch fails after page 1 was inserted.
+        val bad = PanelPage(10, 10, emptyList(), 0.5, "")
+        e.catalog.connection.createStatement().use { it.execute("CREATE TEMP TRIGGER refuse BEFORE INSERT ON comic_panels WHEN NEW.page = 2 BEGIN SELECT RAISE(ABORT, 'refused'); END") }
+        assertFails { p.store(i, linkedMapOf(1 to good, 2 to bad)) }
+        assertEquals(0, e.rows()); assertTrue(e.catalog.connection.autoCommit)
+        p.store(i, mapOf(1 to good)); assertEquals(1, e.rows())
+        // Inside a transaction the caller opened: nothing is committed here, a rollback takes the rows, and autoCommit stays as it was.
+        val db = e.catalog.connection
+        db.autoCommit = false
+        try {
+            p.store(i, mapOf(0 to good)); assertFalse(db.autoCommit)
+            assertFails { p.store(i, linkedMapOf(3 to good, 2 to bad)) }
+            assertFalse(db.autoCommit)
+            db.rollback()
+        } finally { db.autoCommit = true }
+        assertEquals(1, e.rows())
     }
 
     @Test fun `pending, none and ready are told apart, and rtl is a permutation of the indices`() = env { e ->

@@ -129,7 +129,7 @@ class ComicScanner(
         for (f in files.sortedWith { a, b -> Scanner.compareNatural(a.file.path, b.file.path) }) {
             val series = seriesIds[f.seriesDir]!!
             val (name, year) = ComicNames.splitYear(f.seriesFolder)
-            if (haveSeries[series] != Triple(name, year, f.publisher)) { comics.putSeries(ComicSeries(series, name, year, f.publisher, "", "ltr"), now); haveSeries[series] = Triple(name, year, f.publisher) }
+            if (haveSeries[series] != Triple(name, year, f.publisher)) { comics.putSeries(ComicSeries(series, name, year, f.publisher, "ltr"), now); haveSeries[series] = Triple(name, year, f.publisher) }
             val parsed = ComicNames.parse(f.file.name)
             var id = Scanner.sha("comic|$series|${f.grp}|${ComicNames.issueKey(parsed, f.file.name)}")
             // Two files with the same key in one scan: the first in name order keeps the id, the others add their own name.

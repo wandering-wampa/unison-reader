@@ -67,6 +67,29 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
     /** Issues the audit put on the shelf for the folder's page; taken off again when it ends. */
     private val auditShelvedIssues = ArrayList<String>()
 
+    /** What the app asks for through [TestHooks]: the audit's made-up cards, comic shelf and "Want to read" state. */
+    private class AuditHook : TestHook {
+        @Volatile var cardCount = 0
+        @Volatile var shortCards = false
+        @Volatile var comicShelf: List<ServerClient.ComicShelfEntry>? = null
+        @Volatile var wanted = false
+        @Volatile var wantRefresh: (() -> Unit)? = null
+        @Volatile var homeFit: ContinueFit? = null
+        override fun homeCards(books: List<Book>): List<TestCard>? {
+            val n = cardCount.takeIf { it > 0 } ?: return null
+            val first = books.firstOrNull() ?: return emptyList()
+            val second = books.getOrNull(1) ?: first
+            val comic = if (shortCards) ServerClient.ComicContinueItem("audit-issue", "audit-series", "The Walking Dead Deluxe", "#103", "", "", 3, 36, 1L)
+                else ServerClient.ComicContinueItem("audit-issue", "audit-series", "The Night Owl Chronicles of the Harbour", "#12", "The Long Way Back to the Harbour Lights", "A. Writer, B. Penciller", 7, 24, 1L)
+            return listOf(TestCard("reading", 3L, first), TestCard("listening", 2L, second), TestCard("comic", 1L, comic = comic)).take(n)
+        }
+        override fun comicShelf() = comicShelf
+        override fun wanted() = wanted
+        override fun wantRefresh(refresh: () -> Unit) { wantRefresh = refresh }
+        override fun homeFit(fit: ContinueFit?) { homeFit = fit }
+    }
+    private val hook = AuditHook()
+
     private val act: MainActivity get() = test.liveMain ?: error("No MainActivity instance has been created")
     private fun now() = SystemClock.elapsedRealtime()
 
@@ -285,7 +308,7 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
             folder("f3", "Saga", "queued", now - 8000, null, 4),
         )
         entries.forEach { addData(it.seriesName) }
-        main { act.auditComicShelf = if (on) entries else null }
+        hook.comicShelf = if (on) entries else null
     }
 
     // ---- the walk ----
@@ -318,18 +341,18 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
         Screen("work-not-on-phone") {
             val w = needServer().let { offPhone ?: throw Skip("every work on the server is on this phone") }
             section("eBooks", "All")
-            main { act.auditWanted = false }
+            hook.wanted = false
             go("work:${w.id}", 25)
         },
         // The same page after "Want to read" is set: the label becomes "✓ Want to read" once the page is drawn (as it does when the server's list arrives or the button is pressed), which a fixed-size button did not re-measure for.
         Screen("work-want-to-read") {
             val w = needServer().let { offPhone ?: throw Skip("every work on the server is on this phone") }
             section("eBooks", "All")
-            main { act.auditWanted = false }
+            hook.wanted = false
             go("work:${w.id}", 25)
-            waitFor("the book page showed no Want to read button", 10) { main { act.auditWantRefresh != null } }
+            waitFor("the book page showed no Want to read button", 10) { hook.wantRefresh != null }
             Thread.sleep(800)
-            main { act.auditWanted = true; act.auditWantRefresh?.invoke() }
+            hook.wanted = true; main { hook.wantRefresh?.invoke() }
             Thread.sleep(500)
         },
         Screen("book-on-phone") { go("book:${(book ?: throw Skip("this install has no active book")).id}") },
@@ -339,6 +362,17 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
         Screen("reader-contents", dialog = true) { reader(true); clickWhere("the Contents icon", 5) { it is ImageButton && it.contentDescription?.toString() == "Contents" }; awaitStray("Contents list") },
         Screen("reader-appearance", dialog = true) { reader(true); clickWhere("the Reading appearance icon", 5) { it is ImageButton && it.contentDescription?.toString() == "Reading appearance" }; awaitStray("reading appearance sheet") },
         Screen("now-listening") { go("player:${listeningBook().id}") },
+        // The same page scrolled to its end (the page's own scroller and the one beside the cover): "Read from here" must be reachable.
+        Screen("now-listening-end") {
+            go("player:${listeningBook().id}")
+            Thread.sleep(500)
+            if (main { all(act.window.decorView).none { it is Button && it.text.toString() == "Read from here" } }) throw Skip("this book has no ebook, so no Read from here")
+            main { all(act.window.decorView).filterIsInstance<android.widget.ScrollView>().forEach { it.scrollTo(0, it.getChildAt(0)?.height ?: 0) } }
+            Thread.sleep(400)
+            waitFor("Read from here cannot be scrolled fully into view on the player page", 3) {
+                main { all(act.window.decorView).any { v -> v is Button && v.text.toString() == "Read from here" && android.graphics.Rect().let { r -> v.getGlobalVisibleRect(r) && r.height() >= v.height - 1 && r.width() >= v.width - 1 } } }
+            }
+        },
         Screen("now-listening-speed", dialog = true) {
             go("player:${listeningBook().id}")
             clickWhere("the speed button", 10) { it is Button && it.text.toString().endsWith("× speed") }; awaitStray("speed dialog")
@@ -389,7 +423,7 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
 
     private fun homeCards(n: Int, short: Boolean = false) {
         auditComics(false)
-        main { act.auditShortCards = short; act.auditCardCount = n }
+        hook.shortCards = short; hook.cardCount = n
         go("library"); clickDescription("Home")
         waitFor("Home did not show $n continue cards", 10) { main { all(act.window.decorView).count { it is CoverSlot && it.contentDescription?.toString()?.startsWith("Open ") == true && it.isShown } == n } }
         main { act.screenScroll?.scrollTo(0, 0) }
@@ -414,7 +448,7 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
             val barTop = top(bar)
             val between = (top(cards[1]) - (top(cards[0]) + cards[0].height) + top(cards[2]) - (top(cards[1]) + cards[1].height)) / 2f
             val under = barTop - bottom
-            val fit = act.auditHomeFit
+            val fit = hook.homeFit
             val next = fit?.next
             val nextTop = next?.let { top(it) }; val nextBottom = next?.let { top(it) + it.height }
             val line = "third card ends at %.1f dp, the bottom bar starts at %.1f dp, space under it %.1f dp, between the cards %.1f dp, next block %s to %s dp, spacing %s (natural overrun %.1f dp)".format(bottom / d, barTop / d, under / d, between / d, nextTop?.let { "%.1f".format(it / d) }, nextBottom?.let { "%.1f".format(it / d) }, if (fit == null) "none" else if (fit.engaged) "changed t=%.3f".format(fit.chosen) else if (fit.cannotFit) "cannot fit" else "natural", (fit?.naturalOverrunPx ?: 0) / d)
@@ -446,7 +480,7 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
         Thread.sleep(1200)
         // The issue opens on whatever place it has (often the first page, which is alone), so the counters are drawn with the longest
         // thing they say in landscape, "13-14 / 24", as they would be in the middle of the issue; no page is turned and no place saved.
-        main { act.comicScreens.reader?.auditCounters("${pages / 2}-${pages / 2 + 1} / $pages") }
+        main { act.comicScreens.reader?.showCounters("${pages / 2}-${pages / 2 + 1} / $pages", pages) }
         val shown = { main { all(act.window.decorView).any { it.contentDescription?.toString() == "Hide controls" && it.isShown } } }
         var tries = 0
         while (shown() != controls) {
@@ -501,6 +535,8 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
     private fun learn() {
         client = Server.client(s)
         addData(s.serverUser, ServerClient.normalize(s.serverUrl).removePrefix("https://").removePrefix("http://"))
+        // The made-up comic of the home-cards screens (`MainActivity`, the audit's continue item): its names are library text.
+        addData("The Long Way Back to the Harbour Lights", "The Night Owl Chronicles of the Harbour", "A. Writer, B. Penciller")
         val local = Library(c).use { db ->
             val books = db.books()
             books.forEach { addBook(it) }
@@ -534,7 +570,19 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
                 val lib = ServerClient.comicLibrary(json)
                 if (lib.enabled) comicSeriesId = lib.series.firstOrNull()?.id
                 comicSeriesId?.let { id -> runCatching { addJson(JSONObject(cl.comicSeriesJson(id))) } }
-                comicSeriesId?.let { id -> runCatching { comicIssue = ServerClient.comicSeriesDetail(cl.comicSeriesJson(id)).issues.firstOrNull { it.status == "ready" && it.pages >= 14 }?.let { it.id to it.pages } } }
+                // The first ready issue of 14 pages or more whose pages the server can read (an issue it answers 500 for would leave the reader blank).
+                var probes = 0
+                search@ for (sr in lib.series) {
+                    val detail = runCatching { ServerClient.comicSeriesDetail(cl.comicSeriesJson(sr.id)) }.getOrNull() ?: continue
+                    for (iss in detail.issues) {
+                        if (iss.status != "ready" || iss.pages < 14 || probes++ >= 12) continue
+                        val probe = java.io.File.createTempFile("probe", ".tmp")
+                        val ok = runCatching { cl.downloadComicPage(iss.id, 0, probe); probe.length() > 0 }.getOrDefault(false)
+                        probe.delete(); java.io.File(probe.path + ".part").delete()
+                        if (ok) { comicIssue = iss.id to iss.pages; break@search }
+                        break // one probe a series: a series whose issues cannot be read is not tried further
+                    }
+                }
             }
         }
     }
@@ -570,7 +618,7 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
             try {
                 hideKeyboard()
                 if (strays().isNotEmpty()) closeStray()
-                main { act.auditCardCount = 0; act.auditShortCards = false }
+                hook.cardCount = 0; hook.shortCards = false
                 sc.open()
                 settle()
                 shot(File(dir, "$label.png"))
@@ -613,6 +661,7 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
         val playingBefore = PlaybackService.playing()
         var placeBefore: Triple<String, Int, Long>? = null
         try {
+            TestHooks.current = hook
             out.deleteRecursively(); out.mkdirs()
             if (wantSize != null) shell("wm size $wantSize")
             if (wantDensity != null) shell("wm density $wantDensity")
@@ -649,8 +698,8 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
             runCatching { if (wantSize != null) shell("wm size reset"); if (wantDensity != null) shell("wm density reset") }
             runCatching { shell("cmd uimode night $originalNight") }
             runCatching { restoreScale(originalScale) }
-            runCatching { main { act.auditWanted = false; act.auditWantRefresh = null; act.auditCardCount = 0; act.auditShortCards = false } }
-            runCatching { main { act.auditComicShelf = null; auditShelvedIssues.forEach { act.comicScreens.store.setShelved("issue", it, false) } } }
+            runCatching { TestHooks.current = null; hook.wanted = false; hook.wantRefresh = null; hook.cardCount = 0; hook.shortCards = false; hook.comicShelf = null; hook.homeFit = null }
+            runCatching { main { auditShelvedIssues.forEach { act.comicScreens.store.setShelved("issue", it, false) } } }
             runCatching { main { if (s.appTheme != originalTheme) s.appTheme = originalTheme; ReaderApplication.applyTheme(originalTheme) } }
             runCatching { Thread.sleep(1500) }
             val lines = ArrayList<String>()

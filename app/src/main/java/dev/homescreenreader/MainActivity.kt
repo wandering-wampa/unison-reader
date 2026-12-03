@@ -11,7 +11,6 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.json.JSONArray
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -58,7 +57,6 @@ class MainActivity : AppCompatActivity() {
         }
         if (readMs >= 3000) state.serverWork(id)?.let { state.queueSession(it, "read", readStart, readStart + readMs, (state.passage(id) - readPassage).coerceAtLeast(0), pagesTurned) }
     }
-    private var serverShelfGeneration = 0
     /** Whether the sentence at [lastPosition] carries the narration highlight. */
     private var highlighted = false
     private var wasPlaying = false
@@ -89,7 +87,7 @@ class MainActivity : AppCompatActivity() {
     private var dockRoom = 0
     private var browsedAt = 0L
     private var bottomChrome: LinearLayout? = null
-    private var listeningDock: LinearLayout? = null
+    private var listeningDock: FrameLayout? = null
     private var dockTime: TextView? = null
     private var dockPause: MaterialButton? = null
     private var fadeTop: View? = null
@@ -126,7 +124,6 @@ class MainActivity : AppCompatActivity() {
             },
         )
         attach = savedInstanceState?.getString("attach")
-        if (BuildConfig.DEBUG) DebugServer.preparing = getSharedPreferences("debug", 0).getString("simulatePreparing", null)?.split(':')?.let { it[0] to (it.getOrNull(1)?.toIntOrNull() ?: 50) }
         // A fresh start opens at Home; a redrawn screen stays where it was.
         if (savedInstanceState == null) state.libraryTab = "shelf"
         // unisonreader://connect?url=…&token=… from a browser or adb connects this app to a UnisonServer.
@@ -275,7 +272,7 @@ class MainActivity : AppCompatActivity() {
         val address = ServerClient.normalize(url)
         val host = Uri.parse(address).host ?: address
         val plain = address.startsWith("http://")
-        MaterialAlertDialogBuilder(this).setTitle("Connect to $host?")
+        UnisonDialogBuilder(this).setTitle("Connect to $host?")
             .setMessage("A link asks this app to use the server at $address" + (if (plain) ", over a connection that is not encrypted" else "") + ".\n\nOnly continue if you were expecting this. Your books and places would then come from that server, and what this phone holds for the current server's books is forgotten.")
             .setPositiveButton("Connect") { _, _ ->
                 PlaybackService.forget(); stopService(Intent(this, PlaybackService::class.java))
@@ -414,14 +411,18 @@ class MainActivity : AppCompatActivity() {
         handler.post(followTick)
         playerUpdate?.let { handler.removeCallbacks(it); handler.post(it) }
         // Whatever was changed without a connection goes up when the app comes forward.
-        kotlin.concurrent.thread { runCatching { Server.settle(this) } }
+        settleInBackground()
     }
+
+    /** Sends what this phone owes the server, off the main thread; a failure (no connection) is logged and the entries stay owed. */
+    private fun settleInBackground() { kotlin.concurrent.thread { settleNow() } }
+    private fun settleNow() { runCatching { Server.settle(this) }.onFailure { android.util.Log.w("Unison", "Sending what is owed failed", it) } }
 
     override fun onPause() {
         // The reading session pauses with the app; what is read after resuming counts towards a new one.
         if (readingBook != null) { closeReading(); current?.let { b -> if (reader != null) { readingBook = b.id; readStart = System.currentTimeMillis(); readMs = 0; readPassage = state.passage(b.id); pagesTurned = 0 } } }
-        kotlin.concurrent.thread { Server.settle(this) }
-        current?.id?.let { id -> if (state.serverWork(id) != null) kotlin.concurrent.thread { Server.push(this, id) } }
+        settleInBackground()
+        current?.id?.let { id -> if (state.serverWork(id) != null) kotlin.concurrent.thread { runCatching { Server.push(this, id) }.onFailure { android.util.Log.w("Unison", "Sending the place failed", it) } } }
         handler.removeCallbacks(tick)
         handler.removeCallbacks(followTick)
         playerUpdate?.let { handler.removeCallbacks(it) }
@@ -521,8 +522,9 @@ class MainActivity : AppCompatActivity() {
         }
         val bar = ui.column()
         ui.rule(bar)
-        val row = ui.row()
-        // Three or four items: the pill behind the icon is 64 dp wide, and each label is one line.
+        val tabLabels = ArrayList<TextView>()
+        // Three or four items: the pill behind the icon is 64 dp wide, and each label is one line. A tab is at most 168 dp wide and the group stands in the middle.
+        val row = TabRow(this, dp(168), tabLabels)
         val pill = 64
         fun item(key: String, icon: String, label: String, action: () -> Unit) {
             val on = section == key
@@ -531,8 +533,8 @@ class MainActivity : AppCompatActivity() {
                 contentDescription = label; setOnClickListener { action() }
             }
             cell.addView(ImageView(this).apply { setImageDrawable(BookishIcon(icon, if (on) ui.ink else ui.muted)); setPadding(dp((pill - 24) / 2), dp(4), dp((pill - 24) / 2), dp(4)); if (on) background = ui.shape(ui.surfaceHigh, 16) }, LinearLayout.LayoutParams(dp(pill), dp(32)))
-            cell.addView(ui.text(label, 12f).apply { gravity = Gravity.CENTER; maxLines = 1; setTextColor(if (on) ui.ink else ui.muted); setPadding(0, dp(4), 0, 0); if (on) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
-            row.addView(cell, LinearLayout.LayoutParams(0, -2, 1f))
+            cell.addView(ui.text(label, 12f).apply { gravity = Gravity.CENTER; maxLines = 1; setTextColor(if (on) ui.ink else ui.muted); setPadding(0, dp(4), 0, 0); if (on) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL); tabLabels.add(this) })
+            row.addView(cell)
         }
         item("home", "home", "Home") { goHome() }
         item("ebooks", "book", "eBooks") { goSection("ebooks") }
@@ -544,7 +546,8 @@ class MainActivity : AppCompatActivity() {
 
     /** What is playing (or paused in the player), one tap from its own screen. Hidden until the player holds a book. */
     private fun miniPlayer(): LinearLayout {
-        val bar = ui.row().apply { visibility = View.GONE; background = ui.shape(ui.surface, 14); setPadding(dp(8), dp(6), dp(4), dp(6)); isClickable = true; contentDescription = "Open audiobook player"; setOnClickListener { miniBarBook?.let { playerScreen(it) } } }
+        // At most 672 dp (four 168 dp tabs) wide, in the middle of the screen.
+        val bar = ui.cappedRow(672).apply { visibility = View.GONE; background = ui.shape(ui.surface, 14); setPadding(dp(8), dp(6), dp(4), dp(6)); isClickable = true; contentDescription = "Open audiobook player"; setOnClickListener { miniBarBook?.let { playerScreen(it) } } }
         miniBarCover = FrameLayout(this).also { bar.addView(it, LinearLayout.LayoutParams(dp(32), dp(48))) }
         val texts = ui.column().apply { setPadding(dp(12), 0, dp(4), 0) }
         miniBarTitle = ui.text("", 15f, true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }.also { texts.addView(it) }
@@ -617,7 +620,7 @@ class MainActivity : AppCompatActivity() {
         val bottomBox = ui.column()
         var mini: View? = null
         if (withBars) {
-            mini = miniPlayer().also { bottomBox.addView(it, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(12), 0, dp(12), dp(8)) }) }
+            mini = miniPlayer().also { bottomBox.addView(it, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(12), 0, dp(12), dp(8)); gravity = Gravity.CENTER_HORIZONTAL }) }
             navBar = bottomBar().also { bottomBox.addView(it) }
             outer.addView(bottomBox)
         }
@@ -664,7 +667,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun alert(message: String) {
-        MaterialAlertDialogBuilder(this).setMessage(message).setPositiveButton("OK", null).show()
+        UnisonDialogBuilder(this).setMessage(message).setPositiveButton("OK", null).show()
     }
 
     private enum class Readiness { READY, PREPARING, MISSING }
@@ -692,8 +695,8 @@ class MainActivity : AppCompatActivity() {
         val server = state.serverWork(b.id) != null
         if (readiness(b) == Readiness.MISSING) return if (server) (if (b.passages.isEmpty()) "Audiobook only" else "Ebook only") else if (b.passages.isEmpty()) "Needs the ebook" else "Needs an audiobook"
         val p = db.prep(b.id)
-        val percent = if (b.duration > 0) (100 * p.first.coerceAtMost(b.duration) / b.duration).coerceIn(0, 100) else 0
-        val matched = if (b.passages.isEmpty()) 0 else 100 * db.anchorCount(b.id) / b.passages.size
+        val percent = Figures.percent(p.first, b.duration)
+        val matched = Figures.percent(db.anchorCount(b.id), b.passages.size)
         return when {
             server && state.syncPending(b.id) && state.syncFailed(b.id).isNotEmpty() -> state.syncFailed(b.id)
             server && state.syncPending(b.id) -> "Syncing · $matched% matched"
@@ -724,7 +727,7 @@ class MainActivity : AppCompatActivity() {
     private var shelfReconciled = false
     private var statsLine: String? = null
     private var statsLineAt = 0L
-    private fun clockish(ms: Long): String { val m = ms / 60000; return if (m < 60) "$m min" else "${m / 60} h ${m % 60} min" }
+    private fun clockish(ms: Long): String = Figures.duration(ms / 60000.0)
 
     /** This person's reading and listening: totals, streaks, the last two weeks, top books, hours of the day. */
     private fun hoursText(ms: Long): String { val h = ms / 3600000.0; return if (h >= 10) "${Math.round(h)} h" else if (h >= 1) "%.1f h".format(h) else "${ms / 60000} min" }
@@ -818,13 +821,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 ui.space(box, 16)
                 val poster = yearPoster(r, covers)
-                // As wide as the page, up to 420 dp, and centred: on a wide screen it is not stretched soft across it.
-                val limit = dp(420)
-                @android.annotation.SuppressLint("AppCompatCustomView")
-                class CappedImageView(context: android.content.Context) : android.widget.ImageView(context) {
-                    override fun onMeasure(widthSpec: Int, heightSpec: Int) = super.onMeasure(MeasureSpec.makeMeasureSpec(minOf(MeasureSpec.getSize(widthSpec), limit), MeasureSpec.getMode(widthSpec)), heightSpec)
-                }
-                box.addView(CappedImageView(this).apply { setImageBitmap(poster); adjustViewBounds = true; contentDescription = "Your $y in review, as a picture"; elevation = dp(2).toFloat() }, LinearLayout.LayoutParams(-1, -2).apply { gravity = Gravity.CENTER_HORIZONTAL })
+                // The width of the column (the page keeps it to 560 dp), at the start edge like the heading and the button.
+                box.addView(android.widget.ImageView(this).apply { setImageBitmap(poster); adjustViewBounds = true; contentDescription = "Your $y in review, as a picture"; elevation = dp(2).toFloat() }, LinearLayout.LayoutParams(-1, -2))
                 ui.space(box, 14)
                 box.addView(ui.button("Share picture", true) {
                     runCatching {
@@ -890,14 +888,14 @@ class MainActivity : AppCompatActivity() {
                 sectionHead(box, "TIME WITH BOOKS")
                 period("Today", "today"); period("This week", "week"); period("This month", "month"); period("This year", "year"); period("All time", "all")
                 sectionHead(box, "HABIT")
-                val facts = ui.row().apply { gravity = Gravity.TOP }   // the figures on one line, the captions under them
+                val facts = CounterGrid(this, dp(8))   // the figures on one line, the captions under them; two to a row when a caption would wrap
                 for ((n, label) in listOf(r.getInt("streak") to "day streak", r.getInt("longestStreak") to "longest streak", r.getInt("daysActive") to "days with books", r.getInt("finished") to "finished")) {
                     val cell = ui.column().apply { gravity = Gravity.CENTER_HORIZONTAL }
                     cell.addView(ui.text(n.toString(), 26f, true).apply { gravity = Gravity.CENTER })
                     cell.addView(ui.text(label, 11f).apply { gravity = Gravity.CENTER; setTextColor(ui.muted) })
-                    facts.addView(cell, LinearLayout.LayoutParams(0, -2, 1f))
+                    facts.addView(cell)
                 }
-                box.addView(facts)
+                box.addView(facts, LinearLayout.LayoutParams(-1, -2))
                 sectionHead(box, "LAST TWO WEEKS", note = "Each bar is a day: reading on top in grey, listening beneath it in teal.")
                 val days = r.getJSONArray("days")
                 val recent = (maxOf(0, days.length() - 14) until days.length()).map { days.getJSONObject(it) }
@@ -927,6 +925,8 @@ class MainActivity : AppCompatActivity() {
                         row.addView(ui.text(clockish(b.getLong("listenMs") + b.getLong("readMs")), 13f).apply { setTextColor(ui.muted) })
                         // Comic reading is listed by series (the key is comic:<series id>): the row opens the series, and never asks for a book.
                         b.optString("work").takeIf { it.startsWith("comic:") }?.let { key ->
+                            // A comic series has no author line, so its row alone would be under the 48 dp a row that can be tapped needs.
+                            row.minimumHeight = dp(48)
                             row.isClickable = true; row.contentDescription = "Open ${b.getString("title")}, a comic series"; row.foreground = selectable()
                             row.setOnClickListener { open("comicSeries:" + key.removePrefix("comic:")) }
                         }
@@ -991,7 +991,11 @@ class MainActivity : AppCompatActivity() {
         return (fromServer + local.filter { it.id !in serverIds }.map { Entry(it, null) }).sortedBy { it.title.lowercase() }
     }
 
-    /** Fetches the server's works, series and authors once a minute at most, then runs `then` on the UI thread. */
+    /**
+     * Fetches the server's works, series and authors once a minute at most and runs `then` on the UI thread as soon as they are
+     * in. What else the answer calls for (covers and titles kept on this phone, the comics, the Continue offer, the shelf's
+     * progress) follows on the same thread, and `then` runs a second time only if that changed something a screen draws.
+     */
     private fun withServerData(force: Boolean = false, then: () -> Unit) {
         val client = Server.client(state)
         if (client == null) { serverWorks = null; serverSeriesList = null; serverAuthorsList = null; then(); return }
@@ -1000,29 +1004,48 @@ class MainActivity : AppCompatActivity() {
         kotlin.concurrent.thread {
             val result = runCatching { Triple(client.works(), client.series(), client.authors()) }
             val shelf = runCatching { client.shelf() }.getOrNull()
-            // A title, author or narrator corrected on the server reaches the copies kept on this device.
-            // So does a cover an admin chose (or put back) there: the copy kept beside the book is fetched again.
-            result.getOrNull()?.first?.forEach { w ->
+            val comicsWas = comicScreens.enabled
+            val expired = (result.exceptionOrNull() as? ServerRefusal)?.status == 401 && state.serverToken.isNotBlank()
+            // The screen first, with what it needs.
+            runOnUiThread {
+                if (gone()) return@runOnUiThread
+                result.onSuccess { (w, se, au) -> serverWorks = w; serverSeriesList = se; serverAuthorsList = au; serverFetchedAt = SystemClock.elapsedRealtime(); serverError = null }
+                    .onFailure { serverError = it.message ?: it.javaClass.simpleName }
+                if (shelf != null) serverShelf = shelf
+                // A token the server no longer knows (expired after a year idle, or signed out from another device) sends the phone back to sign in.
+                if (expired) {
+                    state.serverToken = ""; serverWorks = null; serverShelf = null; serverSeriesProgress = null
+                    // Only from the library: a book being read is left alone, and the library asks when it is next shown.
+                    if (generation == libraryGeneration && trail.lastOrNull() == "library") signInScreen("Your sign-in on this phone has expired. Sign in again to continue.")
+                    return@runOnUiThread
+                }
+                if (generation == libraryGeneration) then()
+            }
+            if (expired) return@thread
+            var changed = false
+            val works = result.getOrNull()?.first.orEmpty()
+            for (w in works) {
                 val id = Server.bookId(w.id)
-                if (state.serverWork(id) != null && w.cover && w.coverVersion != state.coverVersion(id)) runCatching {
+                if (state.serverWork(id) == null) continue
+                // A title, author or narrator corrected on the server reaches the copies kept on this device.
+                if (runCatching { db.rename(id, w.title, w.author.ifBlank { db.load(id)?.author.orEmpty() }, w.narrator.ifBlank { db.load(id)?.narrator.orEmpty() }) }.getOrDefault(false)) changed = true
+                // So does a cover an admin chose (or put back) there: the copy kept beside the book is fetched again.
+                if (w.cover && w.coverVersion != state.coverVersion(id)) runCatching {
                     val kept = db.load(id)?.cover.orEmpty()
-                    if (kept.isNotBlank()) { client.download("/api/works/${w.id}/cover", File(kept)); state.coverVersion(id, w.coverVersion) }
+                    if (kept.isNotBlank()) { client.download("/api/works/${w.id}/cover", File(kept)); state.coverVersion(id, w.coverVersion); changed = true }
                 }
             }
             // A book added before the server kept the audiobook's own picture gets it here, without being added again.
-            val fetched = result.getOrNull()?.first.orEmpty().count { w -> w.audioCover && w.hasAudio && state.serverWork(Server.bookId(w.id)) != null && runCatching { Server.fetchAudioCover(this, client, db, w.id) }.getOrDefault(false) }
-            if (fetched > 0) UnisonWidget.refresh(this)
-            result.getOrNull()?.first?.forEach { w -> val id = Server.bookId(w.id); if (state.serverWork(id) != null) runCatching { db.rename(id, w.title, w.author.ifBlank { db.load(id)?.author.orEmpty() }, w.narrator.ifBlank { db.load(id)?.narrator.orEmpty() }) } }
+            val fetched = works.count { w -> w.audioCover && w.hasAudio && state.serverWork(Server.bookId(w.id)) != null && runCatching { Server.fetchAudioCover(this, client, db, w.id) }.getOrDefault(false) }
+            if (fetched > 0) { UnisonWidget.refresh(this); changed = true }
             val progress = if (shelf != null) runCatching { client.seriesProgress() }.getOrNull() else null
             // Books added while the server was still syncing them take what it has matched since.
             for (id in state.serverBooks()) if (state.syncPending(id)) runCatching { Server.refreshSync(this, id) }
             // Books this person asked for that have arrived since they were last told.
             val arrived = runCatching { client.requests() }.getOrNull()?.filter { it.mine && it.status == "arrived" }
             // Whether the server has comics, its series list, the places owed to it and the Home offer.
-            val comicsWas = comicScreens.enabled
-            runCatching { comicScreens.store.refresh(client) }
-            // What the server last saw read and listened to, for Home's cards. Kept for when it cannot be reached; a 404 (an older server) or a failure changes nothing and shows nothing.
-            runCatching { client.continueJson()?.let { state.keepContinueAnswer(it) } }
+            if (runCatching { comicScreens.store.refresh(client) }.getOrDefault(false)) changed = true
+            if (fetchContinue(client)) changed = true
             // Once per session the shelf here and the server's are brought into step: what this device still owes is
             // sent, and the rest follows the server, so a book taken off the shelf elsewhere stays off.
             if (shelf != null && !shelfReconciled) {
@@ -1031,23 +1054,18 @@ class MainActivity : AppCompatActivity() {
             }
             runOnUiThread {
                 if (gone()) return@runOnUiThread
-                result.onSuccess { (w, se, au) -> serverWorks = w; serverSeriesList = se; serverAuthorsList = au; serverFetchedAt = SystemClock.elapsedRealtime(); serverError = null }
-                    .onFailure { serverError = it.message ?: it.javaClass.simpleName }
-                if (shelf != null) serverShelf = shelf
-                if (progress != null) serverSeriesProgress = progress
-                // A token the server no longer knows (expired after a year idle, or signed out from another device) sends the phone back to sign in.
-                if (result.exceptionOrNull()?.message?.contains("answered 401") == true && state.serverToken.isNotBlank()) {
-                    state.serverToken = ""; serverWorks = null; serverShelf = null; serverSeriesProgress = null
-                    // Only from the library: a book being read is left alone, and the library asks when it is next shown.
-                    if (generation == libraryGeneration && trail.lastOrNull() == "library") signInScreen("Your sign-in on this phone has expired. Sign in again to continue.")
-                    return@runOnUiThread
-                }
+                if (progress != null) { if (progressKey(progress) != progressKey(serverSeriesProgress)) changed = true; serverSeriesProgress = progress }
                 // The Comics tab appearing or going away is a change of the bar, which only a fresh screen redraws.
-                if (generation == libraryGeneration) { if (comicScreens.enabled != comicsWas && trail.lastOrNull() == "library") library() else then() }
+                if (generation == libraryGeneration) { if (comicScreens.enabled != comicsWas && trail.lastOrNull() == "library") library() else if (changed) then() }
                 if (arrived != null) announceArrivals(arrived)
             }
         }
     }
+
+    private fun progressKey(l: List<ServerClient.SeriesProgress>?) = l?.map { listOf(it.name, it.total, it.finished, it.current, it.next, it.lastFinished) }
+
+    /** Asks for the server's Continue answer (what it last saw read and listened to, for Home's cards) and keeps it (blocking). True when it differs from the one kept; a 404 (an older server) or a failure changes nothing. */
+    private fun fetchContinue(client: ServerClient): Boolean = runCatching { client.continueJson()?.let { state.keepContinueAnswer(it) } }.getOrNull() == true
 
     /**
      * Says once, when the library is next shown, that a book this person asked for is in the library now, with the way
@@ -1100,7 +1118,7 @@ class MainActivity : AppCompatActivity() {
         val under = listOfNotNull(e.author, if (showSeries) e.series.firstOrNull()?.label else null).joinToString("  ·  ")
         info.addView(ui.dotted(under, 13f).apply { setTextColor(ui.muted); maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
         ui.space(info, 6)
-        val status = ui.dotted(line ?: e.line, 12f).apply { setTextColor(if (live || accent) ui.liveText else ui.muted); maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }
+        val status = ui.dotted(line ?: e.line, 12f).apply { setTextColor(if (live || accent) ui.liveText else ui.muted); maxLines = 3; ellipsize = android.text.TextUtils.TruncateAt.END }
         // accent only colours the line; a live line is also refreshed from the book's sync state each second.
         info.addView(status); if (live && e.book != null) syncLines += Triple(status, e.book, true)
         row.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
@@ -1116,7 +1134,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun sectionHead(parent: LinearLayout, title: String, count: Int? = null, note: String? = null, trailing: View? = null, unit: String = "book", onTap: (() -> Unit)? = null) {
         ui.space(parent, 22)
-        val row = ui.row().apply { setPadding(0, dp(4), 0, dp(4)); if (onTap != null) { minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true; contentDescription = "Open $title"; setOnClickListener { onTap() } } }
+        val row = ui.topRow().apply { setPadding(0, dp(4), 0, dp(4)); if (onTap != null) { minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true; contentDescription = "Open $title"; setOnClickListener { onTap() } } }
         row.addView(ui.caption(title), LinearLayout.LayoutParams(0, -2, 1f))
         if (count != null) row.addView(ui.text("$count ${if (count == 1 || unit.endsWith("s")) unit else unit + "s"}", 12f).apply { setTextColor(ui.muted) })
         if (trailing != null) row.addView(trailing)
@@ -1140,11 +1158,7 @@ class MainActivity : AppCompatActivity() {
         body.addView(masthead())
         // Home is the shelf alone; eBooks and Audiobooks each have the search, a row of views (All, Authors, Series, Genres, and Narrators for Audiobooks) and, under All, the filters.
         val home = state.libraryTab == "shelf"
-        // On a wide screen (a tablet, or a phone on its side) Home is a column 560 dp wide in the middle, not cards across the screen.
-        if (home) (body.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
-            val room = resources.configuration.screenWidthDp - 48
-            if (room > 560) { lp.width = dp(560); lp.gravity = Gravity.CENTER_HORIZONTAL; body.layoutParams = lp }
-        }
+        // On a wide screen (a tablet, or a phone on its side) Home is a column 560 dp wide in the middle: its content is text and cards, which `FitColumn` keeps to 560 dp.
         val fmt = if (state.libraryTab == "audio") "audio" else "ebook"
         if (!home) state.lastFormat = fmt
         val search = PlainEditText(this).apply {
@@ -1202,8 +1216,8 @@ class MainActivity : AppCompatActivity() {
         fun render() {
             content.removeAllViews(); syncLines.clear()
             val view = state.subView(fmt)
-            for ((key, b) in tabButtons) { b.isSelected = view == key; b.backgroundTintList = ColorStateList.valueOf(if (view == key) ui.selected else ui.surface); b.setTextColor(if (view == key) ui.onSelected else ui.ink) }
-            for ((key, b) in filterButtons) { b.isSelected = libraryFilter == key; b.backgroundTintList = ColorStateList.valueOf(if (libraryFilter == key) ui.olive else ui.surface); b.setTextColor(if (libraryFilter == key) ui.onOlive else ui.ink) }
+            for ((key, b) in tabButtons) { b.isSelected = view == key; ui.edge(b, if (view == key) ui.selected else ui.surface); b.setTextColor(if (view == key) ui.onSelected else ui.ink) }
+            for ((key, b) in filterButtons) { b.isSelected = libraryFilter == key; ui.edge(b, if (libraryFilter == key) ui.accent else ui.surface); b.setTextColor(if (libraryFilter == key) ui.onAccent else ui.ink) }
             shelfSignature = shelfSignatureNow()
             val query = search.text.toString().trim()
             chips.visibility = if (!home && query.isBlank() && view == "all") View.VISIBLE else View.GONE
@@ -1273,7 +1287,7 @@ class MainActivity : AppCompatActivity() {
 
     /** The row along the top of Home, eBooks, Audiobooks and Comics: the mark, the name, import (on a device that aligns), Journal and Settings. */
     internal fun masthead(): LinearLayout {
-        val mast = ui.row()
+        val mast = ui.topRow()
         val night = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
         mast.addView(ImageView(this).apply { setImageResource(if (night) R.drawable.unison_mark_dark else R.drawable.unison_mark_light); contentDescription = "Unison" }, LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(12) })
         mast.addView(ui.caption("UNISON"), LinearLayout.LayoutParams(0, -2, 1f))
@@ -1296,13 +1310,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * The books on the shelf as Home counts them and My shelf lists them: `reading` and `finished` are on this phone (the book open
+     * now first, then the latest shelved or finished first); `elsewhere` and `finishedElsewhere` (with when it was finished) are the
+     * server's shelf entries for books not kept here, as works.
+     */
+    private class ShelfBooks(val reading: List<Book>, val finished: List<Book>, val elsewhere: List<ServerClient.Work>, val finishedElsewhere: List<Pair<ServerClient.Work, Long>>) {
+        val finishedCount get() = finished.size + finishedElsewhere.size
+    }
+
+    private fun shelfBooks(local: List<Book>): ShelfBooks {
+        val byId = local.associateBy { it.id }
+        val entries = (serverShelf ?: emptyList()).filter { Server.bookId(it.work) !in byId }
+        return ShelfBooks(
+            state.shelf().mapNotNull { byId[it] }.filter { state.finished(it.id) == 0L }.sortedWith(compareByDescending<Book> { it.id == state.active }.thenByDescending { state.shelvedAt(it.id) }),
+            local.filter { state.finished(it.id) > 0 }.sortedByDescending { state.finished(it.id) },
+            entries.filter { it.state != "finished" }.mapNotNull { e -> serverWorks?.firstOrNull { it.id == e.work } },
+            entries.filter { it.state == "finished" }.mapNotNull { e -> serverWorks?.firstOrNull { it.id == e.work }?.let { it to (e.finishedAt ?: e.added) } },
+        )
+    }
+
     /** Home: what you are reading or listening to, what you have queued, and what you have finished. */
     private fun renderShelf(content: LinearLayout) {
-        val local = db.books().associateBy { it.id }
-        val shelved = state.shelf().mapNotNull { local[it] }
-        val reading = shelved.filter { state.finished(it.id) == 0L }.sortedWith(compareByDescending<Book> { it.id == state.active }.thenByDescending { state.shelvedAt(it.id) })
-        val finished = db.books().filter { state.finished(it.id) > 0 }.sortedByDescending { state.finished(it.id) }
-        val finishedElsewhere = (serverShelf ?: emptyList()).filter { it.state == "finished" && Server.bookId(it.work) !in local }.mapNotNull { e -> serverWorks?.firstOrNull { it.id == e.work }?.let { it to (e.finishedAt ?: e.added) } }
+        val books = shelfBooks(db.books())
+        val reading = books.reading
         // The continue cards: the book read last, the book listened to last and the comic, newest first (see continueCards).
         refreshContinueIfStale()
         val cards = continueCards(reading)
@@ -1318,9 +1349,9 @@ class MainActivity : AppCompatActivity() {
             ui.space(content, 22)
             val statsRow = ui.row().apply { minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true; contentDescription = "Your statistics"; setOnClickListener { statsScreen() } }
             // The parts of the line (this week, listening, reading, the streak) are kept whole: a wrap falls between two, with no dot at its end.
-            val line = ui.dotted("Your reading & listening", 13f).apply { setTextColor(ui.olive); maxLines = 3 }
+            val line = ui.dotted("Your reading & listening", 13f).apply { setTextColor(ui.accent); maxLines = 3 }
             statsRow.addView(line, LinearLayout.LayoutParams(0, -2, 1f))
-            statsRow.addView(ui.icon("chevron", "Your statistics", ui.olive) { statsScreen() })
+            statsRow.addView(ui.icon("chevron", "Your statistics", ui.accent) { statsScreen() })
             content.addView(statsRow)
             fun showStats(text: String) { line.text = text }
             statsLine?.let { showStats(it) }
@@ -1337,11 +1368,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
         // Shelved on another device and not here yet; they count, and the shelf view brings them over.
-        val elsewhere = (serverShelf ?: emptyList()).filter { it.state != "finished" && Server.bookId(it.work) !in local }.mapNotNull { e -> serverWorks?.firstOrNull { it.id == e.work } }
+        val elsewhere = books.elsewhere
         val upNextIds = nextInSeries(serverSeriesProgress).map { Server.bookId(it.first.id) }.toSet()
         val comics = shelvedComics()
         val inProgress = reading.count { it.id !in upNextIds } + elsewhere.count { Server.bookId(it.id) !in upNextIds } + comics.count { it.state != "finished" }
-        val finishedCount = finished.size + finishedElsewhere.size + comics.count { it.state == "finished" }
+        val finishedCount = books.finishedCount + comics.count { it.state == "finished" }
         // The shelf itself is its own screen; here, one row into it.
         if (inProgress == 0 && finishedCount == 0) {
             // An empty shelf still leads to My shelf when a server is connected.
@@ -1357,7 +1388,7 @@ class MainActivity : AppCompatActivity() {
             info.addView(ui.caption("ON MY SHELF"))
             ui.space(info, 6)
             val upNext = upNextIds.size
-            info.addView(ui.text(listOfNotNull("$inProgress in progress".takeIf { inProgress > 0 }, "$upNext next in series".takeIf { upNext > 0 }, "$finishedCount finished".takeIf { finishedCount > 0 }).joinToString("  ·  "), 15f))
+            info.addView(ui.dotted(listOfNotNull("$inProgress in progress".takeIf { inProgress > 0 }, "$upNext next in series".takeIf { upNext > 0 }, "$finishedCount finished".takeIf { finishedCount > 0 }).joinToString("  ·  "), 15f).apply { maxLines = 3 })
             row.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
             row.addView(ui.icon("chevron", "Open my shelf", ui.muted) { openShelf() })
             content.addView(row)
@@ -1368,13 +1399,10 @@ class MainActivity : AppCompatActivity() {
         if (squeeze != null && host != null && tail != null && tail.javaClass == View::class.java && (tail.layoutParams as? LinearLayout.LayoutParams)?.height == dp(22)) {
             // The column works the fit out afresh in every measure pass (see ContinueFit): nothing here has to redo it.
             val fit = ContinueFit(content, tail, squeeze, 10, 22, ui)
-            auditHomeFit = fit
+            TestHooks.current?.homeFit(fit)
             host.fit = fit
-        } else { auditHomeFit = null; (content.parent as? FitColumn)?.fit = null }
+        } else { TestHooks.current?.homeFit(null); (content.parent as? FitColumn)?.fit = null }
     }
-
-    /** The fit of Home's three cards, for the layout audit and tests; null with fewer cards. */
-    internal var auditHomeFit: ContinueFit? = null
 
     /**
      * Asks for the server's Continue answer alone when the one kept is 15 seconds old or this phone has sent a place since it was
@@ -1390,7 +1418,7 @@ class MainActivity : AppCompatActivity() {
         val client = Server.client(state) ?: return
         val generation = libraryGeneration
         kotlin.concurrent.thread {
-            val changed = runCatching { client.continueJson()?.let { state.keepContinueAnswer(it) } }.getOrNull() == true
+            val changed = fetchContinue(client)
             if (changed) runOnUiThread { if (!gone() && generation == libraryGeneration && redisplay != null) redisplay?.invoke() }
         }
     }
@@ -1405,7 +1433,7 @@ class MainActivity : AppCompatActivity() {
      * kept (an older server) a begun book with no stamp of its own takes the time its place last moved. The comic is the kept offer.
      */
     private fun continueCards(shelved: List<Book>): List<HomeCard> {
-        if (auditCardCount > 0) return auditCards(auditCardCount)
+        TestHooks.current?.homeCards(db.books())?.let { given -> return given.map { HomeCard(it.kind, it.updated, it.book, it.comic) } }
         val times = state.continueAnswer?.let { runCatching { ServerClient.continueTimes(it) }.getOrNull() }
         val moved = (serverShelf ?: emptyList()).associate { Server.bookId(it.work) to (it.position?.updated ?: 0L) }
         val byId = HashMap<String, Book>(); val stamps = HashMap<String, Pair<Long, Long>>()
@@ -1428,27 +1456,13 @@ class MainActivity : AppCompatActivity() {
         return cards.sortedByDescending { it.updated }
     }
 
-    /** The layout audit sets this (1 to 3) to show that many continue cards from the books on this phone and a made-up comic; 0 otherwise. */
-    internal var auditCardCount = 0
-    /** With [auditCardCount]: the made-up comic has the short title of a real one, so the cards leave spare room. */
-    internal var auditShortCards = false
-
-    private fun auditCards(n: Int): List<HomeCard> {
-        val books = db.books()
-        val first = books.firstOrNull() ?: return emptyList()
-        val second = books.getOrNull(1) ?: first
-        val comic = if (auditShortCards) ServerClient.ComicContinueItem("audit-issue", "audit-series", "The Walking Dead Deluxe", "#103", "", "", 3, 36, 1L)
-            else ServerClient.ComicContinueItem("audit-issue", "audit-series", "The Night Owl Chronicles of the Harbour", "#12", "The Long Way Back to the Harbour Lights", "A. Writer, B. Penciller", 7, 24, 1L)
-        return listOf(HomeCard("reading", 3L, first), HomeCard("listening", 2L, second), HomeCard("comic", 1L, comic = comic)).take(n)
-    }
-
     /** A book's card: Reading, Listening, or both with a Read and a Listen button across the card. */
     private fun bookCard(content: LinearLayout, c: HomeCard, squeeze: Squeeze? = null) {
         val b = c.book!!
         val label = when (c.kind) { "reading" -> "READING"; "listening" -> "LISTENING"; else -> "READING AND LISTENING" }
-        val byText = if (b.passages.isNotEmpty()) state.passage(b.id) * 100 / b.passages.size else 0
-        val byAudio = if (b.duration > 0) (state.audio(b.id) * 100 / b.duration).toInt() else 0
-        val percent = when (c.kind) { "reading" -> byText; "listening" -> byAudio; else -> if (b.passages.isNotEmpty() && state.passage(b.id) > 0) byText else byAudio }.coerceIn(0, 100)
+        val byText = Figures.percent(state.passage(b.id), b.passages.size)
+        val byAudio = Figures.percent(state.audio(b.id), b.duration)
+        val percent = when (c.kind) { "reading" -> byText; "listening" -> byAudio; else -> if (b.passages.isNotEmpty() && state.passage(b.id) > 0) byText else byAudio }
         val cover = ui.cover(b, 76, 114, Gravity.TOP, fitHeight = true, listening = c.kind == "listening").apply { elevation = dp(3).toFloat(); isClickable = true; contentDescription = "Open ${b.title}"; setOnClickListener { details(b) } }
         val figures: View = if (c.kind == "reading") ui.text("$percent%", 12f).apply { setTextColor(ui.muted) }
             else ui.dotted(listOfNotNull("$percent%", if (b.duration > 0) clockish((b.duration - state.audio(b.id)).coerceAtLeast(0)) + " left" else null).joinToString("  ·  "), 12f).apply { setTextColor(ui.muted); maxLines = 2 }
@@ -1474,21 +1488,18 @@ class MainActivity : AppCompatActivity() {
     private fun elsewherePercent(w: ServerClient.Work, pos: ServerClient.Position?): String {
         val pct = when {
             pos == null -> 0L
-            w.hasEbook && w.passages > 0 && pos.passage > 0 -> pos.passage * 100L / w.passages
-            w.duration > 0 -> pos.audio * 100 / w.duration
+            w.hasEbook && w.passages > 0 && pos.passage > 0 -> Figures.percent(pos.passage.toLong(), w.passages.toLong()).toLong()
+            w.duration > 0 -> Figures.percent(pos.audio, w.duration).toLong()
             else -> 0L
         }
-        return "${pct.coerceIn(0, 100)}%"
+        return "$pct%"
     }
 
     /** Opens My shelf from Home (or the layout audit): the Finished section starts closed unless [finishedOpen]. */
     internal fun openShelf(finishedOpen: Boolean = false) { finishedExpanded = finishedOpen; shelfPage() }
 
-    /** The layout audit sets this to put comics on My shelf and Home without a server; null otherwise. */
-    internal var auditComicShelf: List<ServerClient.ComicShelfEntry>? = null
-
     /** The comics on this person's shelf as last known (the server's answer with this phone's owed changes over it); none when the server has no comics. */
-    private fun shelvedComics(): List<ServerClient.ComicShelfEntry> = auditComicShelf ?: if (comicScreens.enabled) comicScreens.store.shelfNow() else emptyList()
+    private fun shelvedComics(): List<ServerClient.ComicShelfEntry> = TestHooks.current?.comicShelf() ?: if (comicScreens.enabled) comicScreens.store.shelfNow() else emptyList()
 
     /** My shelf as a wall of covers: what I am reading, then what I have finished. Tap opens, long-press for options. */
     private var shelfRefetched = false
@@ -1503,17 +1514,18 @@ class MainActivity : AppCompatActivity() {
         val body = screen("")
         pageHeader(body, "MY SHELF") { library() }
         val local = db.books()
-        val reading = state.shelf().mapNotNull { id -> local.firstOrNull { it.id == id } }.filter { state.finished(it.id) == 0L }.sortedWith(compareByDescending<Book> { it.id == state.active }.thenByDescending { state.shelvedAt(it.id) })
-        val finished = local.filter { state.finished(it.id) > 0 }.sortedByDescending { state.finished(it.id) }
+        val books = shelfBooks(local)
+        val reading = books.reading
+        val finished = books.finished
         // Shelved on another device and not here yet: shown with the server's cover; a tap opens its page to bring it over.
-        val elsewhere = (serverShelf ?: emptyList()).filter { it.state != "finished" && Server.bookId(it.work) !in local.map { b -> b.id } }.mapNotNull { e -> serverWorks?.firstOrNull { it.id == e.work } }
+        val elsewhere = books.elsewhere
         fun bookCell(e: Entry, line: String): View {
             val cell = ui.column().apply { setPadding(0, dp(6), dp(12), dp(14)); isClickable = true; contentDescription = "Open ${e.title}"; setOnClickListener { e.open() }; if (e.book != null) setOnLongClickListener { bookOptions(e.book); true } }
             // Every cover has the same 100 x 150 dp box with the cover at its foot, so the titles of a row start on one line (a square cover is shorter).
             cell.addView(coverFor(e, 100, 150, Gravity.BOTTOM).apply { elevation = dp(2).toFloat() })
             ui.space(cell, 8)
-            cell.addView(ui.text(e.title, 13f, true).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
-            cell.addView(ui.text(line, 11f).apply { setTextColor(ui.muted); maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
+            cell.addView(ui.coverCaption(e.title))
+            cell.addView(ui.dotted(line, 11f).apply { setTextColor(ui.muted); maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
             return cell
         }
         // As many covers across as the width allows (three on a phone upright, a cell is 104 dp at least), no gap beyond each cell's own padding.
@@ -1523,13 +1535,13 @@ class MainActivity : AppCompatActivity() {
         val comicsOnShelf = shelvedComics()
         fun comicCell(e: ServerClient.ComicShelfEntry): View = comicScreens.shelfCell(e) { shelfPage() }
         // The shelf kept by the server is asked for once the page is up; it is drawn again only when it differs from what was shown.
-        if (auditComicShelf == null && comicScreens.enabled) Server.client(state)?.let { client -> kotlin.concurrent.thread {
+        if (TestHooks.current?.comicShelf() == null && comicScreens.enabled) Server.client(state)?.let { client -> kotlin.concurrent.thread {
             if (runCatching { comicScreens.store.refreshShelf(client) }.getOrDefault(false)) runOnUiThread { if (!gone() && routeNow() == "shelf") shelfPage() }
         } }
         // A next-in-series book not yet started sits in its own section below, not among the books in progress.
         val upNext = nextInSeries(serverSeriesProgress).map { Server.bookId(it.first.id) }.toSet()
         val inProgress = reading.filter { it.id !in upNext }.map { Entry(it, serverWorks?.firstOrNull { w -> Server.bookId(w.id) == it.id }) } + elsewhere.filter { Server.bookId(it.id) !in upNext }.map { Entry(null, it) }
-        fun bookLine(e: Entry): String { val b = e.book; return when { b == null -> elsewherePercent(e.work!!, serverShelf?.firstOrNull { it.work == e.work.id }?.position); b.passages.isNotEmpty() -> "${state.passage(b.id) * 100 / b.passages.size}%"; b.duration > 0 -> "${(state.audio(b.id) * 100 / b.duration).toInt()}%"; else -> "" } }
+        fun bookLine(e: Entry): String { val b = e.book; return when { b == null -> elsewherePercent(e.work!!, serverShelf?.firstOrNull { it.work == e.work.id }?.position); b.passages.isNotEmpty() -> "${Figures.percent(state.passage(b.id), b.passages.size)}%"; b.duration > 0 -> "${Figures.percent(state.audio(b.id), b.duration)}%"; else -> "" } }
         // Books and comics in one order: the book open now first, then what was added last; the books shelved on another device follow.
         val comicsIn = comicsOnShelf.filter { it.state != "finished" }
         val inProgressCells = (inProgress.filter { it.book != null }.map { (if (it.id == state.active) Long.MAX_VALUE else state.shelvedAt(it.id)) to bookCell(it, bookLine(it)) } + comicsIn.map { it.added to comicCell(it) })
@@ -1537,10 +1549,10 @@ class MainActivity : AppCompatActivity() {
         val inProgressCount = inProgress.size + comicsIn.size
         body.addView(ui.text("My shelf", 34f, true)); ui.space(body, 6)
         val comicsDone = comicsOnShelf.filter { it.state == "finished" }
-        val finishedCount = finished.size + comicsDone.size + (serverShelf ?: emptyList()).count { e -> e.state == "finished" && local.none { it.id == Server.bookId(e.work) } && serverWorks?.any { it.id == e.work } == true }
+        val finishedCount = books.finishedCount + comicsDone.size
         // "books" while only books are on the shelf; "in progress" alone once a comic is.
-        body.addView(ui.text((if (comicsOnShelf.isEmpty()) "$inProgressCount ${if (inProgressCount == 1) "book" else "books"} in progress" else "$inProgressCount in progress") + (if (finishedCount > 0) "  ·  $finishedCount finished" else ""), 14f).apply { setTextColor(ui.muted) })
-        ui.space(body, 10)
+        body.addView(ui.dotted((if (comicsOnShelf.isEmpty()) "$inProgressCount ${if (inProgressCount == 1) "book" else "books"} in progress" else "$inProgressCount in progress") + (if (finishedCount > 0) "  ·  $finishedCount finished" else ""), 14f).apply { setTextColor(ui.muted); maxLines = 3 })
+        ui.space(body, 14)
         if (inProgressCount == 0) { ui.space(body, 12); body.addView(ui.text("Nothing on the shelf. Add books from eBooks or Audiobooks.", 14f).apply { setTextColor(ui.muted) }) }
         else wall(body, inProgressCells)
         // A finished book in a series offers the next one; fetched fresh, since a book may have just been finished.
@@ -1567,12 +1579,10 @@ class MainActivity : AppCompatActivity() {
         } }
         // Finished books that are not kept on this phone (finished on the web or another device, or taken off this one
         // since) are the server's to tell: they belong here as much as the ones that are.
-        val localIds = local.map { it.id }.toSet()
         val finishedAt = HashMap<String, Long>()
-        val finishedElsewhere = (serverShelf ?: emptyList()).filter { it.state == "finished" && Server.bookId(it.work) !in localIds }
-            .mapNotNull { e -> serverWorks?.firstOrNull { it.id == e.work }?.also { finishedAt[Server.bookId(it.id)] = e.finishedAt ?: e.added } }
+        for ((w, at) in books.finishedElsewhere) finishedAt[Server.bookId(w.id)] = at
         for (b in finished) finishedAt[b.id] = state.finished(b.id)
-        val allFinished = (finished.map { Entry(it, serverWorks?.firstOrNull { w -> Server.bookId(w.id) == it.id }) } + finishedElsewhere.map { Entry(null, it) }).sortedByDescending { finishedAt[it.id] ?: 0L }
+        val allFinished = (finished.map { Entry(it, serverWorks?.firstOrNull { w -> Server.bookId(w.id) == it.id }) } + books.finishedElsewhere.map { Entry(null, it.first) }).sortedByDescending { finishedAt[it.id] ?: 0L }
         // A section that opens and closes in place (no redraw, so the scroll stays). Closed each time the page is opened from Home
         // (`openShelf`); `finishedExpanded` keeps it across a rotation and a redraw, and is not saved anywhere else.
         if (allFinished.isNotEmpty() || comicsDone.isNotEmpty()) {
@@ -1582,7 +1592,7 @@ class MainActivity : AppCompatActivity() {
                 comicsDone.map { (it.finishedAt ?: it.added) to comicCell(it) }
             wall(box, finishedCells.sortedByDescending { it.first }.map { it.second })
             val chevron = android.widget.ImageView(this).apply { setImageDrawable(BookishIcon("chevron", ui.muted)); importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
-            val row = ui.row().apply { setPadding(0, dp(4), 0, dp(4)); minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true }
+            val row = ui.topRow().apply { setPadding(0, dp(4), 0, dp(4)); minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true }
             fun apply() {
                 box.visibility = if (finishedExpanded) View.VISIBLE else View.GONE
                 chevron.rotation = if (finishedExpanded) 90f else 0f
@@ -1597,7 +1607,7 @@ class MainActivity : AppCompatActivity() {
             body.addView(box)
             apply()
         } else {
-            // Nothing to fold: the plain header and the hint about where "Mark as finished" is, as before.
+            // Nothing finished yet: the plain header, and below it the hint about where "Mark as finished" is.
             sectionHead(body, "FINISHED", 0)
             body.addView(ui.text("Nothing finished yet. Mark as finished is in a book's options.", 13f).apply { setTextColor(ui.muted) })
         }
@@ -1693,7 +1703,7 @@ class MainActivity : AppCompatActivity() {
             val initial = a.name.substringAfterLast(' ').take(1).uppercase()
             if (initial != letter) { letter = initial; ui.space(content, 10); content.addView(ui.caption(letter)); ui.space(content, 4); grid = nameColumns(content) }
             val row = ui.row().apply { setPadding(0, dp(8), 0, dp(8)); minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true; contentDescription = "Open author ${a.name}"; setOnClickListener { authorPage(a.name, fmt) } }
-            row.addView(ui.text(a.name, 16f).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(ui.text(a.name, 16f).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(12) })
             row.addView(ui.dotted("${a.works}${if (a.ready > 0) " · ${a.ready} synced" else ""}", 12f).apply { setTextColor(ui.muted); maxLines = 2; gravity = Gravity.END })
             grid.addView(row)
         }
@@ -1735,14 +1745,14 @@ class MainActivity : AppCompatActivity() {
         val grid = nameColumns(content)
         fun genreRow(g: ServerClient.GenreSummary) {
             val row = ui.row().apply { setPadding(0, dp(8), 0, dp(8)); minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true; contentDescription = "Open genre ${g.name}"; setOnClickListener { genrePage(g.name, fmt) } }
-            row.addView(ui.text(g.name, 16f).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(ui.text(g.name, 16f).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(12) })
             row.addView(ui.text("${g.works}", 12f).apply { setTextColor(ui.muted) })
             grid.addView(row)
         }
         for (g in head) genreRow(g)
         if (rest.isNotEmpty()) {
             if (genresExpanded) for (g in rest) genreRow(g)
-            else content.addView(ui.text("Show all ${cached.size} genres", 14f).apply { setTextColor(ui.olive); minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true; contentDescription = "Show all ${cached.size} genres"; setOnClickListener { genresExpanded = true; redisplay?.invoke() } })
+            else content.addView(ui.text("Show all ${cached.size} genres", 14f).apply { setTextColor(ui.accent); minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true; contentDescription = "Show all ${cached.size} genres"; setOnClickListener { genresExpanded = true; redisplay?.invoke() } })
         }
     }
 
@@ -1769,7 +1779,7 @@ class MainActivity : AppCompatActivity() {
             val initial = n.name.substringAfterLast(' ').take(1).uppercase()
             if (initial != letter) { letter = initial; ui.space(content, 10); content.addView(ui.caption(letter)); ui.space(content, 4); grid = nameColumns(content) }
             val row = ui.row().apply { setPadding(0, dp(8), 0, dp(8)); minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true; contentDescription = "Open narrator ${n.name}"; setOnClickListener { narratorPage(n.name) } }
-            row.addView(ui.text(n.name, 16f).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(ui.text(n.name, 16f).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(12) })
             row.addView(ui.dotted("${n.works}${if (n.ready > 0) " · ${n.ready} synced" else ""}", 12f).apply { setTextColor(ui.muted); maxLines = 2; gravity = Gravity.END })
             grid.addView(row)
         }
@@ -1831,7 +1841,7 @@ class MainActivity : AppCompatActivity() {
 
     internal fun pageHeader(body: LinearLayout, caption: String, back: () -> Unit) {
         backTarget = back
-        val bar = ui.row()
+        val bar = ui.topRow()
         bar.addView(ui.icon("back", "Back") { goBack(back) })
         bar.addView(ui.caption(caption), LinearLayout.LayoutParams(0, -2, 1f))
         body.addView(bar); ui.space(body, 18)
@@ -1841,7 +1851,7 @@ class MainActivity : AppCompatActivity() {
     private fun alsoLine(parent: LinearLayout, n: Int, other: String, open: () -> Unit) {
         if (n <= 0) return
         val noun = if (other == "audio") (if (n == 1) "an audiobook" else "audiobooks") else (if (n == 1) "an ebook" else "ebooks")
-        parent.addView(ui.text("Also $n as $noun  ›", 14f).apply { setTextColor(ui.olive); minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true; contentDescription = "Also $n as $noun"; setOnClickListener { open() } })
+        parent.addView(ui.text("Also $n as $noun  ›", 14f).apply { setTextColor(ui.accent); minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true; contentDescription = "Also $n as $noun"; setOnClickListener { open() } })
     }
 
     /** A series in one section: its books of that format in sequence order, each with its state and a way in. */
@@ -1852,7 +1862,7 @@ class MainActivity : AppCompatActivity() {
         val body = screen("")
         pageHeader(body, "SERIES") { backToSection(fmt, "series") }
         body.addView(ui.text(name, 28f, true).apply { maxLines = 2 })
-        val summaryLine = ui.text("", 13f).apply { setTextColor(ui.muted); visibility = View.GONE; setPadding(0, dp(6), 0, 0) }
+        val summaryLine = ui.dotted("", 13f).apply { setTextColor(ui.muted); maxLines = 3; visibility = View.GONE; setPadding(0, dp(6), 0, 0) }
         body.addView(summaryLine)
         val alsoBox = ui.column(); body.addView(alsoBox)
         val progressLine = ui.text("", 13f).apply { setTextColor(ui.liveText); visibility = View.GONE; setPadding(0, dp(4), 0, 0) }
@@ -1994,12 +2004,12 @@ class MainActivity : AppCompatActivity() {
         if (work.subtitle.isNotBlank()) { ui.space(info, 4); info.addView(ui.text(work.subtitle, 15f).apply { gravity = Gravity.CENTER; setTextColor(ui.muted) }) }
         ui.space(info, 8)
         val authorsRow = ui.row().apply { gravity = Gravity.CENTER }
-        for ((i, a) in (work.authors.ifEmpty { listOf(work.author) }).withIndex()) authorsRow.addView(ui.text((if (i > 0) ", " else "") + a, 16f).apply { setTextColor(ui.olive); minimumHeight = dp(48); minimumWidth = dp(48); gravity = Gravity.CENTER; isClickable = true; contentDescription = "Open author $a"; setOnClickListener { authorPage(a, workFmt) } })
+        for ((i, a) in (work.authors.ifEmpty { listOf(work.author) }).withIndex()) authorsRow.addView(ui.text((if (i > 0) ", " else "") + a, 16f).apply { setTextColor(ui.accent); minimumHeight = dp(48); minimumWidth = dp(48); gravity = Gravity.CENTER; isClickable = true; contentDescription = "Open author $a"; setOnClickListener { authorPage(a, workFmt) } })
         info.addView(authorsRow)
         if (work.narrators.isNotEmpty()) {
             val readBy = ui.row().apply { gravity = Gravity.CENTER }
             readBy.addView(ui.text("Read by ", 14f).apply { setTextColor(ui.muted) })
-            for ((i, n) in work.narrators.withIndex()) readBy.addView(ui.text((if (i > 0) ", " else "") + n, 14f).apply { setTextColor(ui.olive); minimumHeight = dp(48); gravity = Gravity.CENTER; isClickable = true; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; contentDescription = "Open narrator $n"; setOnClickListener { narratorPage(n) } })
+            for ((i, n) in work.narrators.withIndex()) readBy.addView(ui.text((if (i > 0) ", " else "") + n, 14f).apply { setTextColor(ui.accent); minimumHeight = dp(48); gravity = Gravity.CENTER; isClickable = true; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; contentDescription = "Open narrator $n"; setOnClickListener { narratorPage(n) } })
             info.addView(readBy)
         }
         if (work.series.isNotEmpty()) {
@@ -2024,9 +2034,9 @@ class MainActivity : AppCompatActivity() {
             if (localBook.passages.isNotEmpty()) actions.addView(ui.button("Read", true) { showReader(localBook) }, LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginEnd = dp(8) })
             if (localBook.tracks.isNotEmpty()) actions.addView(ui.button("Listen", false) { state.active = localBook.id; details(localBook); playerScreen(localBook) }, LinearLayout.LayoutParams(0, dp(54), 1f))
             info.addView(actions); ui.space(info, 10)
-            info.addView(ui.button(if (state.onShelf(localBook.id)) "Remove from my shelf" else "Add to my shelf", false) { if (state.onShelf(localBook.id)) shelfRemove(localBook.id) else shelfAdd(localBook.id); workDetail(work) }, LinearLayout.LayoutParams(-1, dp(48)))
+            info.addView(ui.button(if (state.onShelf(localBook.id)) "Remove from my shelf" else "Add to my shelf", false) { if (state.onShelf(localBook.id)) shelfRemove(localBook.id) else shelfAdd(localBook.id); workDetail(work) }, LinearLayout.LayoutParams(-1, dp(54)))
             ui.space(info, 6)
-            info.addView(ui.button("Book details", false) { details(localBook) }, LinearLayout.LayoutParams(-1, dp(48)))
+            info.addView(ui.button("Book details", false) { details(localBook) }, LinearLayout.LayoutParams(-1, dp(54)))
         } else if (work.hasAudio || (work.hasEbook && work.ebookFormat == "epub")) {
             // Both halves synced, or one half alone: an ebook to read, an audiobook to listen to.
             val readable = work.hasEbook && work.ebookFormat == "epub"
@@ -2047,20 +2057,20 @@ class MainActivity : AppCompatActivity() {
         }
         if (Server.client(state) != null) {
             // Want to read is for a book not picked up yet; collections take any book.
-            ui.space(info, 6)
-            val more = ui.buttonRow(equal = true, minHeight = 48)
+            ui.space(info, 10)
+            val more = ui.buttonRow(equal = true, minHeight = 54)
             var wantButton: TextView? = null
-            fun wanted() = auditWanted || serverLists?.firstOrNull { it.kind == "want" }?.works?.contains(work.id) == true
+            fun wanted() = TestHooks.current?.wanted() == true || serverLists?.firstOrNull { it.kind == "want" }?.works?.contains(work.id) == true
             fun label() { wantButton?.text = if (wanted()) "✓ Want to read" else "Want to read" }
             if (localBook == null || !state.onShelf(localBook.id)) {
                 wantButton = ui.button("Want to read", false) {
                     val on = !wanted()
                     onServer({ it.collect("want", work.id, on); it.collections() }) { serverLists = it; label(); note(if (on) "${work.title} is on Want to read" else "${work.title} is off Want to read") }
                 }
-                more.addView(wantButton, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(8) })
+                more.addView(wantButton, LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginEnd = dp(8) })
             }
-            more.addView(ui.button("Collections", false) { collectionsSheet(work.id, work.title) }, LinearLayout.LayoutParams(0, dp(48), 1f))
-            info.addView(more); label(); auditWantRefresh = { label() }
+            more.addView(ui.button("Collections", false) { collectionsSheet(work.id, work.title) }, LinearLayout.LayoutParams(0, dp(54), 1f))
+            info.addView(more); label(); TestHooks.current?.wantRefresh { label() }
             // Quietly: a book's page opened without a connection says nothing about it.
             onServer({ it.collections() }, quiet = true) { serverLists = it; label() }
         }
@@ -2068,7 +2078,7 @@ class MainActivity : AppCompatActivity() {
             ui.space(body, 16)
             val wrap = ui.row().apply { setPadding(0, dp(6), 0, dp(6)) }  // room above and below the chips for their 48 dp touch area
             val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(wrap) }
-            for (g in work.genres.take(8)) wrap.addView(ui.text(g, 12f).apply { setTextColor(ui.olive); minimumHeight = dp(36); gravity = Gravity.CENTER_VERTICAL; isClickable = true; contentDescription = "Open genre $g"; setOnClickListener { genrePage(g, workFmt) }; background = ui.shape(ui.surface, 10); setPadding(dp(10), dp(5), dp(10), dp(5)); touchTarget() }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
+            for (g in work.genres.take(8)) wrap.addView(ui.text(g, 12f).apply { setTextColor(ui.accent); minimumHeight = dp(36); gravity = Gravity.CENTER_VERTICAL; isClickable = true; contentDescription = "Open genre $g"; setOnClickListener { genrePage(g, workFmt) }; background = ui.shape(ui.surface, 10); setPadding(dp(10), dp(5), dp(10), dp(5)); touchTarget() }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
             body.addView(scroll)
         }
         if (work.description.isNotBlank()) {
@@ -2116,7 +2126,7 @@ class MainActivity : AppCompatActivity() {
     /** The text's chapter and how far through when there is a sentence; otherwise the audio's chapter and time. */
     private fun placeText(b: Book, passage: Int, audio: Long): String = when {
         passage <= 0 && audio <= 0 -> "the beginning"
-        passage > 0 && b.passages.isNotEmpty() -> listOfNotNull(b.toc.filter { it.second <= passage }.maxByOrNull { it.second }?.first?.trim(), "${passage * 100 / b.passages.size}% through").joinToString(", ")
+        passage > 0 && b.passages.isNotEmpty() -> listOfNotNull(b.toc.filter { it.second <= passage }.maxByOrNull { it.second }?.first?.trim(), "${Figures.percent(passage, b.passages.size)}% through").joinToString(", ")
         else -> {
             // Heard, not read: the ebook's chapter of the sentence narrated there (as the web names it), else the audio's own mark.
             val heard = db.atTime(b.id, audio)?.passage
@@ -2136,7 +2146,7 @@ class MainActivity : AppCompatActivity() {
         val here = placeText(b, state.passage(b.id), state.audio(b.id))
         val who = remote.by.ifBlank { "Another device" }
         val ago = android.text.format.DateUtils.getRelativeTimeSpanString(remote.updated, System.currentTimeMillis(), android.text.format.DateUtils.MINUTE_IN_MILLIS).toString().lowercase()
-        MaterialAlertDialogBuilder(this).setTitle("Two places in ${b.title}")
+        UnisonDialogBuilder(this).setTitle("Two places in ${b.title}")
             .setMessage("$who left it at $there, $ago.\n\nThis phone is at $here.")
             .setPositiveButton("Go there") { _, _ -> takePlace(b, remote); then(true) }
             .setNegativeButton("Stay here") { _, _ -> kotlin.concurrent.thread { Server.push(this, b.id, force = true) }; then(false) }
@@ -2197,7 +2207,7 @@ class MainActivity : AppCompatActivity() {
         info.addView(actions); ui.space(body, 24); ui.rule(body); ui.space(body, 12)
         body.addView(settingRow(if (state.onShelf(b.id)) "On my shelf" else "Not on my shelf", if (state.onShelf(b.id)) "Since ${java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM).format(java.util.Date(state.shelvedAt(b.id)))} · tap to remove" else "Tap to add it to what you are reading next", "book") { if (state.onShelf(b.id)) shelfRemove(b.id) else shelfAdd(b.id); details(b) })
         // An audiobook alone has no pages: its progress is the Audiobook row below.
-        if (b.passages.isNotEmpty() || state.finished(b.id) > 0) body.addView(settingRow("Reading progress", if (state.finished(b.id) > 0) "Finished on ${java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM).format(java.util.Date(state.finished(b.id)))}" else "${if (b.passages.isEmpty()) 0 else state.passage(b.id) * 100 / b.passages.size}% of your book", "book") { if (b.passages.isNotEmpty()) showReader(b) })
+        if (b.passages.isNotEmpty() || state.finished(b.id) > 0) body.addView(settingRow("Reading progress", if (state.finished(b.id) > 0) "Finished on ${java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM).format(java.util.Date(state.finished(b.id)))}" else "${Figures.percent(state.passage(b.id), b.passages.size)}% of your book", "book") { if (b.passages.isNotEmpty()) showReader(b) })
         if (b.tracks.isNotEmpty()) body.addView(settingRow("Audiobook", "${Alignment.clock(state.audio(b.id))} of ${Alignment.clock(b.duration)}" + (if (state.serverWork(b.id) != null) (if (state.serverDownloaded(b.id)) " · downloaded" else " · streaming from your server") else ""), "headphones") { playerScreen(b) })
         body.addView(settingRow("Bookmarks & highlights", state.marks(b.id).length().let { if (it == 0) "None yet · long-press a sentence in the reader and choose Highlight" else "$it ${if (it == 1) "mark" else "marks"}" }, "contents") { marksScreen(b) })
         if (state.serverWork(b.id) != null) body.addView(settingRow("On this device", "${sizeText(Server.sizeOnDevice(this, b.id))}${if (b.tracks.isNotEmpty() && !state.serverDownloaded(b.id)) " · tap to download the audio for offline" else " · tap to manage"}", "plus") {
@@ -2214,7 +2224,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun settingRow(title: String, subtitle: String, icon: String, action: () -> Unit): View {
         val row = ui.row().apply { setPadding(0, dp(9), 0, dp(9)); isClickable = true; setOnClickListener { action() } }
-        row.addView(ui.icon(icon, title, ui.olive, action))
+        row.addView(ui.icon(icon, title, ui.accent, action))
         val texts = ui.column()
         texts.addView(ui.text(title, 15f)); ui.space(texts, 5)
         texts.addView(ui.dotted(subtitle, 12f).apply { setTextColor(ui.muted); if (title == "Reading & listening") syncLine = this })
@@ -2230,6 +2240,7 @@ class MainActivity : AppCompatActivity() {
         build(body, dialog)
         dialog.setContentView(ScrollView(this).apply { addView(body) })
         dialog.behavior.state = com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED
+        dialog.capWidth()
         dialog.show()
     }
 
@@ -2262,7 +2273,7 @@ class MainActivity : AppCompatActivity() {
     private fun owe(b: Book, passage: Int, kind: String, remove: Boolean, settle: Boolean = true) {
         if (state.serverWork(b.id) == null) return
         state.markOwed(b.id, passage, kind, remove)
-        if (settle) kotlin.concurrent.thread { Server.settle(this) }
+        if (settle) settleInBackground()
     }
 
     /** Adds or removes a bookmark or highlight on a sentence, draws it, and mirrors it to the server. */
@@ -2288,7 +2299,7 @@ class MainActivity : AppCompatActivity() {
             owe(b, p, "highlight", removing, settle = false)
         }
         // Every sentence is owed by now: one upload covers them all.
-        if (state.serverWork(b.id) != null) kotlin.concurrent.thread { Server.settle(this) }
+        if (state.serverWork(b.id) != null) settleInBackground()
         reader?.setMarks(state.markIds(b.id, "highlight"))
         val count = if (removing) touched.size else touched.count { it !in marked }
         note(when { removing -> "Highlight removed"; count == 1 -> "Sentence highlighted"; else -> "$count sentences highlighted" })
@@ -2300,7 +2311,7 @@ class MainActivity : AppCompatActivity() {
      */
     private fun editMarkNote(b: Book, p: Int, kind: String, current: org.json.JSONObject?, commit: ((String) -> Unit)? = null, saved: () -> Unit = {}) {
         val input = PlainEditText(this).apply { setText(current?.optString("note").orEmpty()); hint = "Your note"; minLines = 2 }
-        MaterialAlertDialogBuilder(this).setTitle("Note").setView(android.widget.ScrollView(this).apply { addView(ui.column().apply { setPadding(dp(24), dp(8), dp(24), 0); addView(input) }) })
+        UnisonDialogBuilder(this).setTitle("Note").setView(android.widget.ScrollView(this).apply { addView(ui.column().apply { setPadding(dp(24), dp(8), dp(24), 0); addView(input) }) })
             .setPositiveButton("Save") { _, _ ->
                 val note = input.text.toString().trim()
                 if (commit != null) commit(note)
@@ -2326,7 +2337,7 @@ class MainActivity : AppCompatActivity() {
             state.setMark(b.id, at, "highlight", note, existing?.optString("text")?.ifBlank { null } ?: b.passages[at].text, existing?.optLong("created") ?: System.currentTimeMillis())
             owe(b, at, "highlight", false, settle = false)
             reader?.setMarks(state.markIds(b.id, "highlight"))
-            if (state.serverWork(b.id) != null) kotlin.concurrent.thread { Server.settle(this) }
+            if (state.serverWork(b.id) != null) settleInBackground()
         })
     }
 
@@ -2354,7 +2365,7 @@ class MainActivity : AppCompatActivity() {
                     val row = ui.column().apply { setPadding(0, dp(8), 0, dp(10)); isClickable = true; setOnClickListener { state.select(b.id, p.coerceIn(0, (b.passages.size - 1).coerceAtLeast(0))); foundPassage = p; showReader(b) } }
                     val before = b.toc.filter { it.second <= p }; val nearest = before.maxOfOrNull { it.second }
                     val where = before.singleOrNull { it.second == nearest }?.first?.takeIf { it.isNotBlank() }
-                    row.addView(ui.text(listOfNotNull(where, "${100 * p / b.passages.size.coerceAtLeast(1)}%", java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM).format(java.util.Date(m.optLong("created")))).joinToString("  ·  "), 11f).apply { setTextColor(ui.muted) })
+                    row.addView(ui.text(listOfNotNull(where, "${Figures.percent(p, b.passages.size)}%", java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM).format(java.util.Date(m.optLong("created")))).joinToString("  ·  "), 11f).apply { setTextColor(ui.muted) })
                     ui.space(row, 4)
                     row.addView(ui.text(m.optString("text").ifBlank { b.passages.getOrNull(p)?.text ?: "" }, 15f, true).apply { maxLines = 4; ellipsize = android.text.TextUtils.TruncateAt.END; if (kind == "highlight") setBackgroundColor(0x40ECC94B) })
                     if (m.optString("note").isNotBlank()) { ui.space(row, 4); row.addView(ui.text(m.optString("note"), 13f).apply { setTextColor(ui.muted) }) }
@@ -2401,7 +2412,7 @@ class MainActivity : AppCompatActivity() {
             val w = wordsBefore(b); val wpm = state.readWpm.takeIf { it > 0 } ?: 230f
             chapter = (w[end] - w[here]) / wpm; book = (w[n] - w[here]) / wpm
         }
-        fun f(m: Float) = if (m < 1) "under a minute" else if (m < 60) "${Math.round(m)} min" else "${(m / 60).toInt()} h ${"%02d".format((m % 60).toInt())} min"
+        fun f(m: Float) = if (m < 1) "under a minute" else Figures.duration(m.toDouble())
         return listOfNotNull(chapter?.let { "${f(it)} left in chapter" }, "${f(book)} in book").joinToString("  ·  ")
     }
 
@@ -2414,7 +2425,7 @@ class MainActivity : AppCompatActivity() {
     /** `chapter` names a sentence's chapter when known; `textOf` is the sentence itself for a mark that carries no text. */
     private fun marksMarkdown(title: String, author: String, total: Int, all: List<org.json.JSONObject>, chapter: (Int) -> String?, textOf: (Int) -> String): String {
         val marks = all.sortedBy { it.getInt("passage") }
-        fun where(m: org.json.JSONObject): String { val p = m.getInt("passage"); return listOfNotNull(chapter(p), if (total > 0) "${100 * p / total}%" else null).joinToString(" · ") }
+        fun where(m: org.json.JSONObject): String { val p = m.getInt("passage"); return listOfNotNull(chapter(p), if (total > 0) "${Figures.percent(p, total)}%" else null).joinToString(" · ") }
         fun quote(m: org.json.JSONObject) = m.optString("text").ifBlank { textOf(m.getInt("passage")) }.replace(Regex("\\s+"), " ").trim()
         fun note(m: org.json.JSONObject) = m.optString("note").replace(Regex("\\s*\\n\\s*"), " ").trim()
         val out = StringBuilder("# $title\n"); if (author.isNotBlank()) out.append("*$author*\n"); out.append('\n')
@@ -2446,7 +2457,7 @@ class MainActivity : AppCompatActivity() {
         val body = screen("")
         pageHeader(body, "JOURNAL") { journalScreen() }
         body.addView(ui.text("Highlights", 34f, true)); ui.space(body, 6)
-        val summary = ui.text("", 14f).apply { setTextColor(ui.muted) }; body.addView(summary)
+        val summary = ui.dotted("", 14f).apply { setTextColor(ui.muted); maxLines = 3 }; body.addView(summary)
         val list = ui.column(); body.addView(list)
         class Group(val title: String, val author: String, val total: Int, val marks: List<org.json.JSONObject>, val book: Book?, val work: String?)
         var remote = JSONArray()
@@ -2600,7 +2611,7 @@ class MainActivity : AppCompatActivity() {
     /** Finished: the position goes to the end, playback stops, and the book says so; undone with "Mark as unfinished". */
     private fun markFinished(b: Book, finished: Boolean) {
         if (!finished) { state.setFinished(b.id, 0); state.shelfOwed(b.id, true); if (state.serverWork(b.id) != null) kotlin.concurrent.thread { Server.pushShelf(this, b.id) }; note("${b.title} is back in progress"); if (current?.id == b.id && reader == null) details(b) else redisplay?.invoke(); return }
-        MaterialAlertDialogBuilder(this)
+        UnisonDialogBuilder(this)
             .setTitle("Mark as finished?")
             .setMessage("${b.title} will be set to its end for reading and listening, and playback stops.")
             .setPositiveButton("Finish") { _, _ ->
@@ -2622,7 +2633,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Discards the position: back to the first sentence and the start of the audio, playback stopped. */
     private fun discardProgress(b: Book) {
-        MaterialAlertDialogBuilder(this)
+        UnisonDialogBuilder(this)
             .setTitle("Discard progress?")
             .setMessage("${b.title} goes back to the beginning for reading and listening. The book and its sync stay.")
             .setPositiveButton("Discard") { _, _ ->
@@ -2655,7 +2666,7 @@ class MainActivity : AppCompatActivity() {
         val headline = ui.text("", 17f).apply { maxLines = 2 }; body.addView(headline)
         ui.space(body, 10)
         val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 1000; progressTintList = ColorStateList.valueOf(ui.olive); progressBackgroundTintList = ColorStateList.valueOf(ui.line)
+            max = 1000; progressTintList = ColorStateList.valueOf(ui.accent); progressBackgroundTintList = ColorStateList.valueOf(ui.line)
         }
         body.addView(progress, LinearLayout.LayoutParams(-1, dp(4)))
         ui.space(body, 16)
@@ -2716,7 +2727,7 @@ class MainActivity : AppCompatActivity() {
                     handler.removeCallbacks(this); handler.postDelayed(this, 500)
                 }
                 val matched = db.anchorCount(b.id)
-                sentences.text = "${"%,d".format(matched)} of ${"%,d".format(b.passages.size)}" + if (b.passages.isNotEmpty()) " · ${100 * matched / b.passages.size}%" else ""
+                sentences.text = "${"%,d".format(matched)} of ${"%,d".format(b.passages.size)}" + if (b.passages.isNotEmpty()) " · ${Figures.percent(matched, b.passages.size)}%" else ""
                 chapters.text = "${groups.count { (_, parts) -> parts.all { it.key in done } }} of ${groups.size}"
                 audio.text = "${Alignment.clock(syncedMs)} of ${Alignment.clock(b.duration)}"
                 val rate = if (prep.third > 0) syncedMs.toDouble() / prep.third else 0.0
@@ -2730,7 +2741,7 @@ class MainActivity : AppCompatActivity() {
                             val took = parts.sumOf { stats[it.key]?.elapsed ?: 0L }
                             if (count == 0) "Synced" else "Synced · ${"%,d".format(count)} sentences" + if (took > 0) " · ${duration(took)}" else ""
                         }
-                        part != null -> "Syncing · ${(100 * (parts.filter { it.key in done }.sumOf { it.coreMs } + liveMs) / parts.sumOf { it.coreMs }.coerceAtLeast(1)).coerceIn(0, 99)}%"
+                        part != null -> "Syncing · ${Figures.percent(parts.filter { it.key in done }.sumOf { it.coreMs } + liveMs, parts.sumOf { it.coreMs }).coerceAtMost(99)}%"
                         parts.any { it.key in done } -> "Partly synced"
                         running -> "Queued"
                         prep.second.startsWith("Paused") -> "Paused"
@@ -2749,13 +2760,13 @@ class MainActivity : AppCompatActivity() {
     private fun syncSummary(b: Book): String {
         val p = db.prep(b.id)
         val running = PreparationService.running && PreparationService.bookId == b.id
-        val percent = if (b.duration > 0) (100 * p.first.coerceAtMost(b.duration) / b.duration).coerceIn(0, 100) else 0
+        val percent = Figures.percent(p.first, b.duration)
         return when {
             state.serverWork(b.id) != null && state.syncPending(b.id) && state.syncFailed(b.id).isNotEmpty() -> state.syncFailed(b.id)
             state.serverWork(b.id) != null && state.syncPending(b.id) -> "Syncing on your server · ${"%,d".format(db.anchorCount(b.id))} of ${"%,d".format(b.passages.size)} sentences matched so far"
             state.serverWork(b.id) != null -> if (db.anchorCount(b.id) > 0) "Synced on your server · ${"%,d".format(db.anchorCount(b.id))} sentences matched · ${if (state.serverDownloaded(b.id)) "downloaded" else "streaming"}" else "Waiting for the server's sync"
             running -> p.second.ifBlank { "Syncing" }
-            p.second == "Synced" && poorlyMatched(b) -> "Only ${if (b.passages.isEmpty()) 0 else 100 * db.anchorCount(b.id) / b.passages.size}% matched · check pairing"
+            p.second == "Synced" && poorlyMatched(b) -> "Only ${Figures.percent(db.anchorCount(b.id), b.passages.size)}% matched · check pairing"
             p.second == "Synced" -> "Synced · ${"%,d".format(db.anchorCount(b.id))} sentences matched"
             p.second.startsWith("Paused") -> "Sync paused · $percent% done"
             p.first > 0 -> "Partly synced · $percent% done"
@@ -2805,7 +2816,7 @@ class MainActivity : AppCompatActivity() {
         val target = near?.start
         if (target == null) {
             val syncing = PreparationService.running && PreparationService.bookId == b.id
-            MaterialAlertDialogBuilder(this)
+            UnisonDialogBuilder(this)
                 .setMessage(if (state.syncPending(b.id)) "Your server has not matched this part of the book to its audio yet. Resume at the last listening position?" else if (syncing) "This part of the book is not synced yet; syncing is still running in the background. Resume at the last listening position?" else "This passage has no measured audio match. Resume at the last listening position?")
                 .setPositiveButton("Resume audio") { _, _ -> PlaybackService.send(this, "play", b.id) }
                 .setNegativeButton("Keep reading", null)
@@ -2847,7 +2858,7 @@ class MainActivity : AppCompatActivity() {
         val body = screen("", bars = false)
         backTarget = { library() }
         val end = android.text.TextUtils.TruncateAt.END
-        val bar = ui.row()
+        val bar = ui.topRow()
         bar.addView(ui.icon("down", "Close player") { goBack { library() } })
         bar.addView(ui.caption("NOW LISTENING").apply { gravity = Gravity.CENTER }, LinearLayout.LayoutParams(0, -2, 1f))
         bar.addView(ui.icon("book", "Book details") { details(b) })
@@ -2858,7 +2869,7 @@ class MainActivity : AppCompatActivity() {
         val coverBox = FrameLayout(this).apply { minimumHeight = dp(120); setPadding(0, dp(10), 0, dp(14)); clipToPadding = false; clipChildren = false }
         var coverShown = 0; var coverRoomW = 0
         coverBox.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
-            val room = ((bottom - top - coverBox.paddingTop - coverBox.paddingBottom) / resources.displayMetrics.density).toInt().coerceIn(96, 360)
+            val room = ((bottom - top - coverBox.paddingTop - coverBox.paddingBottom) / resources.displayMetrics.density).toInt().coerceIn(96, if ((right - left) >= dp(500)) 340 else 360)
             // The box's own width, so a rotation in place (same height room, new width) draws the cover again.
             val roomW = ((right - left) / resources.displayMetrics.density).toInt()
             if (room != coverShown || roomW != coverRoomW) {
@@ -2868,14 +2879,14 @@ class MainActivity : AppCompatActivity() {
             }
         }
         // From 600 dp wide the cover stands left, as tall as the page, and the title, bar, controls and extras right, with the
-        // spaces between them tightened so the play button shows; narrower, one column with the cover taking what is left, as before.
+        // spaces between them tightened so the play button shows; narrower, one column with the cover taking what is left.
         val info = ui.column()
         // The right part scrolls on its own when it is taller than the room beside the cover (a phone on its side, large text).
-        val infoScroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false; overScrollMode = View.OVER_SCROLL_NEVER; addView(info, FrameLayout.LayoutParams(-1, -2)) }
+        val infoScroll = EndSnapScroll(this).apply { isVerticalScrollBarEnabled = false; overScrollMode = View.OVER_SCROLL_NEVER; addView(info, FrameLayout.LayoutParams(-1, -2)) }
         val stage = ListeningStage(this, dp(600), dp(24), dp(340)).apply { above = bar }
         stage.addView(coverBox, ViewGroup.MarginLayoutParams(-1, -2)); stage.addView(infoScroll, ViewGroup.MarginLayoutParams(-1, -2))
         body.addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
-        fun gap(n: Int) = info.addView(ShrinkingGap(this, dp(n)) { stage.beside }, LinearLayout.LayoutParams(1, -2))
+        fun gap(n: Int) = info.addView(ShrinkingGap(this, dp(n)) { stage.gapFactor() }, LinearLayout.LayoutParams(1, -2))
         gap(8)
         info.addView(ui.text(b.title, 24f, true).apply { gravity = Gravity.CENTER; maxLines = 2; ellipsize = end })
         gap(8)
@@ -2894,7 +2905,7 @@ class MainActivity : AppCompatActivity() {
         val total = ui.text(Alignment.clock(b.duration), 12f).apply { setTextColor(ui.muted); gravity = Gravity.END }
         val seek = SeekBar(this).apply {
             max = 1000; contentDescription = "Audiobook seek"
-            progressTintList = ColorStateList.valueOf(ui.olive); thumbTintList = ColorStateList.valueOf(ui.olive)
+            progressTintList = ColorStateList.valueOf(ui.accent); thumbTintList = ColorStateList.valueOf(ui.accent)
         }
         var dragging = false
         // With chapters the bar spans the chapter being played, one step a second; otherwise the whole book in 1000 steps.
@@ -2927,9 +2938,10 @@ class MainActivity : AppCompatActivity() {
         if (byChapter) { total.gravity = Gravity.END; times.addView(elapsed, LinearLayout.LayoutParams(0, -2, 1f)); times.addView(total, LinearLayout.LayoutParams(0, -2, 1f)) }
         else { times.addView(elapsed, LinearLayout.LayoutParams(0, -2, 1f)); times.addView(left); times.addView(total, LinearLayout.LayoutParams(0, -2, 1f)) }
         info.addView(times)
-        if (byChapter) { gap(4); info.addView(bookLine) }
+        if (byChapter) { gap(4); info.addView(bookLine); stage.optional = bookLine }
         gap(18)
-        val controls = ui.row().apply { gravity = Gravity.CENTER }
+        // The transport: the buttons keep their size, the gaps around Play give way on a narrow screen.
+        val controls = SqueezeRow(this)
         val skips = b.chapters.size > 1
         // Previous chapter: the start of this one, or of the one before when this one has only just begun.
         if (skips) controls.addView(ui.icon("previous", "Previous chapter") {
@@ -2938,29 +2950,30 @@ class MainActivity : AppCompatActivity() {
         })
         controls.addView(button("−15s") { PlaybackService.send(this, "back", b.id) })
         lateinit var play: android.widget.ImageButton
-        play = ui.icon("play", "Play audiobook", ui.onOlive) {
-            PlaybackService.send(this, "toggle", b.id); showPlay(play, b.id, ui.onOlive)
-            handler.postDelayed({ if (playerUpdate != null && play.isAttachedToWindow) showPlay(play, b.id, ui.onOlive) }, 200)
-        }.apply { background = ui.pressable(ui.olive, 36, ui.onOlive); setPadding(dp(22), dp(22), dp(22), dp(22)) }
-        controls.addView(play, LinearLayout.LayoutParams(dp(72), dp(72)).apply { setMargins(dp(14), 0, dp(14), 0) })
+        play = ui.icon("play", "Play audiobook", ui.onAccent) {
+            PlaybackService.send(this, "toggle", b.id); showPlay(play, b.id, ui.onAccent)
+            handler.postDelayed({ if (playerUpdate != null && play.isAttachedToWindow) showPlay(play, b.id, ui.onAccent) }, 200)
+        }.apply { background = ui.pressable(ui.accent, 36, ui.onAccent); setPadding(dp(22), dp(22), dp(22), dp(22)) }
+        controls.addView(play, ViewGroup.MarginLayoutParams(dp(72), dp(72)).apply { setMargins(dp(14), 0, dp(14), 0) })
         controls.addView(button("+30s") { PlaybackService.send(this, "forward", b.id) })
         if (skips) controls.addView(ui.icon("next", "Next chapter") {
             val p = now(); b.chapters.firstOrNull { it.start > p }?.let { PlaybackService.send(this, "seek", b.id, it.start) }
         })
-        info.addView(controls); gap(22)
-        val extras = ui.row()
+        info.addView(controls); stage.keep = controls; gap(22)
+        // Side by side while every label fits on one line, one under the other when not (see ButtonRow).
+        val extras = ui.buttonRow(equal = true, minHeight = 50, gap = 6)
         fun small(v: MaterialButton) = v.apply { textSize = 13f; setSingleLine(true); ellipsize = end; setPadding(dp(6), 0, dp(6), 0) }
         lateinit var speed: MaterialButton
         // The speed is this book's, kept on the server too so the web plays it at the same speed.
         speed = small(button("${state.speed(b.id)}× speed") { val speeds = listOf(.75f, .8f, 1f, 1.1f, 1.2f, 1.25f, 1.5f, 1.75f, 2f); choose(speeds.map { "$it×" }) { state.speed(b.id, speeds[it], local = true); PlaybackService.send(this, "speed", b.id); speed.text = "${state.speed(b.id)}× speed"; kotlin.concurrent.thread { Server.pushSpeed(this, b.id) } } })
-        extras.addView(speed, LinearLayout.LayoutParams(0, dp(50), 1f).apply { marginEnd = dp(6) })
+        extras.addView(speed)
         // Minutes or the end of the chapter (-1); while it runs, a shake extends it.
         val sleep = small(button("Sleep timer") { val minutes = listOf(0L, 15L, 30L, 45L, 60L) + (if (b.chapters.isNotEmpty()) listOf(-1L) else emptyList()); choose(minutes.map { when (it) { 0L -> "Off"; -1L -> "End of chapter"; else -> "$it minutes" } }) { PlaybackService.send(this, "sleep", b.id, minutes = minutes[it]) } })
         sleep.contentDescription = "Sleep timer. While it runs, shake the phone to extend it."
-        extras.addView(sleep, LinearLayout.LayoutParams(0, dp(50), 1f))
-        if (b.chapters.isNotEmpty()) extras.addView(small(button("Chapters") { choose(b.chapters.map { it.title }) { PlaybackService.send(this, "play", b.id, b.chapters[it].start) } }), LinearLayout.LayoutParams(0, dp(50), 1f).apply { marginStart = dp(6) })
+        extras.addView(sleep)
+        if (b.chapters.isNotEmpty()) extras.addView(small(button("Chapters") { choose(b.chapters.map { it.title }) { PlaybackService.send(this, "play", b.id, b.chapters[it].start) } }))
         info.addView(extras)
-        if (b.passages.isNotEmpty()) { gap(6); info.addView(ui.button("Read from here", true) { showReader(b); followNarration(b) }, LinearLayout.LayoutParams(-1, dp(54))) }
+        if (b.passages.isNotEmpty()) { gap(18); info.addView(ui.button("Read from here", true) { showReader(b); followNarration(b) }, LinearLayout.LayoutParams(-1, dp(54))) }
         val update = object : Runnable {
             override fun run() {
                 if (playerUpdate !== this) return
@@ -2977,7 +2990,7 @@ class MainActivity : AppCompatActivity() {
                 sleep.text = when { sleeping < 0 -> "Sleep timer"; PlaybackService.sleepByChapter() -> "Ch. end ${Alignment.clock(sleeping)}"; else -> "Sleep ${Alignment.clock(sleeping)}" }
                 // A speed set on the web arrives after the screen opens.
                 "$rate× speed".let { if (speed.text != it) speed.text = it }
-                showPlay(play, b.id, ui.onOlive)
+                showPlay(play, b.id, ui.onAccent)
                 handler.postDelayed(this, 500)
             }
         }
@@ -3062,25 +3075,28 @@ class MainActivity : AppCompatActivity() {
             readingFooter?.text = "${(fraction * 100).toInt()}%   ·   ${b.title}"
         }
         layout.addView(frame, LinearLayout.LayoutParams(-1, 0, 1f))
-        readingFooter = ui.text("${state.passage(b.id) * 100 / b.passages.size}%   ·   ${b.title}", 11f).apply {
+        readingFooter = ui.text("${Figures.percent(state.passage(b.id), b.passages.size)}%   ·   ${b.title}", 11f).apply {
             setTextColor(fg); alpha = .72f; gravity = Gravity.CENTER; maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(dp(24), 0, dp(24), 0)
         }
         readingFooter?.visibility = if (state.scrollMode) View.VISIBLE else View.GONE
         layout.addView(readingFooter, LinearLayout.LayoutParams(-1, dp(34)))
         if (b.tracks.isNotEmpty()) {
-            val dock = ui.row().apply {
+            // The dock's background spans the screen; its controls stand in the middle, at most 560 dp wide.
+            val dock = FrameLayout(this).apply {
                 visibility = View.GONE
                 setPadding(dp(16), 0, dp(16), 0)
                 setBackgroundColor(androidx.core.graphics.ColorUtils.blendARGB(bg, fg, .05f))
             }
+            val dockRow = ui.cappedRow(560)
+            dock.addView(dockRow, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER_HORIZONTAL))
             // Same control, same place as the control row: Pause at the left, the headphones at the right.
             dockPause = ui.button("Pause", true) { PlaybackService.send(this, "pause", b.id) }
                 .apply { setSingleLine(true); setPadding(dp(16), 0, dp(16), 0); minHeight = dp(44); contentDescription = "Pause narration" }
-            dock.addView(dockPause, LinearLayout.LayoutParams(-2, -2))
+            dockRow.addView(dockPause, LinearLayout.LayoutParams(-2, -2))
             dockTime = ui.text("", 12f).apply { setTextColor(fg); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(dp(12), 0, dp(6), 0); setOnClickListener { if (state.follow(b.id)) playerScreen(b) else followNarration(b) } }
-            dock.addView(dockTime, LinearLayout.LayoutParams(0, -2, 1f))
-            dock.addView(ui.icon("headphones", "Expand audiobook player", fg) { playerScreen(b) })
+            dockRow.addView(dockTime, LinearLayout.LayoutParams(0, -2, 1f))
+            dockRow.addView(ui.icon("headphones", "Expand audiobook player", fg) { playerScreen(b) })
             listeningDock = dock
         }
         shell.addView(layout, FrameLayout.LayoutParams(-1, -1))
@@ -3126,18 +3142,19 @@ class MainActivity : AppCompatActivity() {
         } else {
             // One row, one position: listen from this page, or pause; Follow appears only while
             // narration continues somewhere you are not reading.
-            val mini = ui.row()
+            // The audio line stands in the middle of the bar, at most 560 dp wide.
+            val mini = ui.cappedRow(560)
             listenButton = ui.button("Listen here", true) {
                 if (PlaybackService.playingBook() == b.id && PlaybackService.playing() || PlaybackService.starting(b.id)) { PlaybackService.send(this, "pause", b.id); handler.postDelayed({ if (current?.id == b.id) refreshReadingChrome(b) }, 200) } else listen(b)
             }.apply { setSingleLine(true); setPadding(dp(16), 0, dp(16), 0); minHeight = dp(48); contentDescription = "Listen from this page" }
             // The page text, the back arrow's glyph and the progress line start about 12 dp in from this bar's 16 dp padding.
             mini.addView(listenButton, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(11) })
-            miniTime = ui.dotted("Audiobook", 13f).apply { setTextColor(fg); minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(dp(12), 0, dp(6), 0); setOnClickListener { playerScreen(b) } }
+            miniTime = ui.dotted("Audiobook", 13f).apply { shrinks = true; setTextColor(fg); minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(dp(12), 0, dp(6), 0); setOnClickListener { playerScreen(b) } }
             mini.addView(miniTime, LinearLayout.LayoutParams(0, -2, 1f))
             followButton = button("Follow") { followNarration(b) }.apply { setSingleLine(true); setPadding(dp(14), 0, dp(14), 0); minHeight = dp(48); visibility = View.GONE }
             mini.addView(followButton, LinearLayout.LayoutParams(-2, -2))
             mini.addView(ui.icon("headphones", "Expand audiobook player", fg) { playerScreen(b) })
-            bottom.addView(mini)
+            bottom.addView(mini, LinearLayout.LayoutParams(-1, -2).apply { gravity = Gravity.CENTER_HORIZONTAL })
         }
         chrome.addView(bottom); bottom.addOnLayoutChangeListener(refit); shell.addView(chrome, FrameLayout.LayoutParams(-1, -1))
         ViewCompat.setOnApplyWindowInsetsListener(shell) { _, insets ->
@@ -3244,7 +3261,7 @@ class MainActivity : AppCompatActivity() {
         // units, which are dp), never under 20 dp, so a line a bar's edge cuts dissolves instead of showing half
         // letters. Its height depends only on the text settings, so showing or hiding the controls never changes it
         // and asks for no layout: what differs is the drawing inside it (controls showing: the whole height, solid
-        // over the first third and then easing out; hidden: the old 20 dp fade at the top and clear below).
+        // over the first third and then easing out; hidden: a 20 dp fade at the top and clear below).
         val topH = kotlin.math.ceil(state.font * state.lineHeight / 100.0).toInt().let { dp(it) }.coerceAtLeast(h)
         // Built only when the paper colour, the height or the look changes; INVISIBLE, never GONE, so no layout is asked for from here.
         if (fadePaper != paper || fadeTopHeight != topH || fadeTopTall != chromeVisible) {
@@ -3259,7 +3276,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             // The bottom fade is the mirror: the same height, clear at the top, nearly solid over the last third nearest
-            // the bar when the controls show; hidden, the old 20 dp fade at the bottom of the view and clear above it.
+            // the bar when the controls show; hidden, a 20 dp fade at the bottom of the view and clear above it.
             val bColors = if (tall) intArrayOf(clear, androidx.core.graphics.ColorUtils.setAlphaComponent(paper, 110), paper, paper) else intArrayOf(clear, clear, paper)
             val bStops = if (tall) floatArrayOf(0f, .3f, .67f, 1f) else floatArrayOf(0f, 1f - h.toFloat() / topH, 1f)
             bottom.background = android.graphics.drawable.PaintDrawable().apply {
@@ -3375,10 +3392,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun choose(items: List<String>, action: (Int) -> Unit) {
-        MaterialAlertDialogBuilder(this)
-            .setItems(items.toTypedArray()) { _, i -> action(i) }
-            .setNegativeButton("Cancel", null)
-            .show()
+        // Rows in a scroller rather than a list view: a list view makes the dialog as tall as the window, this one is as tall as its rows, up to the room there is, and scrolls only past that.
+        lateinit var dialog: androidx.appcompat.app.AlertDialog
+        val column = ui.column().apply { setPadding(0, dp(8), 0, dp(8)) }
+        items.forEachIndexed { i, label ->
+            column.addView(ui.text(label, 16f).apply {
+                minHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; setPadding(dp(24), dp(8), dp(24), dp(8))
+                background = selectable(); isClickable = true; contentDescription = label
+                setOnClickListener { dialog.dismiss(); action(i) }
+            }, LinearLayout.LayoutParams(-1, -2))
+        }
+        dialog = UnisonDialogBuilder(this).setView(ScrollView(this).apply { addView(column) }).setNegativeButton("Cancel", null).show()
     }
 
     private fun readingOptions(done: () -> Unit) {
@@ -3426,8 +3450,9 @@ class MainActivity : AppCompatActivity() {
             }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(14) })
             val names = ui.column()
             names.addView(ui.text(who, 17f))
-            names.addView(ui.text((if (state.serverRole == "admin" || state.serverUser.isBlank()) "Admin  ·  " else "") + host, 13f).apply { setTextColor(ui.muted) })
-            r.addView(names, LinearLayout.LayoutParams(0, -2, 1f))
+            names.addView(ui.text((if (state.serverRole == "admin" || state.serverUser.isBlank()) "Admin  ·  " else "") + host, 13f).apply { setTextColor(ui.muted); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+            names.getChildAt(0).let { (it as TextView).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END } }
+            r.addView(names, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(12) })
             r.contentDescription = "Signed in as $who on $host. Opens your signed-in devices"
             // The card is the account: a tap shows where it is signed in (switching accounts and signing out have their own rows).
             r.background = selectable(); r.isClickable = true; r.setOnClickListener { devicesScreen() }
@@ -3464,7 +3489,7 @@ class MainActivity : AppCompatActivity() {
             }
             ComicKeep.kept().let { k -> if (comicScreens.enabled || k.isNotEmpty()) settingsRow(this, "book", "Comics on this phone", "${k.size} ${if (k.size == 1) "issue" else "issues"}  ·  ${ComicKeep.mb(k.sumOf { it.bytes })}") { comicScreens.keptScreen() } }
             if (Alignment.onDevice) settingsRow(this, "folder", "Library folder", if (state.tree.isBlank()) "Private app storage" else Uri.decode(state.tree).substringAfterLast(':').substringAfterLast('/').ifBlank { "Chosen folder" }) {
-                MaterialAlertDialogBuilder(this@MainActivity).setTitle("Library folder")
+                UnisonDialogBuilder(this@MainActivity).setTitle("Library folder")
                     .setMessage("Where new imports are kept. Books already imported stay where they are. Text positions and alignment are kept privately on this device either way.")
                     .setPositiveButton("Choose a folder") { _, _ ->
                         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION), 2)
@@ -3489,11 +3514,11 @@ class MainActivity : AppCompatActivity() {
                     val p1 = PlainEditText(this@MainActivity).apply { hint = "New password (at least eight characters)"; setSingleLine(); inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD }
                     val p2 = PlainEditText(this@MainActivity).apply { hint = "Again"; setSingleLine(); inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD }
                     form.addView(p0); form.addView(p1); form.addView(p2)
-                    MaterialAlertDialogBuilder(this@MainActivity).setTitle("Change password").setView(ScrollView(this@MainActivity).apply { addView(form) })
+                    UnisonDialogBuilder(this@MainActivity).setTitle("Change password").setView(ScrollView(this@MainActivity).apply { addView(form) })
                         .setPositiveButton("Change") { _, _ ->
                             if (p0.text.isEmpty()) { alert("Your current password is needed too."); return@setPositiveButton }
                             if (p1.text.toString() != p2.text.toString()) { alert("The two new entries differ."); return@setPositiveButton }
-                            kotlin.concurrent.thread { val r = runCatching { Server.client(state)!!.changePassword(p0.text.toString(), p1.text.toString()) }; runOnUiThread { r.onSuccess { note("Password changed") }.onFailure { val m = it.message.orEmpty(); alert(if ("answered 403" in m) "The current password is wrong. Nothing was changed." else "Couldn't change it: ${m.substringAfter(": ", m)}") } } }
+                            kotlin.concurrent.thread { val r = runCatching { Server.client(state)!!.changePassword(p0.text.toString(), p1.text.toString()) }; runOnUiThread { r.onSuccess { note("Password changed") }.onFailure { val m = it.message.orEmpty(); alert(if ((it as? ServerRefusal)?.status == 403) "The current password is wrong. Nothing was changed." else "Couldn't change it: ${m.substringAfter(": ", m)}") } } }
                         }.setNegativeButton("Cancel", null).show().aboveKeyboard()
                 }
                 settingsRow(this, "swap", "Sign in as someone else", host) { signInScreen() }
@@ -3515,7 +3540,7 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER; setTextColor(ui.error); setPadding(dp(16), dp(16), dp(16), dp(16)); minHeight = dp(52)
                 background = selectable(); isClickable = true; contentDescription = "Sign out of $host"
                 setOnClickListener {
-                    MaterialAlertDialogBuilder(this@MainActivity).setTitle("Sign out of $host?")
+                    UnisonDialogBuilder(this@MainActivity).setTitle("Sign out of $host?")
                         .setMessage("This phone stops syncing your shelf and places until you sign in again.")
                         .setPositiveButton("Sign out") { _, _ ->
                             val client = Server.client(state); val mine = state.serverToken.take(8)
@@ -3557,7 +3582,7 @@ class MainActivity : AppCompatActivity() {
         words.addView(ui.text(title, 16f))
         val line = ui.dotted(value ?: "", 13f).apply { setTextColor(ui.muted); visibility = if (value == null) View.GONE else View.VISIBLE }
         words.addView(line)
-        r.addView(words, LinearLayout.LayoutParams(0, -2, 1f))
+        r.addView(words, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(12) })
         r.addView(android.widget.ImageView(this).apply { setImageDrawable(BookishIcon("chevron", ui.muted)) }, LinearLayout.LayoutParams(dp(18), dp(18)))
         r.contentDescription = if (value == null) title else "$title, $value"
         r.setOnClickListener { action() }
@@ -3662,7 +3687,7 @@ class MainActivity : AppCompatActivity() {
                     syncLine?.text = syncSummary(b)
                     refreshReadingChrome(b)
                     if (reader != null && readingBook == b.id && !(PlaybackService.playingBook() == b.id && PlaybackService.playing())) readMs += 1000
-                    if (SystemClock.elapsedRealtime() - lastSessionFlush > 60_000) { lastSessionFlush = SystemClock.elapsedRealtime(); kotlin.concurrent.thread { Server.settle(this@MainActivity); if (state.syncPending(b.id)) runCatching { Server.refreshSync(this@MainActivity, b.id) } } }
+                    if (SystemClock.elapsedRealtime() - lastSessionFlush > 60_000) { lastSessionFlush = SystemClock.elapsedRealtime(); kotlin.concurrent.thread { settleNow(); if (state.syncPending(b.id)) runCatching { Server.refreshSync(this@MainActivity, b.id) } } }
                     if (state.serverWork(b.id) != null && SystemClock.elapsedRealtime() - lastServerPush > 20_000) {
                         lastServerPush = SystemClock.elapsedRealtime()
                         kotlin.concurrent.thread { Server.push(this@MainActivity, b.id) }
@@ -3824,7 +3849,7 @@ class MainActivity : AppCompatActivity() {
     /** Removes a book from this device after a confirmation; a server book stays on the server and on your shelf there. */
     private fun removeFromDevice(b: Book, then: () -> Unit) {
         val server = state.serverWork(b.id) != null
-        MaterialAlertDialogBuilder(this)
+        UnisonDialogBuilder(this)
             .setTitle("Remove ${b.title} from this device?")
             .setMessage(if (server) "Its files here go. It stays on your server and on your shelf there, and can be brought back in a tap." else "This book was imported on this device. Its files and sync here go for good.")
             .setPositiveButton("Remove") { _, _ ->
@@ -3844,7 +3869,7 @@ class MainActivity : AppCompatActivity() {
         pageHeader(body, "ON THIS DEVICE") { settings() }
         detailStatus = label("", 13f).also { it.setTextColor(ui.muted); it.visibility = View.GONE; body.addView(it) }
         val books = db.books().map { it to Server.sizeOnDevice(this, it.id) }.sortedByDescending { it.second }
-        body.addView(ui.text("${books.size} ${if (books.size == 1) "book" else "books"} · ${sizeText(books.sumOf { it.second })}", 15f))
+        body.addView(ui.dotted("${books.size} ${if (books.size == 1) "book" else "books"} · ${sizeText(books.sumOf { it.second })}", 15f).apply { maxLines = 3 })
         ui.space(body, 6)
         body.addView(ui.text("Server books stream unless their audio is downloaded; downloaded audio plays without a connection. Removing a server book here leaves it on your server.", 13f).apply { setTextColor(ui.muted); setLineSpacing(dp(3).toFloat(), 1f) })
         for ((b, size) in books) {
@@ -3918,7 +3943,7 @@ class MainActivity : AppCompatActivity() {
             val name = PlainEditText(this).apply { hint = "Name"; setSingleLine() }
             val password = PlainEditText(this).apply { hint = "Password (at least eight characters)"; setSingleLine(); inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD }
             form.addView(name); form.addView(password)
-            MaterialAlertDialogBuilder(this).setTitle("Add a family member").setView(ScrollView(this).apply { addView(form) })
+            UnisonDialogBuilder(this).setTitle("Add a family member").setView(ScrollView(this).apply { addView(form) })
                 .setPositiveButton("Add") { _, _ ->
                     val who = name.text.toString().trim(); val secret = password.text.toString()
                     kotlin.concurrent.thread {
@@ -3947,7 +3972,7 @@ class MainActivity : AppCompatActivity() {
                     if (!u.name.equals(state.serverUser, true)) buttons.addView(ui.button("Set password", false) {
                         val secret = PlainEditText(this).apply { hint = "New password (at least eight characters)"; setSingleLine(); inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD }
                         val box = ui.column().apply { setPadding(dp(24), dp(8), dp(24), 0); addView(secret) }
-                        MaterialAlertDialogBuilder(this).setTitle("New password for ${u.name}").setMessage("This signs ${u.name} out on every device. They sign in again with the new password.").setView(box)
+                        UnisonDialogBuilder(this).setTitle("New password for ${u.name}").setMessage("This signs ${u.name} out on every device. They sign in again with the new password.").setView(box)
                             .setPositiveButton("Set") { _, _ ->
                                 val typed = secret.text.toString()
                                 if (typed.length < 8) note("Eight characters at least")
@@ -3955,7 +3980,7 @@ class MainActivity : AppCompatActivity() {
                             }.setNegativeButton("Cancel", null).show().aboveKeyboard()
                     }.apply { textSize = 13f; minHeight = dp(40); contentDescription = "Set password for ${u.name}" })
                     if (u.id != 1L && !u.name.equals(state.serverUser, true)) buttons.addView(ui.button("Remove", false) {
-                        MaterialAlertDialogBuilder(this).setTitle("Remove ${u.name}?").setMessage("Their shelf, positions and finished list on the server go with them.")
+                        UnisonDialogBuilder(this).setTitle("Remove ${u.name}?").setMessage("Their shelf, positions and finished list on the server go with them.")
                             .setPositiveButton("Remove") { _, _ -> kotlin.concurrent.thread { runCatching { Server.client(state)!!.deleteUser(u.id) }; runOnUiThread { usersScreen() } } }
                             .setNegativeButton("Cancel", null).show()
                     }.apply { textSize = 13f; minHeight = dp(40) })
@@ -3982,9 +4007,6 @@ class MainActivity : AppCompatActivity() {
     // ---- lists: Want to read, collections made by hand, and the household's wanted list (all kept on the server)
 
     /** The person's lists as the server last gave them; null until asked for. */
-    /** Layout audit only: a book's page draws "✓ Want to read" whatever the server's list says (the label that changes after the page is drawn). */
-    internal var auditWanted = false
-    internal var auditWantRefresh: (() -> Unit)? = null
     private var serverLists: List<ServerClient.ListInfo>? = null
 
     /** Runs a server call off the main thread and hands its result to the screen; a failure is said in a line, never thrown. */
@@ -3993,7 +4015,16 @@ class MainActivity : AppCompatActivity() {
         kotlin.concurrent.thread {
             val r = runCatching { call(client) }
             // Answered after this activity was destroyed (a theme change redrew the screen): the new one asks for itself.
-            runOnUiThread { if (gone()) return@runOnUiThread; r.onSuccess(then).onFailure { e -> val m = e.message.orEmpty(); if (!quiet) note(when { m.startsWith("Server answered 404") || e is org.json.JSONException -> "Your server needs an update for this"; m.startsWith("Server answered") && ": " in m -> m.substringAfter(": "); else -> "Could not reach your server" }); failed() } }
+            runOnUiThread { if (gone()) return@runOnUiThread; r.onSuccess(then).onFailure { e ->
+                if (!quiet) note(when {
+                    // A route this server does not have (its own errors carry a message) or a field an older server does not send: it needs an update.
+                    e is ServerRefusal && e.status == 404 && !e.ownJson -> "Your server needs an update for this"
+                    e is org.json.JSONException && e.message.orEmpty().startsWith("No value for") -> { android.util.Log.w("Unison", "The server's answer lacks a field", e); "Your server needs an update for this" }
+                    e is org.json.JSONException -> { android.util.Log.e("Unison", "The server's answer could not be read", e); "The answer from your server could not be read" }
+                    e is ServerRefusal && e.detail.isNotBlank() -> e.detail
+                    else -> "Could not reach your server"
+                })
+                failed() } }
         }
     }
 
@@ -4002,7 +4033,7 @@ class MainActivity : AppCompatActivity() {
             setText(initial); this.hint = hint; setSingleLine(); filters = arrayOf(android.text.InputFilter.LengthFilter(60))
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES; setSelection(text.length)
         }
-        MaterialAlertDialogBuilder(this).setTitle(title).setView(ScrollView(this).apply { addView(ui.column().apply { setPadding(dp(24), dp(8), dp(24), 0); addView(input) }) })
+        UnisonDialogBuilder(this).setTitle(title).setView(ScrollView(this).apply { addView(ui.column().apply { setPadding(dp(24), dp(8), dp(24), 0); addView(input) }) })
             .setPositiveButton(ok) { _, _ -> input.text.toString().trim().takeIf { it.isNotBlank() }?.let(then) }.setNegativeButton("Cancel", null).show().aboveKeyboard()
     }
 
@@ -4061,19 +4092,19 @@ class MainActivity : AppCompatActivity() {
             val grid = bookColumns(list)
             for (e in entries) entryRow(grid, e)
             ui.space(list, 16)
-            val actions = ui.row()
-            fun small(text: String, action: () -> Unit) = actions.addView(ui.button(text, false, action).apply { textSize = 12f; minHeight = dp(36); insetTop = 0; insetBottom = 0 }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+            val actions = ui.buttonRow(equal = false)
+            fun small(text: String, action: () -> Unit) = actions.addView(ui.button(text, false, action).apply { textSize = 12f; minHeight = dp(36); insetTop = 0; insetBottom = 0 })
             if (entries.isNotEmpty()) small("Take a book off") {
                 choose(entries.map { it.title }) { i -> val w = entries[i].work!!; onServer({ it.collect(key, w.id, false) }) { serverLists = serverLists?.map { l -> if (l.key == key) l.without(w.id) else l }; note("${w.title} is off ${c.name}"); render() } }
             }
             if (c.kind == "list") {
                 small("Rename") { askText("Rename this collection", "Its name", c.name, "Rename") { name -> onServer({ it.renameCollection(key, name) }) { r -> serverLists = serverLists?.map { l -> if (l.key == key) r else l }?.sortedWith(compareBy<ServerClient.ListInfo> { it.kind != "want" }.thenBy { it.name.lowercase() }); render() } } }
                 small("Remove collection") {
-                    MaterialAlertDialogBuilder(this).setMessage("Remove “${c.name}”? The collection goes; its books stay in the library.")
+                    UnisonDialogBuilder(this).setMessage("Remove “${c.name}”? The collection goes; its books stay in the library.")
                         .setPositiveButton("Remove") { _, _ -> onServer({ it.deleteCollection(key) }) { serverLists = serverLists?.filter { it.key != key }; journalScreen() } }.setNegativeButton("Cancel", null).show()
                 }
             }
-            list.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(actions) })
+            list.addView(actions)
         }
         render()
         withServerData { onServer({ it.collections() }) { serverLists = it; if (list.isAttachedToWindow) render() } }
@@ -4216,7 +4247,7 @@ class MainActivity : AppCompatActivity() {
                 list.addView(row)
             }
             ui.space(list, 18)
-            list.addView(ui.text("Not there? Ask by title  ›", 14f).apply { setTextColor(ui.olive); minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true; contentDescription = "Ask by title"; setOnClickListener { askByTitle(words.text.toString().trim()) } })
+            list.addView(ui.text("Not there? Ask by title  ›", 14f).apply { setTextColor(ui.accent); minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true; contentDescription = "Ask by title"; setOnClickListener { askByTitle(words.text.toString().trim()) } })
         }
         fun search() {
             val typed = words.text.toString().trim()
@@ -4254,7 +4285,7 @@ class MainActivity : AppCompatActivity() {
         if (f.series.isNotEmpty()) { ui.space(info, 6); info.addView(ui.dotted(f.series.joinToString("  ·  ") { it.label }, 14f).apply { gravity = Gravity.CENTER; setTextColor(ui.muted) }) }
         val facts = listOfNotNull(f.year.ifBlank { null }, f.publisher.ifBlank { null }, "from ${f.source}")
         ui.space(info, 10); info.addView(ui.dotted(facts.joinToString("  ·  "), 13f).apply { gravity = Gravity.CENTER; setTextColor(ui.muted) })
-        ui.space(info, 10); info.addView(ui.text(foundLine(f) ?: "Not on your server", 14f).apply { gravity = Gravity.CENTER; setTextColor(if (f.work != null) ui.liveText else ui.muted); contentDescription = "What your server has: " + (foundLine(f) ?: "nothing") })
+        ui.space(info, 10); info.addView(ui.dotted(foundLine(f) ?: "Not on your server", 14f).apply { maxLines = 3; gravity = Gravity.CENTER; setTextColor(if (f.work != null) ui.liveText else ui.muted); contentDescription = "What your server has: " + (foundLine(f) ?: "nothing") })
         ui.space(info, 20)
         // What to ask for: both by default; when the library has one form already, the other.
         val kinds = listOf("both" to "Ebook and audiobook", "ebook" to "Ebook", "audiobook" to "Audiobook")
@@ -4301,7 +4332,7 @@ class MainActivity : AppCompatActivity() {
         pick.setOnClickListener { choose(kinds.map { it.second }) { i -> kind = kinds[i].first; pick.text = kinds[i].second } }
         val box = ui.column().apply { setPadding(dp(24), dp(8), dp(24), 0) }
         box.addView(t); ui.space(box, 8); box.addView(a); ui.space(box, 8); box.addView(pick, LinearLayout.LayoutParams(-2, -2))
-        MaterialAlertDialogBuilder(this).setTitle("Ask for a book").setView(ScrollView(this).apply { addView(box) })
+        UnisonDialogBuilder(this).setTitle("Ask for a book").setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Ask") { _, _ ->
                 val name = t.text.toString().trim()
                 if (name.isBlank()) note("A title, please")
@@ -4340,3 +4371,28 @@ class MainActivity : AppCompatActivity() {
 
 /** Server books looked at in this run of the app, so Back can return to one whose page came from a single request. */
 private val worksSeen = HashMap<String, ServerClient.Work>()
+
+/**
+ * A scroller whose content never ends with a line cut at the top. When the content is taller than the scroller, room is added under
+ * it so that the end of the scroll falls inside a gap (a [ShrinkingGap] between two lines) instead of through a line of text. The room
+ * is at most the height of the line that would have been cut. Nothing is added when the content fits.
+ */
+class EndSnapScroll(context: android.content.Context) : ScrollView(context) {
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        super.onLayout(changed, l, t, r, b)
+        val column = getChildAt(0) as? ViewGroup ?: return
+        val base = column.height - column.paddingBottom
+        val over = base - height
+        var pad = 0
+        if (over > 0) {
+            for (i in 0 until column.childCount) {
+                val c = column.getChildAt(i)
+                if (c.visibility == View.GONE) continue
+                val inGap = c is ShrinkingGap
+                if (inGap && over in c.top..c.bottom) { pad = 0; break }
+                if (c.top >= over) { pad = c.top - over; break }
+            }
+        }
+        if (pad != column.paddingBottom) column.post { column.setPadding(column.paddingLeft, column.paddingTop, column.paddingRight, pad) }
+    }
+}

@@ -33,6 +33,7 @@ dependencies {
     implementation("com.twelvemonkeys.imageio:imageio-webp:3.15.3")
     implementation("ch.qos.logback:logback-classic:1.5.18")
     testImplementation(kotlin("test-junit"))
+    testImplementation("io.ktor:ktor-server-test-host:$ktor")
 }
 
 application {

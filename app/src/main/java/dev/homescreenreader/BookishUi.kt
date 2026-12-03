@@ -29,6 +29,7 @@ class BookishUi(val context: Context) {
     val surface = c("#F3EDDE", "#0F2D40")
     val surfaceHigh = c("#EAE2CF", "#173B4D")
     val line = c("#E6DECB", "#1E4056")
+    val edge = c("#CFC3A6", "#1E4056")
     val ink = c("#1E2B33", "#F3EEDF")
     val heading = c("#062F47", "#F3EEDF")
     val muted = c("#5F6E78", "#A6B4BE")
@@ -41,9 +42,6 @@ class BookishUi(val context: Context) {
     val highlight = c("#B3E3E0", "#125657")
     val warn = Color.parseColor("#E0A83A")
     val error = c("#B4412B", "#F0A090")
-    /** The old names, kept so every call site reads the same colour: the accent and its text. */
-    val olive get() = accent
-    val onOlive get() = onAccent
     val serif: Typeface = Typeface.createFromAsset(context.assets, "fonts/Literata-Regular.ttf")
     fun dp(n: Int) = (n * context.resources.displayMetrics.density).toInt()
     fun shape(color: Int, radius: Int = 16) = GradientDrawable().apply {
@@ -59,6 +57,10 @@ class BookishUi(val context: Context) {
     fun sideBySide(threshold: Int, firstWidth: Int = 0, gap: Int = 24, centerStacked: Boolean = false, centerSide: Boolean = false, stackGap: Int = 0) =
         SideBySideLayout(context, dp(threshold), dp(firstWidth), dp(gap), centerStacked, centerSide, dp(stackGap))
     fun row() = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+    /** A row that spans its page's width, for a page's top bar or a fold header (see [SpanRow]). */
+    fun topRow() = SpanRow(context).apply { gravity = Gravity.CENTER_VERTICAL }
+    /** A row never wider than `maxDp`, centred by its parent (see [CappedLinear]). */
+    fun cappedRow(maxDp: Int) = CappedLinear(context, dp(maxDp)).apply { gravity = Gravity.CENTER_VERTICAL }
     /** Buttons in a row that stacks when a label would not fit on one line (see [ButtonRow]). */
     fun buttonRow(equal: Boolean, minHeight: Int = 0, gap: Int = 8) = ButtonRow(context, dp(gap), equal, dp(minHeight))
     /** A label with its figures (see [LabelFiguresLayout]). */
@@ -74,7 +76,12 @@ class BookishUi(val context: Context) {
         typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         includeFontPadding = false
     }
-    fun caption(value: String) = text(value, 11f).apply { letterSpacing = .13f; setTextColor(muted) }
+    /** A small spaced label: one line, its size giving way before it would wrap or be cut (see [FitLineText]). */
+    fun caption(value: String) = FitLineText(context).apply {
+        text = value; textSize = 11f; setTextColor(muted)
+        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        includeFontPadding = false; letterSpacing = .13f
+    }
     fun space(parent: LinearLayout, height: Int) { parent.addView(View(context), LinearLayout.LayoutParams(1, dp(height))) }
     fun rule(parent: LinearLayout) { parent.addView(View(context).apply { setBackgroundColor(line) }, LinearLayout.LayoutParams(-1, dp(1))) }
     fun button(value: String, primary: Boolean = false, action: () -> Unit): MaterialButton =
@@ -83,20 +90,37 @@ class BookishUi(val context: Context) {
             minWidth = dp(48); minimumWidth = dp(48); minHeight = dp(48)  // a touch area of at least 48 dp each way; only a label narrower than that (the "All" tab) draws wider
             insetTop = dp(3); insetBottom = dp(3); cornerRadius = dp(14)
             setPadding(dp(16), 0, dp(16), 0)
-            backgroundTintList = ColorStateList.valueOf(if (primary) olive else surface)
-            setTextColor(if (primary) onOlive else ink)
+            backgroundTintList = ColorStateList.valueOf(if (primary) accent else surface)
+            if (!primary) edge(this, surface)
+            setTextColor(if (primary) onAccent else ink)
             setOnClickListener { action() }
             touchTarget()
         }
+    /**
+     * Tints a button `fill`. A button filled with `surface` gets the 1 dp `line` edge that cards have, so it does not blend into the card
+     * in the dark theme; any other fill gets an edge of its own colour, which shows nothing. Used where a button changes between
+     * selected and not (the tab rows and chips), so the edge follows the fill.
+     */
+    fun edge(b: MaterialButton, fill: Int) {
+        b.backgroundTintList = ColorStateList.valueOf(fill)
+        b.strokeWidth = dp(1)
+        b.strokeColor = ColorStateList.valueOf(if (fill == surface) edge else fill)
+    }
     /** The name shown on a cover with no picture: serif, centred, no word broken inside itself (the size steps down to 9 sp to fit the longest), cut by whole lines. `maxLines` 0 means as many as fit. */
     fun coverTitle(value: String, size: Float, padH: Int, padV: Int, maxLines: Int) = FitWordsText(context, size, maxLines).apply {
         text = value; setTextColor(heading); typeface = serif; includeFontPadding = false
         gravity = Gravity.CENTER; setPadding(dp(padH), dp(padV), dp(padH), dp(padV))
     }
 
+    /** The title or name under a cover or tile: serif, never broken inside a word (see [CaptionText]); `maxLines` as the caller had it. */
+    fun coverCaption(value: String, size: Float = 13f, maxLines: Int = 2) = CaptionText(context).apply {
+        text = value; textSize = size; setTextColor(heading); typeface = serif; includeFontPadding = false
+        this.maxLines = maxLines
+    }
+
     /** A thin progress bar, 3 dp tall when given `LinearLayout.LayoutParams(-1, dp(3))`. */
     fun progressBar(percent: Int) = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
-        max = 100; progress = percent.coerceIn(0, 100); progressTintList = ColorStateList.valueOf(olive); progressBackgroundTintList = ColorStateList.valueOf(line)
+        max = 100; progress = percent.coerceIn(0, 100); progressTintList = ColorStateList.valueOf(accent); progressBackgroundTintList = ColorStateList.valueOf(line)
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
@@ -189,7 +213,11 @@ class CoverSlot(private val ui: BookishUi, widthDp: Int, heightDp: Int, private 
     override fun setElevation(elevation: Float) { card.elevation = elevation }
     override fun getElevation() = card.elevation
     private fun cardHeight(height: Int) { (card.layoutParams as LayoutParams).height = height; card.requestLayout() }
-    fun showPlaceholder(label: View) { card.removeAllViews(); cardHeight(slotHeight); card.addView(label, LayoutParams(-1, -1)) }
+    /** A cover with no picture gets a 1 dp `edge` outline, so a cream tile does not vanish into a cream page. */
+    fun showPlaceholder(label: View) {
+        card.removeAllViews(); cardHeight(slotHeight); card.addView(label, LayoutParams(-1, -1))
+        card.foreground = GradientDrawable().apply { setColor(0); cornerRadius = ui.dp(5).toFloat(); setStroke(ui.dp(1), ui.edge) }
+    }
     fun showBitmap(bitmap: Bitmap) = show(ImageView(context).apply { setImageBitmap(bitmap) }, bitmap.width, bitmap.height)
     /** An image file; a file that cannot be read leaves what was shown. */
     fun showFile(file: java.io.File) {
@@ -199,7 +227,7 @@ class CoverSlot(private val ui: BookishUi, widthDp: Int, heightDp: Int, private 
     private fun show(image: ImageView, imageWidth: Int, imageHeight: Int) {
         image.scaleType = ImageView.ScaleType.FIT_CENTER
         val shape = (imageWidth.toFloat() / imageHeight.coerceAtLeast(1)).coerceIn(2f / 3f, 1f)
-        card.removeAllViews(); card.addView(image, LayoutParams(-1, -1))
+        card.removeAllViews(); card.foreground = null; card.addView(image, LayoutParams(-1, -1))
         cardHeight(minOf(slotHeight, (slotWidth / shape).toInt()))
     }
 }
@@ -301,6 +329,8 @@ class ColumnsLayout(context: Context, private val minCell: Int, private val gap:
         val inner = ((if (mode == MeasureSpec.UNSPECIFIED) minCell else MeasureSpec.getSize(widthSpec)) - paddingLeft - paddingRight).coerceAtLeast(0)
         columnCount = ((inner + gap) / (minCell + gap).coerceAtLeast(1)).coerceAtLeast(1)
         cell = ((inner - gap * (columnCount - 1)) / columnCount).coerceAtLeast(0)
+        // One column wider than 640 dp (just under the width that fits a second) stays 640 dp, at the start edge.
+        if (columnCount == 1 && minCell >= 200 * resources.displayMetrics.density) cell = minOf(cell, (640 * resources.displayMetrics.density).toInt())
         var total = paddingTop + paddingBottom
         var rowHeight = 0; var inRow = 0; var rows = 0
         for (i in 0 until childCount) {
@@ -336,7 +366,7 @@ class ColumnsLayout(context: Context, private val minCell: Int, private val gap:
 
 /**
  * Two children: beside each other when the width it is given is at least `threshold`, otherwise stacked, one above the other,
- * each laid out as in a vertical LinearLayout (so the stacked form is the page as it was before). Beside each other, the first
+ * each laid out as in a vertical LinearLayout (the stacked form is a plain vertical column). Beside each other, the first
  * child takes `firstWidth` (or its own width, or half of the room when it asks to fill), the second the rest, `gap` apart, both
  * top-aligned (or centred up and down with `centerSide`). `centerStacked` centres the first child across the width when stacked.
  * Any other number of visible children is always stacked, with `stackGap` between them. Margins are honoured; weights and gravity are not.
@@ -344,6 +374,8 @@ class ColumnsLayout(context: Context, private val minCell: Int, private val gap:
 class SideBySideLayout(context: Context, private val threshold: Int, private val firstWidth: Int = 0, private val gap: Int = 0,
                        private val centerStacked: Boolean = false, private val centerSide: Boolean = false, private val stackGap: Int = 0) : android.view.ViewGroup(context) {
     var beside = false; private set
+    /** A text field or a button in the block is never wider than this (560 dp), stacked or side by side. */
+    private val capPx = (FitColumn.NARROW_DP * context.resources.displayMetrics.density).toInt()
 
     private fun margins(c: View) = c.layoutParams as MarginLayoutParams
     private fun shown() = (0 until childCount).map { getChildAt(it) }.filter { it.visibility != GONE }
@@ -368,7 +400,9 @@ class SideBySideLayout(context: Context, private val threshold: Int, private val
             for ((i, c) in kids.withIndex()) {
                 val lp = margins(c)
                 if (i > 0) total += stackGap
-                c.measure(getChildMeasureSpec(widthSpec, paddingLeft + paddingRight + lp.leftMargin + lp.rightMargin, lp.width), heightFor(c, heightSpec, total))
+                val room = paddingLeft + paddingRight + lp.leftMargin + lp.rightMargin
+                val cappedWidth = if (MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED && MeasureSpec.getSize(widthSpec) - room > capPx) MeasureSpec.makeMeasureSpec(capPx + room, MeasureSpec.getMode(widthSpec)) else widthSpec
+                c.measure(getChildMeasureSpec(cappedWidth, room, lp.width), heightFor(c, heightSpec, total))
                 total += c.measuredHeight + lp.topMargin + lp.bottomMargin
                 widest = maxOf(widest, c.measuredWidth + lp.leftMargin + lp.rightMargin)
             }
@@ -386,7 +420,7 @@ class SideBySideLayout(context: Context, private val threshold: Int, private val
             else -> MeasureSpec.makeMeasureSpec((room / 2).coerceAtLeast(0), MeasureSpec.EXACTLY)
         }
         first.measure(specFirst, heightFor(first, heightSpec, paddingTop + paddingBottom))
-        second.measure(MeasureSpec.makeMeasureSpec((room - first.measuredWidth).coerceAtLeast(0), MeasureSpec.EXACTLY), heightFor(second, heightSpec, paddingTop + paddingBottom))
+        second.measure(MeasureSpec.makeMeasureSpec(minOf((room - first.measuredWidth).coerceAtLeast(0), capPx), MeasureSpec.EXACTLY), heightFor(second, heightSpec, paddingTop + paddingBottom))
         val tall = maxOf(first.measuredHeight + la.topMargin + la.bottomMargin, second.measuredHeight + lb.topMargin + lb.bottomMargin)
         setMeasuredDimension(size, resolveSize(tall + paddingTop + paddingBottom, heightSpec))
     }
@@ -421,50 +455,125 @@ class SideBySideLayout(context: Context, private val threshold: Int, private val
 
 /**
  * The Now listening page's two parts: the cover box (first child) and everything under the cover (second child).
- * Narrower than `threshold` they stack exactly as a vertical LinearLayout with the cover box weighted 1 did: the second part has
- * its own height and the cover box takes what is left of the height it is given (when that height is fixed), or its own height
- * (when it is not, as inside a scrolling page). From `threshold` wide they stand side by side: the cover box on the left, up to
+ * They stand side by side only when the width is at least `threshold` and wider than the room the page shows is tall (decided at
+ * every measure, so a rotation in place decides again); otherwise they stack. Stacked, they are one column in the middle, at most
+ * 560 dp wide: the second part has its own height and the cover box takes what is left of the room (from 96 dp, so when the rest
+ * does not leave that much the page scrolls), at most 340 dp of cover (364 with the box's own padding) in a column that wide,
+ * and a column that leaves room over stands in the middle up and down. Side by side the cover box stands on the left, up to
  * 40% of the width and at most `maxCover`, as tall as the room the page shows (so the cover is never cut), and the second part on
- * the right, centred up and down when it fits and scrolling on its own (it should be a ScrollView) when it does not. The room is
- * the height it is given, or, inside a scrolling page that offers none, the page's own height less [above] (the view over it in the
- * page): a scrolling page passes its height down in the size of its unspecified measure spec. With no room known the pair is as
- * tall as the second part, so the page scrolls instead.
+ * the right, centred up and down when it fits. When it does not, the gaps of the second part ([gapScale], read by its
+ * [ShrinkingGap]s) give way until [keep] (the transport row) is whole above the bottom, and what is left scrolls on its own (it
+ * should be a ScrollView). The room is the height it is given, or, inside a scrolling page that offers none, the page's own height
+ * less [above] (the view over it in the page): a scrolling page passes its height down in the size of its unspecified measure
+ * spec. With no room known the pair is as tall as the second part, so the page scrolls instead.
  */
 class ListeningStage(context: Context, private val threshold: Int, private val gap: Int, private val maxCover: Int) : android.view.ViewGroup(context) {
     var beside = false; private set
     var above: View? = null
+    /** A view in the second part that must be whole on the first screen when the stage is beside (the transport row). */
+    var keep: View? = null
+    /** A line of the second part that goes when even the tightest gaps do not leave [keep] whole (the book's own times). */
+    var optional: View? = null
+    /** 1 for the gaps as they are drawn, down to 0 when the second part has to give way so that [keep] is whole. */
+    var gapScale = 1f; private set
+    private var stackTop = 0
     private val minRoom = (150 * context.resources.displayMetrics.density).toInt()
     override fun generateDefaultLayoutParams() = MarginLayoutParams(MarginLayoutParams.MATCH_PARENT, MarginLayoutParams.WRAP_CONTENT)
     override fun generateLayoutParams(attrs: android.util.AttributeSet?) = MarginLayoutParams(context, attrs)
     override fun generateLayoutParams(p: LayoutParams): LayoutParams = if (p is MarginLayoutParams) MarginLayoutParams(p) else MarginLayoutParams(p)
     override fun checkLayoutParams(p: LayoutParams?) = p is MarginLayoutParams
 
+    private fun aboveHeight() = above?.let { a -> (a.layoutParams as? MarginLayoutParams)?.let { a.measuredHeight + it.topMargin + it.bottomMargin } ?: a.measuredHeight } ?: 0
+
+    /** The room the page shows for the stage (px): its own height when given, the page's less [above] when the page only passes its height down; 0 when unknown. */
+    private fun roomOf(heightMode: Int, heightSize: Int) = when (heightMode) {
+        MeasureSpec.UNSPECIFIED -> if (heightSize > 0) (heightSize - aboveHeight()).coerceAtLeast(1) else 0
+        else -> heightSize
+    }
+
+    /** Whether the parts stand side by side in a width of `width` px (page padding left out) and a page that passes down `pageHeight` px. */
+    fun besideFor(width: Int, pageHeight: Int): Boolean {
+        val room = if (pageHeight > 0) (pageHeight - aboveHeight()).coerceAtLeast(1) else 0
+        return width >= threshold && (room <= 0 || width > room)
+    }
+
+    /** The factor a [ShrinkingGap] of the second part is drawn at. */
+    fun gapFactor() = (if (beside) .25f else 1f) * gapScale
+
+    private fun infoColumn(info: View) = ((info as? ViewGroup)?.getChildAt(0) as? ViewGroup)
+
+    /** Everything in the second part is measured again: a gap's size changed. */
+    private fun dirty(info: View) {
+        info.forceLayout()
+        infoColumn(info)?.let { c -> c.forceLayout(); for (i in 0 until c.childCount) if (c.getChildAt(i) is ShrinkingGap) c.getChildAt(i).forceLayout() }
+    }
+
+    /** The bottom of [keep] in the second part as measured (px), 0 when there is none. */
+    private fun keepBottom(info: View): Int {
+        val column = infoColumn(info) ?: return 0; val k = keep ?: return 0
+        var y = column.paddingTop
+        for (i in 0 until column.childCount) {
+            val c = column.getChildAt(i)
+            if (c.visibility == GONE) continue
+            val lp = c.layoutParams as? MarginLayoutParams
+            y += (lp?.topMargin ?: 0) + c.measuredHeight + (lp?.bottomMargin ?: 0)
+            if (c === k) return y
+        }
+        return 0
+    }
+
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
         val size = MeasureSpec.getSize(widthSpec); val heightMode = MeasureSpec.getMode(heightSpec); val heightSize = MeasureSpec.getSize(heightSpec)
         if (childCount < 2) { setMeasuredDimension(size, resolveSize(paddingTop + paddingBottom, heightSpec)); return }
         val cover = getChildAt(0); val info = getChildAt(1)
         val inner = (size - paddingLeft - paddingRight).coerceAtLeast(0)
-        beside = MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED && size >= threshold
+        val room = roomOf(heightMode, heightSize)
+        beside = MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED && size >= threshold && (room <= 0 || inner > room)
         val unbounded = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        stackTop = 0
         if (beside) {
             val coverWidth = minOf((inner * 0.4f).toInt(), maxCover)
-            val roomHeight = when (heightMode) {
-                MeasureSpec.UNSPECIFIED -> if (heightSize > 0) heightSize - (above?.let { a -> (a.layoutParams as? MarginLayoutParams)?.let { a.measuredHeight + it.topMargin + it.bottomMargin } ?: a.measuredHeight } ?: 0) else 0
-                else -> heightSize
-            }
-            val room = if (roomHeight > 0) maxOf(roomHeight, minRoom) else 0
+            val shown = if (room > 0) maxOf(room, minRoom) else 0
             val width = MeasureSpec.makeMeasureSpec((inner - gap - coverWidth).coerceAtLeast(0), MeasureSpec.EXACTLY)
-            if (room > 0) info.measure(width, MeasureSpec.makeMeasureSpec((room - paddingTop - paddingBottom).coerceAtLeast(0), MeasureSpec.AT_MOST))
-            else info.measure(width, unbounded)
-            val total = if (room > 0) room else info.measuredHeight + paddingTop + paddingBottom
+            val spec = if (shown > 0) MeasureSpec.makeMeasureSpec((shown - paddingTop - paddingBottom).coerceAtLeast(0), MeasureSpec.AT_MOST) else unbounded
+            val avail = shown - paddingTop - paddingBottom
+            fun measureInfo(scale: Float) { gapScale = scale; dirty(info); info.measure(width, spec) }
+            fun fits() = keepBottom(info) <= avail
+            optional?.let { if (it.visibility == GONE) it.visibility = VISIBLE }
+            measureInfo(1f)
+            if (shown > 0 && keep != null && !fits()) {
+                // The gaps give way (all together) until the transport row is whole; what is under it scrolls. When even no gap is
+                // enough, the optional line goes too, and the gaps are given back as far as the room allows.
+                measureInfo(0f)
+                val line = optional
+                if (!fits() && line != null) { line.visibility = GONE; measureInfo(0f) }
+                if (fits()) {
+                    var lo = 0f; var hi = 1f
+                    repeat(8) { val mid = (lo + hi) / 2; measureInfo(mid); if (fits()) lo = mid else hi = mid }
+                    measureInfo(lo)
+                }
+            }
+            val total = if (shown > 0) shown else info.measuredHeight + paddingTop + paddingBottom
             cover.measure(MeasureSpec.makeMeasureSpec(coverWidth, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec((total - paddingTop - paddingBottom).coerceAtLeast(0), MeasureSpec.EXACTLY))
             setMeasuredDimension(size, total)
         } else {
-            val exactWidth = MeasureSpec.makeMeasureSpec(inner, MeasureSpec.EXACTLY)
+            // Stacked, the parts are never wider than 560 dp, and stand in the middle.
+            val column = minOf(inner, (FitColumn.NARROW_DP * resources.displayMetrics.density).toInt())
+            val exactWidth = MeasureSpec.makeMeasureSpec(column, MeasureSpec.EXACTLY)
+            val density = resources.displayMetrics.density
+            optional?.let { if (it.visibility == GONE) it.visibility = VISIBLE }
+            gapScale = 1f; dirty(info)
             info.measure(exactWidth, unbounded)
-            if (heightMode == MeasureSpec.EXACTLY) {
-                cover.measure(exactWidth, MeasureSpec.makeMeasureSpec((heightSize - paddingTop - paddingBottom - info.measuredHeight).coerceAtLeast(0), MeasureSpec.EXACTLY))
-                setMeasuredDimension(size, heightSize)
+            // The cover takes what is left of the room, from 96 dp of cover (the box adds 24 dp of padding); a column as wide as a
+            // tablet's shows at most 340 dp of it, and stands in the middle up and down when it leaves room over.
+            val floor = (120 * density).toInt()
+            val ceiling = if (column >= (500 * density).toInt()) (364 * density).toInt() else Int.MAX_VALUE
+            if (room > 0) {
+                val coverHeight = (room - paddingTop - paddingBottom - info.measuredHeight).coerceIn(floor, ceiling)
+                cover.measure(exactWidth, MeasureSpec.makeMeasureSpec(coverHeight, MeasureSpec.EXACTLY))
+                val total = coverHeight + info.measuredHeight + paddingTop + paddingBottom
+                if (heightMode == MeasureSpec.EXACTLY) { stackTop = ((heightSize - total) / 2).coerceAtLeast(0); setMeasuredDimension(size, maxOf(heightSize, total)) }
+                else setMeasuredDimension(size, total)
             } else {
                 cover.measure(exactWidth, unbounded)
                 setMeasuredDimension(size, cover.measuredHeight + info.measuredHeight + paddingTop + paddingBottom)
@@ -475,14 +584,15 @@ class ListeningStage(context: Context, private val threshold: Int, private val g
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         if (childCount < 2) return
         val cover = getChildAt(0); val info = getChildAt(1)
-        cover.layout(paddingLeft, paddingTop, paddingLeft + cover.measuredWidth, paddingTop + cover.measuredHeight)
+        val centre = if (beside) 0 else ((r - l) - paddingLeft - paddingRight - cover.measuredWidth) / 2
+        cover.layout(paddingLeft + centre, paddingTop + stackTop, paddingLeft + centre + cover.measuredWidth, paddingTop + stackTop + cover.measuredHeight)
         if (beside) {
             val left = paddingLeft + cover.measuredWidth + gap
             val top = paddingTop + ((b - t - paddingTop - paddingBottom - info.measuredHeight) / 2).coerceAtLeast(0)
             info.layout(left, top, left + info.measuredWidth, top + info.measuredHeight)
         } else {
-            val top = paddingTop + cover.measuredHeight
-            info.layout(paddingLeft, top, paddingLeft + info.measuredWidth, top + info.measuredHeight)
+            val top = paddingTop + stackTop + cover.measuredHeight
+            info.layout(paddingLeft + centre, top, paddingLeft + centre + info.measuredWidth, top + info.measuredHeight)
         }
     }
 }
@@ -526,6 +636,9 @@ class NamesLine(context: Context, private val author: TextView, private val narr
  */
 @android.annotation.SuppressLint("AppCompatCustomView")
 class DottedText(context: Context) : TextView(context) {
+    /** Set for a line in a fixed place: at its own size on up to `maxLines` lines broken at the dots; only when that does not fit does its size give way, as little as needed, to 10 dp of rendered text. */
+    var shrinks = false
+    private var nominal = -1f
     private var source: String? = null
     private var inside = false
     private var parts: List<String> = emptyList()
@@ -538,19 +651,47 @@ class DottedText(context: Context) : TextView(context) {
         parts = s.split("\u00B7").map { it.trim(' ', '\u00A0') }.filter { it.isNotEmpty() }
         glue = if (s.contains("  \u00B7  ")) "  \u00B7  " else " \u00B7 "
         super.setText(if (parts.size > 1) parts.joinToString(glue) else text, type)
+        // A line of fixed width whose new text takes as many lines as the old would be laid out again without a measure pass, and the breaks are made in the measure pass.
+        if (parts.size > 1) requestLayout()
     }
+    /** The text as lines of whole parts for `room` px at the paint's current size. */
+    private fun linesFor(room: Int, p: android.graphics.Paint): List<String> {
+        val lines = ArrayList<String>(); var line = ""
+        for (part in parts) {
+            val joined = if (line.isEmpty()) part else line + glue + part
+            if (line.isNotEmpty() && p.measureText(joined) > room) { lines += line; line = part } else line = joined
+        }
+        lines += line
+        return lines
+    }
+
+    /**
+     * The size (px) a shrinking line is drawn at: its own size when it fits on the most lines allowed (broken at the dots), else the
+     * largest size, in half dp steps, at which it does, else the floor.
+     */
+    private fun shrunk(room: Int): Float {
+        val density = resources.displayMetrics.density
+        val floor = minOf(10f * density, nominal)
+        val probe = android.text.TextPaint(paint)
+        val cap = if (maxLines in 1 until Int.MAX_VALUE) maxLines else Int.MAX_VALUE
+        fun fits(px: Float): Boolean { probe.textSize = px; val l = linesFor(room, probe); return l.size <= cap && l.all { probe.measureText(it) <= room } }
+        var size = nominal
+        while (size > floor && !fits(size)) size -= density * .5f
+        return maxOf(size, floor)
+    }
+
+    override fun setTextSize(unit: Int, size: Float) { super.setTextSize(unit, size); if (!inside) nominal = -1f }
+
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        if (nominal < 0) nominal = textSize
         if (parts.size > 1) {
             val room = if (MeasureSpec.getMode(widthSpec) == MeasureSpec.UNSPECIFIED) Int.MAX_VALUE else MeasureSpec.getSize(widthSpec) - compoundPaddingLeft - compoundPaddingRight
-            val one = parts.joinToString(glue)
-            val wanted = if (room <= 0 || paint.measureText(one) <= room) one else {
-                val lines = ArrayList<String>(); var line = ""
-                for (p in parts) {
-                    val joined = if (line.isEmpty()) p else line + glue + p
-                    if (line.isNotEmpty() && paint.measureText(joined) > room) { lines += line; line = p } else line = joined
-                }
-                lines += line; lines.joinToString("\n")
+            if (shrinks && room in 1 until Int.MAX_VALUE) {
+                val size = shrunk(room)
+                if (textSize != size) { inside = true; setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, size); inside = false }
             }
+            val one = parts.joinToString(glue)
+            val wanted = if (room <= 0 || paint.measureText(one) <= room) one else linesFor(room, paint).joinToString("\n")
             if (text.toString() != wanted) { inside = true; super.setText(wanted, BufferType.NORMAL); inside = false }
         }
         super.onMeasure(widthSpec, heightSpec)
@@ -624,9 +765,9 @@ class GivingWayRow(context: Context) : android.view.ViewGroup(context) {
     }
 }
 
-/** A vertical space that is `nominal` tall, or a quarter of it while `compact` says so (asked each time it is measured). */
-class ShrinkingGap(context: Context, private val nominal: Int, private val compact: () -> Boolean) : View(context) {
-    override fun onMeasure(widthSpec: Int, heightSpec: Int) = setMeasuredDimension(1, if (compact()) nominal / 4 else nominal)
+/** A vertical space that is `nominal` tall times the factor `factor` gives (asked each time it is measured). */
+class ShrinkingGap(context: Context, private val nominal: Int, private val factor: () -> Float) : View(context) {
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) = setMeasuredDimension(1, (nominal * factor()).toInt())
 }
 
 /**
@@ -724,6 +865,8 @@ class ButtonRow(context: Context, private val gap: Int, private val equal: Boole
     }
 }
 
+private val WORD_BREAK = Regex("(?<=-)|\\s+")
+
 /**
  * The name on a cover with no picture. It stands in for a picture, so its size is in dp and ignores the system font scale. The
  * side padding is at most a tenth of the width. The size starts at `startSp` (read as dp) and steps down by 1 dp to a floor of
@@ -733,6 +876,8 @@ class ButtonRow(context: Context, private val gap: Int, private val equal: Boole
 @android.annotation.SuppressLint("AppCompatCustomView")
 class FitWordsText(context: Context, private val startSp: Float, private val lineCap: Int) : TextView(context) {
     private var wantedPad = -1
+    /** Measures the title at trial sizes; kept so a measure pass allocates nothing. */
+    private val probe = android.text.TextPaint()
     init { hyphenationFrequency = android.text.Layout.HYPHENATION_FREQUENCY_NONE; breakStrategy = android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE; ellipsize = android.text.TextUtils.TruncateAt.END }
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
         if (wantedPad < 0) wantedPad = paddingLeft
@@ -740,9 +885,9 @@ class FitWordsText(context: Context, private val startSp: Float, private val lin
         val pad = minOf(wantedPad, width / 10)
         if (paddingLeft != pad || paddingRight != pad) setPadding(pad, paddingTop, pad, paddingBottom)
         val room = width - 2 * pad
-        val parts = text.toString().split(Regex("(?<=-)|\\s+")).filter { it.isNotEmpty() }
+        val parts = text.toString().split(WORD_BREAK).filter { it.isNotEmpty() }
         val density = resources.displayMetrics.density
-        val probe = android.text.TextPaint(paint)
+        probe.set(paint)
         fun fits(dp: Float): Boolean { probe.textSize = dp * density; return parts.all { probe.measureText(it) <= room } }
         var dp = startSp
         while (dp > 7f && !fits(dp)) dp -= 1f
@@ -758,29 +903,156 @@ class FitWordsText(context: Context, private val startSp: Float, private val lin
 }
 
 /**
+ * The top of a page with a grid under it: a block of details (first child) and a block of buttons (second child) that share the
+ * page's left and right edges with the grid. From `threshold` of width the details stand at the left and the buttons at the right
+ * edge, centred against the details, in a column of 280 to 480 dp (as wide as the longest label needs, from a third of the width);
+ * below it they stack, each as wide as the page (always under 680 dp then). The pair spans its page (see [FitColumn]).
+ */
+class HeadAndActions(context: Context, private val threshold: Int, private val gap: Int, private val stackGap: Int) : android.view.ViewGroup(context) {
+    private val density = context.resources.displayMetrics.density
+    private var beside = false
+    private fun exact(px: Int) = MeasureSpec.makeMeasureSpec(px.coerceAtLeast(0), MeasureSpec.EXACTLY)
+    private val loose = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        val head = getChildAt(0); val acts = getChildAt(1)
+        val mode = MeasureSpec.getMode(widthSpec); val size = MeasureSpec.getSize(widthSpec)
+        beside = mode != MeasureSpec.UNSPECIFIED && size >= threshold
+        if (!beside) {
+            val spec = if (mode == MeasureSpec.UNSPECIFIED) widthSpec else exact(size)
+            head.measure(spec, loose); acts.measure(spec, loose)
+            val between = if (acts.measuredHeight > 0) stackGap else 0
+            setMeasuredDimension(if (mode == MeasureSpec.UNSPECIFIED) maxOf(head.measuredWidth, acts.measuredWidth) else size, head.measuredHeight + between + acts.measuredHeight)
+            return
+        }
+        acts.measure(loose, loose)
+        val minHead = (300 * density).toInt(); val most = (480 * density).toInt(); val least = (280 * density).toInt()
+        val hi = minOf(most, size - gap - minHead)
+        val lo = minOf(least, hi)
+        // A button's height is fixed, so a label that wraps is clipped: the column is as wide as its longest label on one line needs,
+        // and when the room beside the details is too narrow for that the buttons go under the details instead.
+        val need = maxOf(acts.measuredWidth, longestLabel(acts))
+        if (need > hi) {
+            beside = false
+            head.measure(exact(size), loose); acts.measure(exact(minOf(size, (640 * density).toInt())), loose)
+            setMeasuredDimension(size, head.measuredHeight + (if (acts.measuredHeight > 0) stackGap else 0) + acts.measuredHeight)
+            return
+        }
+        val a = maxOf(need, size / 3).coerceIn(lo, hi)
+        acts.measure(exact(a), loose)
+        head.measure(exact(size - gap - a), loose)
+        setMeasuredDimension(size, maxOf(head.measuredHeight, acts.measuredHeight))
+    }
+
+    /** The width the widest label under `v` needs on one line, with its own padding. */
+    private fun longestLabel(v: View): Int = when (v) {
+        is android.widget.TextView -> Math.ceil(v.paint.measureText(v.text.toString()).toDouble()).toInt() + v.paddingLeft + v.paddingRight + 1
+        is android.view.ViewGroup -> (0 until v.childCount).maxOfOrNull { longestLabel(v.getChildAt(it)) } ?: 0
+        else -> 0
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        val head = getChildAt(0); val acts = getChildAt(1)
+        head.layout(0, 0, head.measuredWidth, head.measuredHeight)
+        if (beside) {
+            val top = (((b - t) - acts.measuredHeight) / 2).coerceAtLeast(0)
+            acts.layout(r - l - acts.measuredWidth, top, r - l, top + acts.measuredHeight)
+        } else {
+            val top = head.measuredHeight + if (acts.measuredHeight > 0) stackGap else 0
+            acts.layout(0, top, acts.measuredWidth, top + acts.measuredHeight)
+        }
+    }
+}
+
+/**
+ * The title under a cover. It wraps only between words (and after a hyphen), never inside one. When the longest word is wider
+ * than the room, the size steps down by half a dp at a time to a floor of 88% of the size it was given; a word that
+ * still does not fit is cut with an ellipsis at the end of its line, so the line count (`maxLines`) is what the caller set.
+ * Decided at every measure from the width it is given, not from the font scale.
+ */
+@android.annotation.SuppressLint("AppCompatCustomView")
+class CaptionText(context: Context) : TextView(context) {
+    private var nominal = -1f
+    private var inside = false
+    private var full: CharSequence = ""
+    private var shown: CharSequence = ""
+    private val probe = android.text.TextPaint()
+    init { hyphenationFrequency = android.text.Layout.HYPHENATION_FREQUENCY_NONE; breakStrategy = android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE; ellipsize = android.text.TextUtils.TruncateAt.END }
+    override fun setTextSize(unit: Int, size: Float) { super.setTextSize(unit, size); if (!inside) nominal = -1f }
+    override fun setText(text: CharSequence?, type: BufferType?) {
+        super.setText(text, type)
+        if (!inside) { full = text ?: ""; shown = full; if (described) { contentDescription = null; described = false } }
+    }
+    /** True while this view's content description is the whole caption, set because a word of it is shown cut. */
+    private var described = false
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        if (nominal < 0) nominal = textSize
+        if (MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED && full.isNotEmpty()) {
+            val density = resources.displayMetrics.density
+            val room = (MeasureSpec.getSize(widthSpec) - compoundPaddingLeft - compoundPaddingRight).coerceAtLeast(1)
+            val words = full.toString().split(WORD_BREAK).filter { it.isNotEmpty() }
+            probe.set(paint)
+            fun fits(px: Float): Boolean { probe.textSize = px; return words.all { probe.measureText(it) <= room } }
+            // Not below 88%: captions in one row of covers must not end up at visibly different sizes.
+            val floor = nominal * .88f
+            var size = nominal
+            while (size > floor && !fits(size)) size -= density * .5f
+            size = maxOf(size, floor)
+            probe.textSize = size
+            // Words still too wide are cut with an ellipsis, each at its own end.
+            var cut = full.toString()
+            for (w in words) if (probe.measureText(w) > room) cut = cut.replace(w, android.text.TextUtils.ellipsize(w, probe, room.toFloat(), android.text.TextUtils.TruncateAt.END).toString())
+            inside = true
+            if (textSize != size) setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, size)
+            if (cut != shown.toString()) { shown = cut; setText(cut) }
+            inside = false
+            // A caption shown with a word cut is still read out, and known to the layout audit, by its whole text.
+            if (cut != full.toString()) { if (!described) { contentDescription = full; described = true } }
+            else if (described) { contentDescription = null; described = false }
+        }
+        super.onMeasure(widthSpec, heightSpec)
+    }
+}
+
+/**
  * A touch area of at least 48 dp each way for a control drawn smaller, without changing how it looks. The parent gets a
  * [TouchDelegate] that hands a touch landing in the margin around the control (inside the parent) to it; the margin is worked out
  * at touch time, so it follows the control's size at any font scale. A touch that a sibling's own bounds take goes to the sibling
  * first, as the parent only sees touches no child took.
  */
 fun View.touchTarget(minDp: Int = 48) {
-    fun attach() {
-        val group = parent as? ViewGroup ?: return
+    touchTargetViews.add(this)
+    fun attach(): Boolean {
+        val group = parent as? ViewGroup ?: return false
         val existing = group.touchDelegate
         if (existing == null) group.touchDelegate = TouchTargets(group, minDp).also { it.add(this) }
         else if (existing is TouchTargets) existing.add(this)
+        return true
     }
-    if (parent != null) attach()
+    if (attach()) return
+    // Not in a parent yet: one listener, gone as soon as the view has been placed.
     addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-        override fun onViewAttachedToWindow(v: View) = attach()
+        override fun onViewAttachedToWindow(v: View) { if (attach()) v.removeOnAttachStateChangeListener(this) }
         override fun onViewDetachedFromWindow(v: View) {}
     })
 }
 
+/** Views that asked for a touch target, so one taken out of its group and put back (or into another) gets its area again. */
+private val touchTargetViews: MutableSet<View> = java.util.Collections.newSetFromMap(java.util.WeakHashMap())
+
+/** The group's one [TouchDelegate] for all its small controls; it forgets a control when the group removes it. */
 class TouchTargets(private val group: ViewGroup, private val minDp: Int) : TouchDelegate(Rect(), group) {
     private val views = ArrayList<View>()
     private var target: View? = null
     fun add(v: View) { if (v !in views) views.add(v) }
+
+    init {
+        // The group's one hierarchy listener (nothing else in the app sets one on these groups).
+        group.setOnHierarchyChangeListener(object : ViewGroup.OnHierarchyChangeListener {
+            override fun onChildViewAdded(parent: View?, child: View?) { if (child != null && child in touchTargetViews) add(child) }
+            override fun onChildViewRemoved(parent: View?, child: View?) { views.remove(child); if (target === child) target = null }
+        })
+    }
 
     private fun reach(v: View, x: Int, y: Int): Boolean {
         if (!v.isShown || !v.isEnabled || v.alpha == 0f || v.parent !== group) return false  // hidden here or in any ancestor, disabled or fully transparent: no touch through the enlarged area
@@ -923,13 +1195,260 @@ class ContinueFit(private val content: LinearLayout, private val tail: View, pri
     }
 }
 
-/** A column that gives its [ContinueFit] the chance to set the spacing in every measure pass. */
+/**
+ * A row that spans the page's width instead of taking a width class of its own: a page's top bar (the wordmark or the back
+ * arrow, the title, the icons), or a fold header over the grid it opens. Only [FitColumn] reads the difference.
+ */
+class SpanRow(context: Context) : LinearLayout(context)
+
+/** A frame that takes the whole page, edge to edge (the comic reader's stage): see [FitColumn]. */
+class FullFrame(context: Context) : FrameLayout(context)
+
+/** A row of cells for a grid that adds columns with width (the comic grids): the page takes the full width for it (see [FitColumn]). */
+class WideRow(context: Context) : LinearLayout(context)
+
+/**
+ * A linear layout that is never wider than `maxWidth` px: given more room it measures at `maxWidth` and its parent (a vertical
+ * LinearLayout with a centred `gravity` in the child's layout parameters, or a FrameLayout with one) places it in the middle.
+ * For controls drawn in a bar whose background spans the screen.
+ */
+class CappedLinear(context: Context, private val maxWidth: Int) : LinearLayout(context) {
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        val mode = MeasureSpec.getMode(widthSpec); val size = MeasureSpec.getSize(widthSpec)
+        super.onMeasure(if (mode != MeasureSpec.UNSPECIFIED && size > maxWidth) MeasureSpec.makeMeasureSpec(maxWidth, if (mode == MeasureSpec.EXACTLY) MeasureSpec.EXACTLY else MeasureSpec.AT_MOST) else widthSpec, heightSpec)
+    }
+}
+
+/**
+ * A row of equal cells, none wider than `maxCell`, as a group in the middle of the width it is given: the bottom bar's tabs.
+ * `labels` are the tabs' text views: they share one text size, the largest (down to `floorDp` of rendered text) at which every
+ * label is on one line in its cell, so one tab never has a smaller label than its neighbours.
+ */
+class TabRow(context: Context, private val maxCell: Int, private val labels: List<TextView>, private val floorDp: Float = 10f) : android.view.ViewGroup(context) {
+    /** Measures the labels at trial sizes; kept so a measure pass allocates nothing. */
+    private val probe = android.text.TextPaint()
+    private var nominal: List<Float>? = null
+    private fun kids() = (0 until childCount).map { getChildAt(it) }.filter { it.visibility != View.GONE }
+
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        val kids = kids()
+        val width = MeasureSpec.getSize(widthSpec)
+        if (kids.isEmpty()) { setMeasuredDimension(width, 0); return }
+        val inner = (width - paddingLeft - paddingRight).coerceAtLeast(0)
+        val cell = minOf(maxCell, inner / kids.size)
+        // One size for every label: the largest that fits them all (the floor when none does).
+        val density = resources.displayMetrics.density
+        val room = (cell - 4 * density).coerceAtLeast(1f)
+        val top = (nominal ?: labels.map { it.textSize }.also { nominal = it }).maxOrNull() ?: 0f
+        var size = top
+        fun fits(px: Float) = labels.all { l -> probe.set(l.paint); probe.textSize = px; probe.measureText(l.text.toString()) <= room }
+        val floor = minOf(floorDp * density, top)
+        while (size > floor && !fits(size)) size -= density * .5f
+        size = maxOf(size, floor)
+        for (l in labels) if (l.textSize != size) l.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, size)
+        var high = 0
+        val loose = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        for (k in kids) { k.measure(MeasureSpec.makeMeasureSpec(cell, MeasureSpec.EXACTLY), loose); high = maxOf(high, k.measuredHeight) }
+        for (k in kids) k.measure(MeasureSpec.makeMeasureSpec(cell, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(high, MeasureSpec.EXACTLY))
+        setMeasuredDimension(width, high + paddingTop + paddingBottom)
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        val kids = kids()
+        if (kids.isEmpty()) return
+        val total = kids.sumOf { it.measuredWidth }
+        var x = paddingLeft + ((r - l) - paddingLeft - paddingRight - total) / 2
+        for (k in kids) { k.layout(x, paddingTop, x + k.measuredWidth, paddingTop + k.measuredHeight); x += k.measuredWidth }
+    }
+}
+
+/**
+ * Views in a row, centred, each at its own size; the margins between them give way, all by the same share, when the row is
+ * too narrow (down to none), so the buttons keep their size: the transport row of the player.
+ */
+class SqueezeRow(context: Context) : android.view.ViewGroup(context) {
+    private var factor = 1f
+    private val padding = java.util.WeakHashMap<View, IntArray>()
+    private fun kids() = (0 until childCount).map { getChildAt(it) }.filter { it.visibility != View.GONE }
+    private fun margins(c: View) = c.layoutParams as MarginLayoutParams
+    override fun generateDefaultLayoutParams() = MarginLayoutParams(MarginLayoutParams.WRAP_CONTENT, MarginLayoutParams.WRAP_CONTENT)
+    override fun generateLayoutParams(attrs: android.util.AttributeSet?) = MarginLayoutParams(context, attrs)
+    override fun generateLayoutParams(p: LayoutParams): LayoutParams = if (p is MarginLayoutParams) MarginLayoutParams(p) else MarginLayoutParams(p)
+    override fun checkLayoutParams(p: LayoutParams?) = p is MarginLayoutParams
+
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        val kids = kids()
+        val width = MeasureSpec.getSize(widthSpec)
+        val inner = (width - paddingLeft - paddingRight).coerceAtLeast(0)
+        var widths = 0; var gaps = 0; var high = 0
+        fun measureAll() {
+            widths = 0; gaps = 0; high = 0
+            for (k in kids) {
+                val lp = margins(k)
+                k.measure(getChildMeasureSpec(MeasureSpec.makeMeasureSpec(inner, MeasureSpec.AT_MOST), 0, lp.width), getChildMeasureSpec(MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED), 0, lp.height))
+                widths += k.measuredWidth; gaps += lp.leftMargin + lp.rightMargin; high = maxOf(high, k.measuredHeight + lp.topMargin + lp.bottomMargin)
+            }
+        }
+        // Labelled buttons start at their own side padding.
+        val texts = kids.filter { it is TextView }
+        for (t in texts) padding[t]?.let { if (t.paddingLeft != it[0] || t.paddingRight != it[1]) t.setPadding(it[0], t.paddingTop, it[1], t.paddingBottom) } ?: run { padding[t] = intArrayOf(t.paddingLeft, t.paddingRight) }
+        measureAll()
+        // The gaps give way first. When even none is enough the labelled buttons give up side padding (never below 4 dp), the icon buttons stay as they are.
+        if (widths + 0 > inner && texts.isNotEmpty()) {
+            val room = (4 * resources.displayMetrics.density).toInt()
+            val share = ((widths - inner) + texts.size - 1) / texts.size
+            for (t in texts) {
+                val own = padding[t] ?: continue
+                val cut = minOf(share / 2 + 1, (own[0] - room).coerceAtLeast(0), (own[1] - room).coerceAtLeast(0))
+                t.setPadding(own[0] - cut, t.paddingTop, own[1] - cut, t.paddingBottom)
+            }
+            measureAll()
+        }
+        factor = if (gaps <= 0) 1f else ((inner - widths).toFloat() / gaps).coerceIn(0f, 1f)
+        setMeasuredDimension(width, high + paddingTop + paddingBottom)
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        val kids = kids()
+        if (kids.isEmpty()) return
+        val total = kids.sumOf { k -> val lp = margins(k); k.measuredWidth + ((lp.leftMargin + lp.rightMargin) * factor).toInt() }
+        var x = paddingLeft + ((r - l) - paddingLeft - paddingRight - total) / 2
+        val mid = paddingTop + ((b - t) - paddingTop - paddingBottom) / 2
+        for (k in kids) {
+            val lp = margins(k)
+            x += (lp.leftMargin * factor).toInt()
+            val top = mid - k.measuredHeight / 2
+            k.layout(x, top, x + k.measuredWidth, top + k.measuredHeight)
+            x += k.measuredWidth + (lp.rightMargin * factor).toInt()
+        }
+    }
+}
+
+/**
+ * A label that is one line: it gives up size before it wraps or is cut, down to 10 dp of rendered text, and only then ellipsizes
+ * (see the width rules in [FitColumn]'s notes: captions and tab labels). Its nominal size is the one set last from outside.
+ */
+@android.annotation.SuppressLint("AppCompatCustomView")
+class FitLineText(context: Context) : TextView(context) {
+    private var nominal = -1f
+    private var inside = false
+    private val probe = android.text.TextPaint()
+    init { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+    override fun setTextSize(unit: Int, size: Float) {
+        super.setTextSize(unit, size)
+        if (!inside) nominal = -1f
+    }
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        if (nominal < 0) nominal = textSize
+        if (MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED && text.isNotEmpty()) {
+            val density = resources.displayMetrics.density
+            val room = MeasureSpec.getSize(widthSpec) - compoundPaddingLeft - compoundPaddingRight
+            probe.set(paint)
+            val floor = minOf(10f * density, nominal)
+            var size = nominal
+            val shown = text.toString()
+            // A transformed text (all caps) is measured as it is drawn.
+            val measured = transformationMethod?.getTransformation(shown, this)?.toString() ?: shown
+            while (size > floor) { probe.textSize = size; if (probe.measureText(measured) <= room) break; size -= density * .5f }
+            size = maxOf(size, floor)
+            if (textSize != size) { inside = true; setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, size); inside = false }
+        }
+        super.onMeasure(widthSpec, heightSpec)
+    }
+}
+
+/**
+ * A column that gives its [ContinueFit] the chance to set the spacing in every measure pass, and the page's content its widths.
+ *
+ * Every ordinary page's content goes in one of these, and the widths are decided here, from the width the column is measured at
+ * (never from the screen or its orientation), for each direct child and, through plain vertical columns, for what they hold.
+ * One width per page:
+ *  - a page with no grid has one width and every child (top bar, two-part block, rules, link rows, text, buttons) has it, so they
+ *    share their left and right edges: 560 dp, 680 dp when it holds a [SideBySideLayout], 840 dp when it holds a [ListeningStage]
+ *    that stands its parts side by side. Centred when there is more room;
+ *  - a page whose widest child is a grid or list that adds columns ([ColumnsLayout], [WideRow], a horizontal scroller) is
+ *    the full width. A [SpanRow] (the top bar, a head row over a grid with its label at the left and its count at the right, a
+ *    fold header) and a plain spacer or rule span it; fields, buttons and text are at most 560 dp and a two-part block at most
+ *    680 dp, at the start edge.
+ * A vertical column counts as the widest class it holds. The widths are set as extra side margins in every measure pass, so a
+ * rotation or a change of content needs nothing to be redone.
+ */
 class FitColumn(context: android.content.Context) : LinearLayout(context) {
     var fit: ContinueFit? = null
+    private val density = context.resources.displayMetrics.density
+    private val narrowPx = (NARROW_DP * density).toInt()
+    private val sidePx = (SIDE_DP * density).toInt()
+    private val widePx = (WIDE_DP * density).toInt()
+    /** Per layout parameters: the margins the code gave them (left, right) and the ones written here (left, right). */
+    private val written = java.util.WeakHashMap<MarginLayoutParams, IntArray>()
+    /** The height a page's stage is offered, as this pass was given it (a scroller passes its own height down). */
+    private var heightHint = 0
+
+    companion object {
+        const val NARROW_DP = 560
+        const val SIDE_DP = 680
+        const val WIDE_DP = 840
+        private const val FULL = Int.MAX_VALUE
+        private const val SPAN = -1
+    }
 
     init { orientation = VERTICAL }
 
+    private fun isColumn(v: View) = v.javaClass == LinearLayout::class.java && (v as LinearLayout).orientation == VERTICAL
+
+    /** The widest a view may be (px), FULL for the whole page, or SPAN for a view that takes the page's width. */
+    private fun capOf(v: View, inner: Int): Int = when {
+        v is SpanRow || v is HeadAndActions || v.javaClass == View::class.java -> SPAN
+        v is ColumnsLayout || v is HorizontalScrollView || v is WideRow || v is FullFrame -> FULL
+        v is SideBySideLayout -> sidePx
+        v is ListeningStage -> if (v.besideFor(inner, heightHint)) widePx else narrowPx
+        isColumn(v) || v is FitColumn -> {
+            var widest = narrowPx
+            val group = v as ViewGroup
+            for (i in 0 until group.childCount) { val c = group.getChildAt(i); if (c.visibility == View.GONE) continue; val k = capOf(c, inner); if (k != SPAN) widest = maxOf(widest, k) }
+            widest
+        }
+        v.javaClass == FrameLayout::class.java && (v as FrameLayout).childCount == 1 && v.getChildAt(0).visibility != View.GONE -> capOf(v.getChildAt(0), inner).let { if (it == SPAN) narrowPx else it }
+        else -> narrowPx
+    }
+
+    /** `same`: the column is inside a page that has already taken its width (a plain column in a page): every child has all of `inner`. */
+    private fun shape(column: LinearLayout, inner: Int, same: Boolean) {
+        val kids = (0 until column.childCount).map { column.getChildAt(it) }.filter { it.visibility != View.GONE && it.layoutParams is MarginLayoutParams }
+        if (kids.isEmpty()) return
+        val bases = IntArray(kids.size * 2)
+        val caps = IntArray(kids.size)
+        var page = 0; var grid = false
+        for ((i, k) in kids.withIndex()) {
+            val lp = k.layoutParams as MarginLayoutParams
+            val rec = written[lp]
+            if (rec != null && lp.leftMargin == rec[2] && lp.rightMargin == rec[3]) { bases[2 * i] = rec[0]; bases[2 * i + 1] = rec[1] }
+            else { bases[2 * i] = lp.leftMargin; bases[2 * i + 1] = lp.rightMargin }
+            val cap = capOf(k, (inner - bases[2 * i] - bases[2 * i + 1]).coerceAtLeast(0))
+            caps[i] = cap
+            if (cap == FULL) grid = true
+            if (cap != SPAN && cap != FULL) page = maxOf(page, cap.toLong().plus(bases[2 * i] + bases[2 * i + 1]).coerceAtMost(inner.toLong()).toInt())
+        }
+        if (same) { page = inner; grid = false }
+        else if (grid) page = inner
+        else page = if (page == 0) minOf(inner, narrowPx) else minOf(page, inner)
+        val off = ((inner - page) / 2).coerceAtLeast(0)
+        for ((i, k) in kids.withIndex()) {
+            val lp = k.layoutParams as MarginLayoutParams
+            val bl = bases[2 * i]; val br = bases[2 * i + 1]
+            val cap = caps[i]
+            val box = if (!grid || cap == SPAN || cap == FULL) page else minOf(page.toLong(), cap.toLong() + bl + br).toInt()
+            val left = bl + off
+            val right = (br + inner - off - box).coerceAtLeast(br)
+            lp.leftMargin = left; lp.rightMargin = right
+            written[lp] = intArrayOf(bl, br, left, right)
+            if (isColumn(k) && k !is FitColumn) shape(k as LinearLayout, (box - bl - br - k.paddingLeft - k.paddingRight).coerceAtLeast(0), cap != FULL)
+        }
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        heightHint = MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom
+        if (MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED) shape(this, (MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight).coerceAtLeast(0), false)
         val f = fit
         val avail = (parent as? FitScrollView)?.available ?: 0
         if (f == null || avail <= 0 || !f.usable(this)) { super.onMeasure(widthMeasureSpec, heightMeasureSpec); return }
@@ -947,5 +1466,40 @@ class FitScrollView(context: android.content.Context) : ScrollView(context) {
         val now = if (known) h else 0
         if (now != available) { available = now; getChildAt(0)?.forceLayout() }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+}
+
+/**
+ * Counters (a figure with a caption under it) in one row of equal cells when every cell's content fits its cell on one line,
+ * else two to a row, so no caption wraps. The decision is made from the measured text and the width given, again whenever
+ * either changes, so it holds on a tablet and on its side too.
+ */
+class CounterGrid(context: Context, private val gutter: Int) : android.view.ViewGroup(context) {
+    private var columns = 1
+    private fun kids() = (0 until childCount).map { getChildAt(it) }.filter { it.visibility != View.GONE }
+
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        val width = MeasureSpec.getSize(widthSpec)
+        val cells = kids()
+        if (cells.isEmpty()) { setMeasuredDimension(width, 0); return }
+        val unlimited = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        val natural = cells.maxOf { it.measure(unlimited, unlimited); it.measuredWidth }
+        columns = if (natural + gutter <= width / cells.size) cells.size else minOf(2, cells.size)
+        val cell = width / columns
+        var height = 0
+        for (row in cells.chunked(columns)) {
+            row.forEach { it.measure(MeasureSpec.makeMeasureSpec(cell, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)) }
+            height += row.maxOf { it.measuredHeight }
+        }
+        setMeasuredDimension(width, height)
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        val cell = (r - l) / columns
+        var y = 0
+        for (row in kids().chunked(columns)) {
+            row.forEachIndexed { i, v -> v.layout(i * cell, y, i * cell + cell, y + v.measuredHeight) }
+            y += row.maxOf { it.measuredHeight }
+        }
     }
 }

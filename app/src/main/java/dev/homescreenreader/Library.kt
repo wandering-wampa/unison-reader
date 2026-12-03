@@ -227,18 +227,6 @@ class Library(context: Context) :
                 else null
             }
 
-    fun nearestBefore(book: String, p: Int, maxDistance: Int): Anchor? =
-        readableDatabase
-            .rawQuery(
-                "SELECT passage,start,end,confidence FROM anchors WHERE book=? AND passage<=? AND passage>=? ORDER BY passage DESC LIMIT 1",
-                arrayOf(book, p.toString(), (p - maxDistance).toString()),
-            )
-            .use {
-                if (it.moveToFirst())
-                    Anchor(it.getInt(0), it.getLong(1), it.getLong(2), it.getDouble(3))
-                else null
-            }
-
     fun anchorCount(book: String): Int =
         readableDatabase.rawQuery("SELECT count(*) FROM anchors WHERE book=?", arrayOf(book)).use {
             if (it.moveToFirst()) it.getInt(0) else 0
@@ -515,10 +503,10 @@ class ReadingState(context: Context) {
     /** UnisonServer connection: address (scheme optional), bearer token, and this device's name for positions. */
     var serverUrl: String
         get() = prefs.getString("serverUrl", "").orEmpty()
-        set(v) { prefs.edit().putString("serverUrl", v.trim()).commit() }
+        set(v) { prefs.edit().putString("serverUrl", v.trim()).apply() }
     var serverToken: String
         get() = prefs.getString("serverToken", "").orEmpty()
-        set(v) { prefs.edit().putString("serverToken", v.trim()).commit() }
+        set(v) { prefs.edit().putString("serverToken", v.trim()).apply() }
     /** Bookmarks and highlights of a book: one per sentence and kind, with an optional note. */
     fun marks(id: String): JSONArray = runCatching { JSONArray(prefs.getString("$id.marks", "[]")) }.getOrDefault(JSONArray())
     fun markIds(id: String, kind: String): List<Int> { val a = marks(id); return (0 until a.length()).map { a.getJSONObject(it) }.filter { it.getString("kind") == kind }.map { it.getInt("passage") } }
@@ -558,8 +546,10 @@ class ReadingState(context: Context) {
     /** Who last signed in on this device, as "server|name": a sign-in by the same person keeps what the device holds. */
     var lastAccount: String
         get() = prefs.getString("lastAccount", "").orEmpty()
-        set(v) { prefs.edit().putString("lastAccount", v).commit() }
+        set(v) { prefs.edit().putString("lastAccount", v).apply() }
 
+    /** Sign-out or a different account: committed (written before this returns) so that a process killed straight after cannot bring the old account's owed marks and sessions back to be sent as the next person's. */
+    @android.annotation.SuppressLint("ApplySharedPref")
     fun forgetPersonalState() {
         val ids = prefs.all.keys.filter { it.endsWith(".serverWork") }.map { it.removeSuffix(".serverWork") }
         val e = prefs.edit()
@@ -624,14 +614,14 @@ class ReadingState(context: Context) {
     fun marksSeeded(id: String, v: Boolean) { prefs.edit().putBoolean("$id.marksSeeded", v).apply() }
     var serverUser: String
         get() = prefs.getString("serverUser", "").orEmpty()
-        set(v) { prefs.edit().putString("serverUser", v).commit() }
+        set(v) { prefs.edit().putString("serverUser", v).apply() }
     var serverRole: String
         get() = prefs.getString("serverRole", "").orEmpty()
-        set(v) { prefs.edit().putString("serverRole", v).commit() }
+        set(v) { prefs.edit().putString("serverRole", v).apply() }
     /** The owner chose to use this device without a server, so the sign-in screen stays out of the way. */
     var standalone: Boolean
         get() = prefs.getBoolean("standalone", false)
-        set(v) { prefs.edit().putBoolean("standalone", v).commit() }
+        set(v) { prefs.edit().putBoolean("standalone", v).apply() }
     val deviceId: String
         get() = prefs.getString("deviceId", null) ?: (android.os.Build.MODEL.replace(Regex("[^A-Za-z0-9]"), "") + "-" + java.util.UUID.randomUUID().toString().take(8)).also { prefs.edit().putString("deviceId", it).apply() }
 

@@ -23,7 +23,6 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -62,6 +61,8 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
     private companion object {
         val STAGE = 0xFF0C0F10.toInt()
         val BAR = 0xEE14181A.toInt()
+        /** What an unselected chip is filled with: nearly opaque, so it reads on any art behind the bar. */
+        val CHIP = 0xFF1E2427.toInt()
         val LIGHT = 0xFFE9E6DC.toInt()
         val CREAM = 0xFFF3EEDF.toInt()
         val INK = 0xFF062F47.toInt()
@@ -416,7 +417,7 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
         val who = newer.by.ifBlank { "Another device" }
         val ago = DateUtils.getRelativeTimeSpanString(newer.updated, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString().lowercase()
         askingPlace = newer
-        asking = MaterialAlertDialogBuilder(a).setTitle("Two places in ${longName(i)}")
+        asking = UnisonDialogBuilder(a).setTitle("Two places in ${longName(i)}")
             .setMessage("$who left it at page ${newer.page + 1}, $ago.\n\nThis phone is at page ${anchor + 1}.")
             .setPositiveButton("Go there") { _, _ -> goThere(newer) }
             .setNegativeButton("Stay here") { _, _ -> stayHere() }
@@ -567,7 +568,7 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
     private fun refreshPills() {
         for ((v, on) in pills) {
             val sel = on()
-            v.background = if (sel) shape(CREAM, 18) else shape(Color.TRANSPARENT, 18, 0x59E9E6DC)
+            v.background = if (sel) shape(CREAM, 18) else shape(CHIP, 18, 0x59E9E6DC)
             v.setTextColor(if (sel) INK else LIGHT)
             v.typeface = Typeface.create("sans-serif", if (sel) Typeface.BOLD else Typeface.NORMAL)
         }
@@ -592,9 +593,11 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
             return y + row
         }
         override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-            val limit = MeasureSpec.getSize(widthSpec) - paddingLeft - paddingRight
+            // At most 560 dp wide (its parent puts it in the middle of the bar).
+            val width = minOf(MeasureSpec.getSize(widthSpec), (FitColumn.NARROW_DP * resources.displayMetrics.density).toInt())
+            val limit = width - paddingLeft - paddingRight
             for (i in 0 until childCount) { val c = getChildAt(i); if (c.visibility != GONE) c.measure(MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST), MeasureSpec.UNSPECIFIED) }
-            setMeasuredDimension(MeasureSpec.getSize(widthSpec), place(limit) { _, _, _ -> } + paddingTop + paddingBottom)
+            setMeasuredDimension(width, place(limit) { _, _, _ -> } + paddingTop + paddingBottom)
         }
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
             place(r - l - paddingLeft - paddingRight) { c, x, y -> c.layout(paddingLeft + x, paddingTop + y, paddingLeft + x + c.measuredWidth, paddingTop + y + c.measuredHeight) }
@@ -607,7 +610,7 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
         val column = body.parent as LinearLayout
         val outer = column.parent as View
         column.setPadding(0, 0, 0, 0)
-        shell = FrameLayout(a).apply { setBackgroundColor(STAGE) }
+        shell = FullFrame(a).apply { setBackgroundColor(STAGE) }
         body.addView(shell, LinearLayout.LayoutParams(-1, -1))
         systemBars = WindowInsetsControllerCompat(a.window, shell).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -690,11 +693,11 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
             })
         }
         seekLabel = label("", 12f).apply { gravity = Gravity.END; minWidth = dp(72); setSingleLine(true); setPadding(dp(8), 0, 0, 0) }
-        val scrub = LinearLayout(a).apply {
+        val scrub = a.ui.cappedRow(FitColumn.NARROW_DP).apply {
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(2), dp(16), dp(4))
             addView(seek, LinearLayout.LayoutParams(0, dp(48), 1f)); addView(seekLabel)
         }
-        bottomBar = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BAR); visibility = View.GONE; addView(flow); addView(scrub) }
+        bottomBar = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BAR); visibility = View.GONE; addView(flow, LinearLayout.LayoutParams(-1, -2).apply { gravity = Gravity.CENTER_HORIZONTAL }); addView(scrub, LinearLayout.LayoutParams(-1, -2).apply { gravity = Gravity.CENTER_HORIZONTAL }) }
         shell.addView(bottomBar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
 
         ViewCompat.setOnApplyWindowInsetsListener(outer) { _, w ->
@@ -709,7 +712,11 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
 
     private fun applyInsets() {
         val e = insets
-        topBar.setPadding(e.left + dp(4), e.top, e.right + dp(4), 0)
+        // Landscape: the row sits inside the insets with the page's 24 dp side margin (the icons are 48 dp with the glyph in the middle, so 12 dp
+        // of padding puts the glyph on the margin) and a little air under the status bar. Portrait is as it was.
+        val landscape = a.resources.displayMetrics.let { it.widthPixels > it.heightPixels }
+        if (landscape) topBar.setPadding(e.left + dp(12), e.top + dp(8), e.right + dp(12), dp(6))
+        else topBar.setPadding(e.left + dp(4), e.top, e.right + dp(4), 0)
         bottomBar.setPadding(e.left, 0, e.right, e.bottom + dp(6))
         // A margin, not padding: the view itself stays out of the system bars' strips (the text was always clear of them).
         (corner.layoutParams as FrameLayout.LayoutParams).apply { leftMargin = e.left + dp(16); bottomMargin = e.bottom + dp(8) }
@@ -749,10 +756,8 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
         ViewCompat.setStateDescription(seek, "Page ${anchor + 1} of $n")
     }
 
-    /** Layout audit only: draws the counters with a text such as "13-14 / 24" (two pages showing) without moving to a page or saving a place. */
-    internal fun auditCounters(text: String) { showCounters(text, info?.pages ?: return) }
-
-    private fun showCounters(text: String, n: Int) {
+    /** Draws the counters with a text such as "13-14 / 24" (two pages showing) over `n` pages, without moving to a page or saving a place. */
+    internal fun showCounters(text: String, n: Int) {
         corner.text = text
         // The counters are given the width of the longest text they can show ("99-100 / 100"), so no state of the reader or size
         // of text can leave one narrower than its words and cut it ("13-14 /"); the width is in pixels from the text's own paint.

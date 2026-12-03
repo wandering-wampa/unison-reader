@@ -171,7 +171,7 @@ class ComicScreens(private val a: MainActivity) {
     private fun grid(parent: LinearLayout, cards: List<View>) {
         val n = columns()
         for (chunk in cards.chunked(n)) {
-            val row = LinearLayout(a).apply { gravity = Gravity.TOP }
+            val row = WideRow(a).apply { gravity = Gravity.TOP }
             for (i in 0 until n) row.addView(chunk.getOrNull(i) ?: View(a), LinearLayout.LayoutParams(0, if (i < chunk.size) -2 else 1, 1f).apply { if (i < n - 1) marginEnd = dp(12) })
             parent.addView(row); ui.space(parent, 16)
         }
@@ -179,7 +179,7 @@ class ComicScreens(private val a: MainActivity) {
 
     private fun heading(parent: LinearLayout, title: String, right: String) {
         ui.space(parent, 22)
-        val row = ui.row()
+        val row = ui.topRow()
         row.addView(ui.text(title, 18f, true).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(0, -2, 1f))
         row.addView(muted(right, 12f))
         parent.addView(row); ui.space(parent, 12)
@@ -188,7 +188,7 @@ class ComicScreens(private val a: MainActivity) {
     private fun plural(n: Int, one: String, many: String = one + "s") = if (n == 1) "1 $one" else "$n $many"
 
     private fun bar(percent: Int) = ProgressBar(a, null, android.R.attr.progressBarStyleHorizontal).apply {
-        max = 100; progress = percent.coerceIn(0, 100); progressTintList = ColorStateList.valueOf(ui.olive); progressBackgroundTintList = ColorStateList.valueOf(ui.line)
+        max = 100; progress = percent.coerceIn(0, 100); progressTintList = ColorStateList.valueOf(ui.accent); progressBackgroundTintList = ColorStateList.valueOf(ui.line)
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
@@ -204,7 +204,7 @@ class ComicScreens(private val a: MainActivity) {
         val body = a.screen("")
         body.addView(a.masthead()); ui.space(body, 12)
         body.addView(ui.text("Comics", 34f, true))
-        val count = muted("").apply { setPadding(0, dp(6), 0, 0) }
+        val count = ui.dotted("", 13f).apply { setTextColor(ui.muted); maxLines = 3; setPadding(0, dp(6), 0, 0) }
         body.addView(count); ui.space(body, 14)
         val tabs = HashMap<String, MaterialButton>()
         val tabScroll = HorizontalScrollView(a).apply { isHorizontalScrollBarEnabled = false }
@@ -213,8 +213,10 @@ class ComicScreens(private val a: MainActivity) {
         var failed = false
         fun render() {
             val view = store.view
-            for ((key, b) in tabs) { b.isSelected = view == key; b.backgroundTintList = ColorStateList.valueOf(if (view == key) ui.selected else ui.surface); b.setTextColor(if (view == key) ui.onSelected else ui.ink) }
+            for ((key, b) in tabs) { b.isSelected = view == key; ui.edge(b, if (view == key) ui.selected else ui.surface); b.setTextColor(if (view == key) ui.onSelected else ui.ink) }
             content.removeAllViews(); lazyReset()
+            // The gap the eBooks and Audiobooks pages leave under their tab and chip rows (a section head's 22 dp); Publishers starts with its own heading.
+            if (store.view != "publishers") ui.space(content, 22)
             val lib = store.library()
             if (!store.enabled && lib != null) { count.text = ""; content.addView(muted("Your server has no comics.", 14f)); return }
             if (lib == null) {
@@ -257,7 +259,7 @@ class ComicScreens(private val a: MainActivity) {
             tabs[key] = b
             tabRow.addView(b, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
         }
-        tabScroll.addView(tabRow); body.addView(tabScroll); ui.space(body, 8)
+        tabScroll.addView(tabRow); body.addView(tabScroll)
         body.addView(content)
         render()
         // The kept answer is on the screen; the server's replaces it, and the screen is drawn again only if something changed.
@@ -314,8 +316,8 @@ class ComicScreens(private val a: MainActivity) {
         val cell = ui.column().apply { setPadding(0, dp(6), dp(12), dp(14)); isClickable = true; contentDescription = "Open $title, $line" }
         cell.addView(cover(e.cover, title, 100, 150).apply { elevation = dp(2).toFloat() })
         ui.space(cell, 8)
-        cell.addView(ui.text(title, 13f, true).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
-        cell.addView(ui.text(line, 11f).apply { setTextColor(ui.muted); maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
+        cell.addView(ui.coverCaption(title))
+        cell.addView(ui.dotted(line, 11f).apply { setTextColor(ui.muted); maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
         cell.setOnClickListener { a.open(when (e.kind) { "series" -> "comicSeries:${e.id}"; "issues" -> "comicSeries:${e.id}|" + if (e.state == ComicShelfRules.FINISHED) "finished" else "shelf"; else -> "comic:${e.id}" }) }
         val menu = {
             a.sheet(title) { body, dialog ->
@@ -343,7 +345,7 @@ class ComicScreens(private val a: MainActivity) {
         val cell = ui.column()
         cell.addView(covered(cover(s.cover, s.name, w, h, lazy = true).apply { elevation = dp(2).toFloat() }, if (partly) badge("$unread unread", true) else null))
         ui.space(cell, 8)
-        cell.addView(ui.text(s.name, 13f, true).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
+        cell.addView(ui.coverCaption(s.name))
         cell.addView(muted(plural(s.issues, "issue"), 11f).apply { maxLines = 1 })
         cell.isClickable = true
         cell.contentDescription = "Open ${s.name}" + if (partly) ", $unread unread" else ""
@@ -391,10 +393,12 @@ class ComicScreens(private val a: MainActivity) {
             val info = ui.column().apply { setPadding(dp(16), dp(3), 0, 0) }
             info.addView(ui.caption("SERIES")); ui.space(info, 6)
             info.addView(ui.text(s.name, 28f, true).apply { maxLines = 4; ellipsize = android.text.TextUtils.TruncateAt.END }); ui.space(info, 8)
-            val lines = listOf(s.publisher.trim(), when_, (if (filtered) "On my shelf: ${plural(list.size, "issue")}" else plural(list.size, "issue")) + if (unread > 0) " · $unread unread" else "", drawnKept.takeIf { it.first > 0 }?.let { "${plural(it.first, "issue")} on this phone · ${ComicKeep.mb(it.second)}" }.orEmpty()).filter { it.isNotBlank() }
-            info.addView(muted(lines.joinToString("\n")).apply { setLineSpacing(dp(3).toFloat(), 1f) })
+            // The two lines of counts break only between their parts; the publisher and the years are library text.
+            val counts = (if (filtered) "On my shelf: ${plural(list.size, "issue")}" else plural(list.size, "issue")) + if (unread > 0) " · $unread unread" else ""
+            val onPhone = drawnKept.takeIf { it.first > 0 }?.let { "${plural(it.first, "issue")} on this phone · ${ComicKeep.mb(it.second)}" }.orEmpty()
+            val lines = listOf(s.publisher.trim() to false, when_ to false, counts to true, onPhone to true).filter { it.first.isNotBlank() }
+            for ((n, line) in lines.withIndex()) info.addView(if (line.second) ui.dotted(line.first, 13f).apply { setTextColor(ui.muted); maxLines = 3 } else muted(line.first), LinearLayout.LayoutParams(-2, -2).apply { if (n > 0) topMargin = dp(3) })
             head.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
-            content.addView(head); ui.space(content, 18)
             // The one button: carry on where the newest unfinished place is, else begin at the first unread issue, else begin again.
             fun nameOf(i: ServerClient.ComicIssueRow) = Comics.issueNo(i).ifBlank { Comics.issueText(i) }
             val begun = ready.filter { shown.getValue(it.id).let { p -> !p.done && p.page > 0 } }.maxByOrNull { shown.getValue(it.id).updated }
@@ -402,19 +406,21 @@ class ComicScreens(private val a: MainActivity) {
                 begun != null -> shown.getValue(begun.id).let { p -> "Continue ${nameOf(begun)}, page ${p.page + 1} of ${begun.pages}" to "comic:${begun.id}|${p.page}" }
                 else -> ready.firstOrNull { !doneOf(it) }?.let { "Start ${nameOf(it)}" to "comic:${it.id}" } ?: first?.let { "Read again from ${nameOf(it)}" to "comic:${it.id}" }
             }
-            if (primary != null) content.addView(ui.button(primary.first, true) { a.open(primary.second) }.apply { contentDescription = primary.first }, LinearLayout.LayoutParams(-1, dp(54)))
+            // The details and the buttons are one block with the grid's edges (see HeadAndActions); the buttons are a column of their own.
+            val actions = ui.column()
+            if (primary != null) { actions.addView(ui.button(primary.first, true) { a.open(primary.second) }.apply { contentDescription = primary.first }, LinearLayout.LayoutParams(-1, dp(54))); ui.space(actions, 10) }
             // The series is the thing that goes on My shelf; its issues are then not listed there one by one.
-            ui.space(content, 10)
             if (filtered) {
                 // The folder's page: the whole series is one tap away, and shelving it takes these issues in.
-                content.addView(ui.button("All issues", false) { a.open("comicSeries:$id") }.apply { contentDescription = "All issues of ${s.name}" }, LinearLayout.LayoutParams(-1, dp(54)))
-                ui.space(content, 10)
-                content.addView(ui.button("Add whole series", false) { toggleShelf("series", id, s.name); render() }.apply { contentDescription = "Add whole series, ${s.name}" }, LinearLayout.LayoutParams(-1, dp(54)))
+                actions.addView(ui.button("All issues", false) { a.open("comicSeries:$id") }.apply { contentDescription = "All issues of ${s.name}" }, LinearLayout.LayoutParams(-1, dp(54)))
+                ui.space(actions, 10)
+                actions.addView(ui.button("Add whole series", false) { toggleShelf("series", id, s.name); render() }.apply { contentDescription = "Add whole series, ${s.name}" }, LinearLayout.LayoutParams(-1, dp(54)))
             } else {
                 val shelved = store.seriesShelved(id)
                 val shelfLabel = if (shelved) "Remove from my shelf" else "Add to my shelf"
-                content.addView(ui.button(shelfLabel, false) { toggleShelf("series", id, s.name); render() }.apply { contentDescription = "$shelfLabel, ${s.name}" }, LinearLayout.LayoutParams(-1, dp(54)))
+                actions.addView(ui.button(shelfLabel, false) { toggleShelf("series", id, s.name); render() }.apply { contentDescription = "$shelfLabel, ${s.name}" }, LinearLayout.LayoutParams(-1, dp(54)))
             }
+            content.addView(HeadAndActions(a, dp(640), dp(24), dp(18)).apply { addView(head); addView(actions) }, LinearLayout.LayoutParams(-1, -2))
             // The issues in the server's order: the main run first, then each group (Extras, Collected Editions ...).
             for ((grp, items) in list.groupBy { it.grp }) {
                 heading(content, if (grp.isBlank()) "Issues" else grp.split('/').joinToString(" / "), "${items.count { doneOf(it) }} of ${items.size} read")
@@ -457,10 +463,10 @@ class ComicScreens(private val a: MainActivity) {
         val tag = when { !ok -> null; p.done -> badge("Read", false); reading -> badge("In progress", true); else -> null }
         cell.addView(covered(cover(if (ok) i.id else null, name, w, h, lazy = true).apply { elevation = dp(2).toFloat() }, tag))
         ui.space(cell, 8)
-        cell.addView(ui.text(name, 13f, true).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
+        cell.addView(ui.coverCaption(name))
         val lineView = ui.text(line, 11f).apply { setTextColor(if (reading) ui.liveText else ui.muted); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
         cell.addView(lineView)
-        if (ok && reading && i.pages > 0) { ui.space(cell, 6); cell.addView(bar((p.page + 1) * 100 / i.pages), LinearLayout.LayoutParams(-1, dp(3))) }
+        if (ok && reading && i.pages > 0) { ui.space(cell, 6); cell.addView(bar(Figures.percent(p.page + 1, i.pages)), LinearLayout.LayoutParams(-1, dp(3))) }
         fun describe(text: String) = if (!ok) "$name, cannot be read" else "Open $name, " + text.replaceFirstChar { it.lowercase() }
         cell.contentDescription = describe(line)
         if (ok) {
@@ -563,10 +569,10 @@ class ComicScreens(private val a: MainActivity) {
 
     /** The Comics card of Home's continue stack, drawn from what is kept: cover, title, the series and its writers, the page, the bar and the button. */
     fun card(content: LinearLayout, item: ServerClient.ComicContinueItem, squeeze: Squeeze? = null) {
-        val no = Comics.issueNo(item.numberLabel, Regex("^\\d[\\d.]*$").matches(item.numberLabel))
+        val no = ComicShelfRules.issueLabel(item.numberLabel, Regex("^\\d[\\d.]*$").matches(item.numberLabel))
         val series = listOf(item.seriesName, no).filter { it.isNotBlank() }.joinToString(" ")
         val title = item.title.ifBlank { series }
-        val percent = if (item.pages > 0 && item.page > 0) minOf(100, (item.page + 1) * 100 / item.pages) else 0
+        val percent = if (item.pages > 0 && item.page > 0) Figures.percent(item.page + 1, item.pages) else 0
         val go = { a.open("comic:${item.issue}|${item.page}"); Unit }
         val cover = cover(item.issue, title, 76, 114, fitHeight = true).apply { elevation = dp(3).toFloat(); isClickable = true; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES; contentDescription = "Open $title"; setOnClickListener { go() } }
         val under = listOf(if (item.title.isNotBlank()) series else "", item.writers.trim()).filter { it.isNotBlank() }.joinToString("\n")

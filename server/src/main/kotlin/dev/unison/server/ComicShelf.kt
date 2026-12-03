@@ -36,11 +36,14 @@ fun Comics.shelfEntries(user: Long): List<ComicShelfEntry> {
     if (rows.isEmpty()) return emptyList()
     val places = places(user)
     val bySeries = issuesBySeries()
+    // Answered from what is loaded: the visible issues (their page names are empty; nothing here needs them) and the visible series.
+    val issuesById = bySeries.values.flatten().associateBy { it.id }
+    val seriesById = visibleSeries().associateBy { it.id }
     val seriesShelved = rows.filter { it.kind == "series" }.map { it.ref }.toSet()
     // Shelved single issues, by series (a shelved series shows its issues itself), in reading order, to become an issue or a folder.
     val shelvedIssues = rows.filter { it.kind == "issue" }.associate { it.ref to it.added }
     // Read issues of a series sit apart from the ones still to read (the Finished folder and the shelf's), so a series has at most one folder or issue in each place.
-    val groups = shelvedIssues.keys.mapNotNull { issue(it)?.takeIf { i -> i.missingSince == null && i.series !in seriesShelved } }
+    val groups = shelvedIssues.keys.mapNotNull { issuesById[it]?.takeIf { i -> i.series !in seriesShelved } }
         .groupBy { it.series to (places[it.id]?.done == true) }
         .mapValues { (_, list) -> list.sortedBy { i -> bySeries[i.series].orEmpty().indexOfFirst { it.id == i.id } } }
     val foldered = groups.values.filter { ComicShelfRules.foldered(it.size) }.flatten().map { it.id }.toSet()
@@ -56,11 +59,11 @@ fun Comics.shelfEntries(user: Long): List<ComicShelfEntry> {
         val finishedAt = if (state == ComicShelfRules.FINISHED) list.maxOf { places[it.id]?.updated ?: 0L } else null
         // `next` is the begun member, else the lowest not read; in a Finished folder there is none.
         val next = if (state == ComicShelfRules.FINISHED) null else members[at]
-        ComicShelfEntry("issues", seriesId, seriesId, series(seriesId)?.name.orEmpty(), "", "", members[at].cover, state, list.maxOf { shelvedIssues[it.id] ?: 0L }, finishedAt, members.size, members.count { it.state == ComicShelfRules.FINISHED }, next?.id, if (next == null) 0 else at + 1, 0, 0, members)
+        ComicShelfEntry("issues", seriesId, seriesId, seriesById[seriesId]?.name.orEmpty(), "", "", members[at].cover, state, list.maxOf { shelvedIssues[it.id] ?: 0L }, finishedAt, members.size, members.count { it.state == ComicShelfRules.FINISHED }, next?.id, if (next == null) 0 else at + 1, 0, 0, members)
     }
     val others = rows.mapNotNull { r ->
         if (r.kind == "series") {
-            val s = series(r.ref) ?: return@mapNotNull null
+            val s = seriesById[r.ref] ?: return@mapNotNull null
             val all = bySeries[s.id].orEmpty().ifEmpty { return@mapNotNull null }
             val ready = all.filter { it.ready }
             val read = ready.count { places[it.id]?.done == true }
@@ -70,11 +73,11 @@ fun Comics.shelfEntries(user: Long): List<ComicShelfEntry> {
             val finishedAt = if (state == ComicShelfRules.FINISHED) ready.maxOf { places[it.id]?.updated ?: 0L } else null
             ComicShelfEntry("series", s.id, s.id, s.name, "", "", (ready.firstOrNull { it.grp == "" } ?: ready.firstOrNull())?.id, state, r.added, finishedAt, ready.size, read, ready.getOrNull(nextAt - 1)?.id, nextAt, 0, 0)
         } else {
-            val i = issue(r.ref)?.takeIf { it.missingSince == null } ?: return@mapNotNull null
+            val i = issuesById[r.ref] ?: return@mapNotNull null
             if (i.series in seriesShelved || i.id in foldered) return@mapNotNull null
             val p = places[i.id]
             val state = ComicShelfRules.issueState(p?.done == true, p?.page ?: 0)
-            ComicShelfEntry("issue", i.id, i.series, series(i.series)?.name.orEmpty(), ComicShelfRules.issueLabel(i.numberLabel, i.number != null), i.title, i.id.takeIf { i.ready }, state, r.added, if (state == ComicShelfRules.FINISHED) p?.updated else null, 0, 0, null, 0, p?.page ?: 0, i.pages)
+            ComicShelfEntry("issue", i.id, i.series, seriesById[i.series]?.name.orEmpty(), ComicShelfRules.issueLabel(i.numberLabel, i.number != null), i.title, i.id.takeIf { i.ready }, state, r.added, if (state == ComicShelfRules.FINISHED) p?.updated else null, 0, 0, null, 0, p?.page ?: 0, i.pages)
         }
     }
     return (others + folders).sortedByDescending { it.added }

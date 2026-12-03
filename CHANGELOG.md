@@ -2,6 +2,20 @@
 
 Versions before 0.11.0 were not published: the first release in this repository is 0.11.0. They are listed for the record.
 
+## 0.15.2 (2026-12-03)
+
+- Phone: every screen is laid out for other screen sizes, from a 360 dp phone to a 10 inch tablet. Pages keep one width, text and forms stop at a readable width on wide screens, and the player fits tall and short screens.
+- Server: the compose file and `.env.example` pass `UNISON_COMIC_PANELS` (`all`, `open` or `off`; `all` by default) and `UNISON_COMIC_CACHE_MB` (2048 by default) to the container. Set `UNISON_COMIC_PANELS=open` to find panels only for issues that are opened, or `off` for none. Download the new `compose.yaml` to use them.
+- Server: a member who calls an admin route gets 403 (it was 400), and a JSON body with a missing field gets 400 (it was 500). A rescan no longer removes a comic's cached pages while they are being read, and the comics lists no longer load every issue's page names.
+- Documents: the server guide is now three: [SERVER.md](docs/SERVER.md) for running it, [API.md](docs/API.md) for the routes and [SERVER_DESIGN.md](docs/SERVER_DESIGN.md) for why it behaves as it does.
+- Phone, web and server: percents and times follow one rule everywhere. A percent rounds down and reads 100 only when the book or issue is finished (page 5 of 36 is 13% on the phone and on the web; the phone used to cut and the web to round), and a time is rounded to whole minutes, written "N min" or "H h MM min". The `percent` in `GET /api/me/continue` rounds down too.
+- Phone: buttons other than the main one, the tab rows and the filter chips have a thin edge in the line colour, so they stand apart from a card in the dark theme.
+- Server, comics: an issue's unpacked pages are never removed from the cache while someone is reading them, however full the cache is. A `ComicInfo.xml` is read from archives whose path contains `[`, `]`, `*` or `?`. Panels are saved in one transaction, and the comics shelf and Home's continue answer make fewer database queries.
+- Phone, large text sizes: lines of counts under a heading break only between their parts, never inside a figure and its unit; the statistics page's counters go two to a row when a caption would not fit; captions under covers never break inside a word (the size steps down, then the word is cut with an ellipsis); the reading sheet's tabs share its width and read Text, Turns and Controls when the full names do not fit, and the sheet is the same height on all three tabs; Settings, genre and name rows keep a gap between a name and what follows; the book page's secondary buttons share one height and its note keeps its gap above the Want to read row; dialogs that offer a choice are as tall as their rows; a comic series' row on the statistics page is at least 48 dp high; the comic reader's title row in landscape keeps inside the status bar and the screen's edges, and its chips have a backing.
+- Phone, tablets and wide screens: the comic series page's details and buttons share the issue grid's left and right edges at every width, with the buttons beside the details when there is room for their labels on one line and under them when there is not; the player's text scroller ends in a gap, not through a line.
+- Phone, light theme: secondary buttons, tab rows and chips have an edge you can see, and a cover with no picture has a thin outline.
+- Web: on My Shelf the week's figures stay on one line at every width; the top bar stays in place when a long page is scrolled (it used to scroll away after one screen); the year page's biggest day shows its date and hours without a dot left at the end of a line; a comic series' row on the statistics and year pages no longer starts with a dot.
+
 ## 0.15.1 (2026-12-02)
 
 - Phone: the wordmark at the top of the app and on the sign-in screen reads "Unison".
@@ -10,6 +24,8 @@ Versions before 0.11.0 were not published: the first release in this repository 
 
 ## 0.15.0 (2026-12-02)
 
+- Upgrading the server: comics stay off until `.env` names a folder in `UNISON_COMICS`, which the compose file mounts read-only at `/comics`. Download the new `compose.yaml` and `.env.example` from `server/deploy/` and copy any new lines into your `.env`.
+- With comics on, the server finds panels for the whole library in the background, starting two minutes after it starts. On a large library the first pass takes hours, and an issue someone opens goes to the front. The comics shelf routes are `GET /api/me/comics/shelf` and `PUT` or `DELETE` on `/api/me/comics/shelf/series/{id}` and `/issues/{id}`.
 - The comic reader, on the phone and on the web, can show one panel at a time. The server works out the panels of every comic page in the background; double tap (phone) or double click (web) a panel to zoom to it with the rest dimmed, step with taps on the edges, swipes or the arrow keys, and leave by pinching out, double tapping the middle, pressing Escape or turning off the "Panel by panel" switch. Pages with no clear panels stay whole. The choice is remembered per person, and issues kept on the phone carry their panels for reading offline.
 - Phone: the app works in portrait and landscape, and a rotation keeps the page, typed text, open dialogs and playback. Wide screens show lists in columns and put a book's cover beside its details. Journal moved from the bottom bar to an icon in the top bar. Large system text no longer wraps tab labels or buttons or cuts the mini player, and a name in Settings is never cut beside its buttons.
 - Home shows up to three continue cards, one per kind (reading, listening, comics; a paired book that is both is one card with Read and Listen), newest first, in place of the single "Continue your story" hero, on the web (My Shelf) and the phone. The server's new `GET /api/me/continue` answers the list; an issue never opened shows 0%, and a cover with no picture never breaks its title inside a word.

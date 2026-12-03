@@ -26,8 +26,9 @@ class ComicsTest {
         val scanner = ComicScanner(library, store, catalog, archives, covers) { now }
         fun close() { catalog.connection.close(); root.deleteRecursively() }
 
-        fun issues(): List<ComicIssue> = store.visibleSeries().flatMap { store.issues(it.id) }
-        fun byName(name: String) = store.allIssues().first { File(it.path).name == name }
+        /** The visible issues with their page names (the store's lists leave those out). */
+        fun issues(): List<ComicIssue> = store.visibleSeries().flatMap { store.issues(it.id) }.map { store.issue(it.id)!! }
+        fun byName(name: String) = store.everyIssue().first { File(it.path).name == name }
         fun series(name: String) = store.visibleSeries().first { it.name == name }
     }
 
@@ -168,7 +169,7 @@ class ComicsTest {
         at(e, "Night Owl (2020)/Night Owl 002 (2020).cbr").renameTo(at(e, "Night Owl (2020)/Night Owl 002.cbz"))
         e.scanner.scan()
         assertEquals(before, e.issues().associate { it.numberLabel to it.id })
-        assertEquals(2, e.store.allIssues().size)
+        assertEquals(2, e.store.everyIssue().size)
     }
 
     @Test fun `ids follow the series folder's name, the group and the number`() = env { e ->
@@ -272,7 +273,7 @@ class ComicsTest {
         assertEquals(3, e.issues().size)
         assertTrue(e.scanner.acceptEmpty(ComicScanner.COMICS))
         e.scanner.scan()
-        assertEquals(0, e.issues().size); assertEquals(3, e.store.allIssues().count { it.missingSince != null })
+        assertEquals(0, e.issues().size); assertEquals(3, e.store.everyIssue().count { it.missingSince != null })
         assertFalse(e.scanner.emptied)
     }
 
@@ -390,6 +391,27 @@ class ComicsTest {
         assertEquals(mapOf("cafÃ©/p1.jpg" to 0, "cafÃ©/p2.jpg" to 1, "cafÃ©/p10.jpg" to 2), ComicCache.assign(listed, onDisk))
         // Counts that disagree: only what matches by name.
         assertEquals(mapOf("a/p1.jpg" to 0), ComicCache.assign(pages, listOf("a/p1.jpg", "x.jpg")))
+    }
+
+    @Test fun `an extraction that leaves a page without a file fails instead of being marked done`() {
+        val pages = listOf("a/p1.jpg", "a/p2.jpg", "a/p10.jpg")
+        assertEquals(3, ComicCache.assignAll(pages, listOf("a/p10.jpg", "a/p1.jpg", "a/p2.jpg", "readme.txt")).size)
+        val error = assertFailsWith<IllegalStateException> { ComicCache.assignAll(pages, listOf("a/p1.jpg", "x.jpg")) }
+        assertTrue(error.message!!.contains("2 of 3 pages"))
+    }
+
+    @Test fun `dropping an issue's folder waits for an unpacking that holds its lock`() = env { e ->
+        val archive = File(e.root, "slow.cbr").apply { writeBytes(ByteArray(10)) }
+        val inside = java.util.concurrent.CountDownLatch(1); val release = java.util.concurrent.CountDownLatch(1)
+        // The free-space check runs inside the lock `ensure` holds, so holding it there stands for a slow unpacking.
+        val cache = ComicCache(File(e.root, "slow-cache"), 1L shl 30, null) { inside.countDown(); release.await(); 10L shl 30 }
+        val unpacking = Thread { runCatching { cache.ensure("x", archive, "rar5", listOf("a.png")) } }.apply { start() }
+        assertTrue(inside.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        val dropped = Thread { cache.drop("x") }.apply { start() }
+        dropped.join(400)
+        assertTrue(dropped.isAlive, "drop must wait while the issue is being unpacked")
+        release.countDown(); unpacking.join(5000); dropped.join(5000)
+        assertFalse(dropped.isAlive)
     }
 
     @Test fun `an archive is not unpacked when the cache volume is short of room`() = env { e ->

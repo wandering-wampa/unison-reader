@@ -13,7 +13,9 @@ const el = (tag, attrs = {}, ...children) => {
 };
 const fmtClock = ms => { const s = Math.max(0, Math.round(ms / 1000)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' : '') + String(m).padStart(h ? 2 : 1, '0') + ':' + String(x).padStart(2, '0'); };
 const fmtHours = ms => { const h = ms / 3600000; return h >= 10 ? Math.round(h) + ' h' : h >= 1 ? h.toFixed(1) + ' h' : Math.round(ms / 60000) + ' min'; };
-const fmtLong = ms => { const m = Math.round(ms / 60000); return m >= 60 ? `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')} m` : `${m} min`; };
+// One rule for a percent (rounded down, 0 without a total, within 0 to 100 so that 100 only means finished) and one for a length of time; the phone and the server (core Figures) use the same.
+const pctOf = (done, total) => total > 0 && done > 0 ? Math.min(100, Math.floor(done * 100 / total)) : 0;
+const fmtLong = ms => { const m = Math.max(0, Math.round(ms / 60000)); return m >= 60 ? `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')} min` : `${m} min`; };
 const fmtDate = t => new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 // A notice that leads somewhere: stays longer, and a click goes there.
 const notice = (text, href, label) => { toast(`${text}  ·  ${label} ›`, 15000); const t = $('#toast'); t.style.cursor = 'pointer'; t.onclick = () => { t.hidden = true; location.hash = href; }; };
@@ -99,7 +101,7 @@ async function loadBookChapters(d) {
         list.push({ title: t.title, start });
       }
       if (list.length > 1) { if (list[0].start > 60000) list.unshift({ title: 'Front matter', start: 0 }); else list[0].start = 0; result = list; }
-    } catch {}
+    } catch (x) { console.warn(`The chapters of ${id} could not be placed from the book's contents; the audio's own are used`, x); }
   }
   cache.chapters.set(id, result);
   return result;
@@ -291,7 +293,7 @@ const places = {
   text(d, p) {
     if (!(p.passage > 0) && !(p.audio > 0)) return 'the beginning';
     if (p.audio > 0 && d.tracks?.length) return [chapterName(chapterAt(d, p.audio)), fmtClock(p.audio)].filter(Boolean).join(', ');
-    return d.work.passages ? `${Math.round(100 * p.passage / d.work.passages)}% through` : `sentence ${p.passage}`;
+    return d.work.passages ? `${pctOf(p.passage, d.work.passages)}% through` : `sentence ${p.passage}`;
   },
   ago(t) {
     const m = Math.round((Date.now() - t) / 60000), h = Math.round(m / 60), days = Math.round(m / 1440);
@@ -337,7 +339,7 @@ function card(w, line) {
 // A sync that ended badly says so in its status; the percent it holds is the share of the audio measured, not progress.
 const syncFailed = w => /^(Failed|Ebook could not be read)/.test(w.status || '');
 const syncLine = w => w.sync === 'ready' ? 'Synced' : w.sync === 'preparing' ? (syncFailed(w) ? w.status : w.syncedPercent > 0 ? `Syncing · ${w.syncedPercent}%` : w.status || 'Waiting to sync') : w.hasAudio ? 'Audiobook only' : 'Ebook only';
-const progressOf = (w, pos) => pos ? (w.passages > 0 && pos.passage > 0 ? Math.round(pos.passage * 100 / w.passages) : w.duration > 0 ? Math.round(pos.audio * 100 / w.duration) : 0) : 0;
+const progressOf = (w, pos) => pos ? (w.passages > 0 && pos.passage > 0 ? pctOf(pos.passage, w.passages) : w.duration > 0 ? pctOf(pos.audio, w.duration) : 0) : 0;
 const listRow = (href, cover, title, sub) => el('a', { class: 'row', href }, cover ? el('img', { class: 'cover', src: cover, alt: '', loading: 'lazy' }) : el('div', { class: 'cover' }), el('div', { class: 'grow' }, el('div', { class: 't' }, title), el('div', { class: 's' }, sub)), el('span', { class: 'muted' }, '›'));
 const icon = name => ({
   book: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 5h7a3 3 0 0 1 3 3v12a2 2 0 0 0-2-2H4z"/><path d="M20 5h-7a3 3 0 0 0-3 3v12a2 2 0 0 1 2-2h8z"/></svg>',
@@ -456,7 +458,7 @@ async function continueCard(it, byId) {
   if (it.kind === 'comic') {
     const c = it.comic;
     const no = c.numberLabel ? (/^\d[\d.]*$/.test(c.numberLabel) ? '#' : '') + c.numberLabel : '', ser = `${c.seriesName} ${no}`.trim();
-    pct = c.pages > 0 && c.page > 0 ? Math.min(100, Math.round((c.page + 1) * 100 / c.pages)) : 0;
+    pct = c.pages > 0 && c.page > 0 ? pctOf(c.page + 1, c.pages) : 0;
     href = `#/comic/${c.issue}/${c.page + 1}`; title = c.title || ser;
     sub = [c.title ? ser : '', c.writers].filter(Boolean).join(' · ');
     left = `Page ${c.page + 1} of ${c.pages}`; right = `${pct}%`;
@@ -828,7 +830,7 @@ async function comicSeriesPage(id, folder = "") {
     const ok = i.status === 'ready', name = issueText(i);
     const link = el(ok ? 'a' : 'div', ok ? { class: 'ilink', href: `#/comic/${i.id}` } : { class: 'ilink', 'aria-disabled': 'true' }, comicCover(ok ? i.id : null, ''), el('div', { class: 't' }, name),
       !ok ? el('div', { class: 's' }, 'Cannot be read') : i.done ? el('div', { class: 's' }, 'Read')
-        : i.page > 0 ? [el('div', { class: 's live' }, `Page ${i.page + 1} of ${i.pages}`), el('div', { class: 'bar' }, el('i', { style: `width:${Math.round((i.page + 1) * 100 / i.pages)}%` }))] : null);
+        : i.page > 0 ? [el('div', { class: 's live' }, `Page ${i.page + 1} of ${i.pages}`), el('div', { class: 'bar' }, el('i', { style: `width:${pctOf(i.page + 1, i.pages)}%` }))] : null);
     // A single issue goes on the shelf only when its series is not there and the series has more than one issue.
     const alone = ok && cshelf.enabled && !seriesOn() && data.issues.filter(x => x.status === 'ready').length > 1, on = alone && shelvedIssue(i.id);
     return el('div', { class: 'card icard' + (ok ? '' : ' dim') }, link,
@@ -999,7 +1001,7 @@ async function listenView(id, play) {
 // ---------------------------------------------------------------- Highlights
 // One book's marks as Markdown: highlights as quotes with their notes, then bookmarks. `chapterOf` names a sentence's chapter when known.
 function marksMarkdown(title, author, total, marks, chapterOf) {
-  const where = m => [chapterOf?.(m.passage), total ? Math.round(m.passage * 100 / total) + '%' : null].filter(Boolean).join(' · ');
+  const where = m => [chapterOf?.(m.passage), total ? pctOf(m.passage, total) + '%' : null].filter(Boolean).join(' · ');
   const sorted = [...marks].sort((a, b) => a.passage - b.passage);
   const hl = sorted.filter(m => m.kind === 'highlight'), bm = sorted.filter(m => m.kind === 'bookmark');
   const out = [`# ${title}`, author ? `*${author}*` : null, ''];
@@ -1027,7 +1029,7 @@ async function highlightsView() {
       el('div', { class: 'grow' },
         el('div', { class: 'quote' + (m.kind === 'highlight' ? ' hl' : '') }, m.kind === 'bookmark' ? 'Bookmark · ' : '', m.text || '…'),
         m.note ? el('div', { class: 'note' }, m.note) : null,
-        el('div', { class: 's' }, [b.passages ? Math.round(m.passage * 100 / b.passages) + '%' : null, m.created ? new Date(m.created).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : null].filter(Boolean).join(' · ')))))));
+        el('div', { class: 's' }, [b.passages ? pctOf(m.passage, b.passages) + '%' : null, m.created ? new Date(m.created).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : null].filter(Boolean).join(' · ')))))));
   }
   show(nodes);
 }
@@ -1088,7 +1090,7 @@ async function yearView(year) {
   await sessions.flush(false);
   const r = await api('/api/me/year' + (/^\d{4}$/.test(year || '') ? '/' + year : ''));
   const name = store.user?.name || (await api('/api/me')).user.name;
-  const stat = (label, value) => el('div', { class: 'stat' }, el('b', {}, value), el('span', { class: 'muted' }, label));
+  const stat = (label, value, cls) => el('div', { class: 'stat' }, el('b', cls ? { class: cls } : {}, value), el('span', { class: 'muted' }, label));
   const canvas = el('canvas', { class: 'poster', 'aria-label': `Your ${r.year} in review, as an image` });
   const file = `Unison ${r.year} - ${name}.png`;
   const blob = () => new Promise(done => canvas.toBlob(done, 'image/png'));
@@ -1104,7 +1106,7 @@ async function yearView(year) {
       el('div', { class: 'col' }, canvas, el('div', { class: 'chips' }, save, copy)),
       el('div', { class: 'col grow' },
         el('div', { class: 'stats', style: 'margin-top:0' }, stat('With books', fmtHours(r.listenMs + r.readMs)), stat('Listening', fmtHours(r.listenMs)), stat('Reading', fmtHours(r.readMs)), stat('Finished', r.finished.length), stat('Days with books', r.daysActive), stat('Longest streak', `${r.longestStreak} ${r.longestStreak === 1 ? 'day' : 'days'}`),
-          r.busiestDay ? stat('Biggest day', `${new Date(r.busiestDay.date + 'T12:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · ${fmtHours(r.busiestDay.listenMs + r.busiestDay.readMs)}`) : null,
+          r.busiestDay ? stat('Biggest day', [el('span', {}, new Date(r.busiestDay.date + 'T12:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' })), el('span', {}, fmtHours(r.busiestDay.listenMs + r.busiestDay.readMs))], 'pair') : null,
           r.topHour >= 0 ? stat('Favourite hour', hourName(r.topHour)) : null),
         el('div', { class: 'section', style: 'margin-top:26px' }, el('h2', {}, 'Month by month')),
         el('div', { class: 'days tall months' }, r.months.map(m => el('i', { class: m.listenMs + m.readMs ? '' : 'empty', style: `height:${Math.max(2, (m.listenMs + m.readMs) / maxMonth * 100)}%`, title: `${monthName(m.month)}: ${fmtHours(m.listenMs)} listening · ${fmtHours(m.readMs)} reading` }))),
@@ -1112,7 +1114,7 @@ async function yearView(year) {
     r.finished.length ? [el('div', { class: 'section' }, el('h2', {}, `Finished in ${r.year}`), el('span', { class: 'muted' }, r.finished.length)),
       el('div', { class: 'list' }, r.finished.map(b => listRow(`#/book/${b.work}`, coverUrl(b.work), b.title, `${b.author}  ·  ${new Date(b.finishedAt).toLocaleDateString(undefined, { month: 'long', day: 'numeric' })}`)))] : [],
     r.books.length ? [el('div', { class: 'section' }, el('h2', {}, 'Most time with')),
-      el('div', { class: 'list' }, r.books.map(b => listRow(statHref(b.work), b.work.startsWith('comic:') ? null : coverUrl(b.work), b.title, `${b.author}  ·  ${fmtHours(b.listenMs)} listening · ${fmtHours(b.readMs)} reading`)))] : [],
+      el('div', { class: 'list' }, r.books.map(b => listRow(statHref(b.work), b.work.startsWith('comic:') ? null : coverUrl(b.work), b.title, [b.author, `${fmtHours(b.listenMs)} listening · ${fmtHours(b.readMs)} reading`].filter(Boolean).join('  ·  '))))] : [],
     el('div', { class: 'section' }, el('h2', {}, 'Every day, every year'), el('span', { class: 'muted' }, 'a square per day; darker is longer')),
     r.years.slice().sort((a, b) => b - a).map(y => el('div', { class: 'heatyear' }, el('a', { class: 'muted', href: `#/stats/year/${y}` }, String(y)), heatmap(y, byDate))));
   await drawPoster(canvas, r, name);
@@ -1130,7 +1132,7 @@ async function statsView() {
     el('div', { class: 'section' }, el('h2', {}, 'Last four weeks'), el('span', { class: 'muted' }, 'a bar per day')),
     el('div', { class: 'days tall' }, days.map(d => el('i', { class: d.listenMs + d.readMs ? '' : 'empty', style: `height:${Math.max(2, (d.listenMs + d.readMs) / max * 100)}%`, title: `${d.date}: ${tot(d)}` }))),
     el('div', { class: 'section' }, el('h2', {}, 'Most time with')),
-    el('div', { class: 'list' }, r.books.slice(0, 10).map(b => listRow(statHref(b.work), null, b.title, `${b.author}  ·  ${tot(b)}`))));
+    el('div', { class: 'list' }, r.books.slice(0, 10).map(b => listRow(statHref(b.work), null, b.title, [b.author, tot(b)].filter(Boolean).join('  ·  ')))));
 }
 
 // Account: who I am, my password, my signed-in devices, the site's look; the household for admins.
@@ -1390,7 +1392,7 @@ async function announceArrivals() {
     const fresh = seen ? mine.filter(q => !seen.includes(q.id)) : [];
     if (fresh.length === 1) notice(`${fresh[0].title} is in the library now`, fresh[0].work ? `#/book/${fresh[0].work}` : '#/wanted', 'Open');
     else if (fresh.length) notice(`${fresh.length} books you asked for are in the library now`, '#/wanted', 'See');
-  } catch {}
+  } catch (x) { console.warn('The wanted list could not be checked for arrivals', x); }
 }
 
 // The wanted list: books the library does not have yet. Anyone asks; an admin settles; the scanner notices arrivals.
@@ -1536,7 +1538,7 @@ async function route() {
   drawWho();
   if (!store.user) api('/api/me').then(m => { store.user = m.user; drawWho(); }).catch(() => {});
   closeWhoMenu();
-  comicsList().catch(() => {});
+  comicsList().catch(x => console.warn('The comics list could not be loaded; the Comics tab stays as it was', x));
   const parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
   document.body.classList.toggle('reading', parts[0] === 'read' || parts[0] === 'comic');
   if (parts[0] !== 'read' && parts[0] !== 'comic') announceArrivals();

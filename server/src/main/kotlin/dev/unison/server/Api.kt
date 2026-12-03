@@ -6,9 +6,11 @@ import io.ktor.http.Cookie
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.plugins.BadRequestException
 import io.ktor.server.plugins.origin
 import io.ktor.server.request.httpMethod
 import io.ktor.serialization.kotlinx.json.json
+import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.util.AttributeKey
 import io.ktor.server.application.ApplicationCallPipeline
@@ -83,8 +85,15 @@ internal val TokenKey = AttributeKey<String>("token")
  * never accepted in the query string, so they never reach a log.
  */
 fun api(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, users: Users, stats: Stats, lists: Lists, rescan: () -> Unit, comics: ComicLibrary? = null) {
-    val lookup = MetaLookup()
     embeddedServer(Netty, port = config.port, host = "0.0.0.0") {
+        unisonModule(config, catalog, scanner, sync, users, stats, lists, rescan, comics)
+    }.start(wait = true)
+}
+
+/** The application itself: plugins, the web client and every route. [api] runs it on Netty; the route tests run it on Ktor's test host. */
+fun Application.unisonModule(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, users: Users, stats: Stats, lists: Lists, rescan: () -> Unit, comics: ComicLibrary? = null) {
+    val lookup = MetaLookup()
+    run {
         install(ContentNegotiation) { json(Json { encodeDefaults = true; ignoreUnknownKeys = true }) }
         // Headers for every response: the page may not be framed, types are not sniffed, and scripts come from here only.
         intercept(ApplicationCallPipeline.Plugins) {
@@ -99,6 +108,9 @@ fun api(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, u
         install(CallLogging) { level = Level.INFO; filter { it.request.path().startsWith("/api") && !it.request.path().contains("/audio/") } }
         install(StatusPages) {
             exception<IllegalArgumentException> { call, e -> call.respond(HttpStatusCode.BadRequest, Message(e.message ?: "Bad request")) }
+            // A body that is not the JSON the route reads (a missing field, a wrong type) is the caller's mistake, not a failure here.
+            exception<BadRequestException> { call, _ -> call.respond(HttpStatusCode.BadRequest, Message("The request could not be read")) }
+            exception<Forbidden> { call, e -> call.respond(HttpStatusCode.Forbidden, Message(e.message ?: "Not allowed")) }
             exception<Throwable> { call, e -> call.application.environment.log.error("Request failed", e); call.respond(HttpStatusCode.InternalServerError, Message(e.message ?: e.javaClass.simpleName)) }
         }
         routing {
@@ -507,11 +519,13 @@ fun api(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, u
                 route("{...}") { handle { call.respond(HttpStatusCode.NotFound, Message("Not found")) } }
             }
         }
-    }.start(wait = true)
+    }
 }
 
 private fun requireAdmin(call: ApplicationCall) = requireAdminRole(call.user.role)
-internal fun requireAdminRole(role: String) { if (role != "admin") throw IllegalArgumentException("Only an admin can do that") }
+internal fun requireAdminRole(role: String) { if (role != "admin") throw Forbidden("Only an admin can do that") }
+/** The signed-in person may not do this: answered 403. */
+class Forbidden(message: String) : RuntimeException(message)
 /** Starting a sync is open to the household; pausing one or wiping its alignment to start again is an admin's. */
 internal fun requireSyncRights(role: String, restart: Boolean, pause: Boolean = false) { if (restart || pause) requireAdminRole(role) }
 

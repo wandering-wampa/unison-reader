@@ -507,7 +507,7 @@ function applyStyle(style){
     if(!style.scroll){releaseScroll();clearScrolledOverrides()}
     renderer.setAttribute('flow',style.scroll?'scrolled':'paginated')
     if(!style.scroll)setTimeout(clearScrolledOverrides,0)
-    renderer.setAttribute('max-column-count','1');renderer.setAttribute('max-inline-size','900')
+    renderer.setAttribute('max-column-count','1');setMaxInline(renderer)
     // Room for a running head (chapter) and foot (progress, title) that are part of the page; the
     // scrolled flow keeps the same vertical spacing so switching flows does not move the text.
     renderer.setAttribute('margin','34px')
@@ -543,6 +543,10 @@ function applyStyle(style){
     if(selected>=0)styleTimer=setTimeout(()=>window.readerGo(selected,highlightActive,false),180)
 }
 // The side margin as a share of the page, which depends on the page's width: laid again whenever that changes.
+// The text column is at most 900 px, centred. The attribute needs a unit to mean anything to the paginator's stylesheet, but with one the
+// side gaps are taken out of the 900: from 940 px of window up (a tablet) the cap is set, below it (a phone, the owner's included)
+// the value stays the one it always had, which the stylesheet ignored, so a phone's text is laid out exactly as before.
+const setMaxInline=renderer=>{const want=innerWidth>940?'900px':'900';if(renderer.getAttribute('max-inline-size')!==want)renderer.setAttribute('max-inline-size',want)}
 const gapFor=style=>`${Math.min(40,200*style.margin/Math.max(200,innerWidth))}%`
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
 // ---- A change of the window's size (a rotation) ----
@@ -640,7 +644,7 @@ window.readerLastResize=()=>JSON.stringify(lastResize)
 window.addEventListener('resize',()=>{
     try{
         // The page's width changed, so the side margin (a share of it) is worked out again; the cache renderer also paints its next pages afresh.
-        if(view?.renderer&&appearance?.margin!==undefined)view.renderer.setAttribute('gap',gapFor(appearance))
+        if(view?.renderer&&appearance?.margin!==undefined){view.renderer.setAttribute('gap',gapFor(appearance));setMaxInline(view.renderer)}
         if(info?.cacheOnly){cacheStyleKey='';return}
         if(info&&view){beginResize();resizeSeen=true}
     }catch(e){}

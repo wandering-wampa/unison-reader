@@ -462,7 +462,7 @@ class PlaybackService : MediaLibraryService() {
             persist()
             // The new book's own place is read before anything about the player changes, and the player is loaded
             // already standing there: replacing a book that is playing stops it, and that stop must never be saved
-            // as the new book's position (it used to reset the new book to its beginning).
+            // as the new book's position, which would send it back to its beginning.
             val (index, position) = startOf(selected, state.audio(selected.id))
             book = selected
             state.active = selected.id

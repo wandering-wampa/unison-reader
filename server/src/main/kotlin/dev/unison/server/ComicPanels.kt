@@ -82,16 +82,27 @@ class ComicPanels(
     fun store(issue: ComicIssue, pages: Map<Int, PanelPage>) {
         if (pages.isEmpty()) return
         synchronized(db) {
-            db.prepareStatement(
-                "INSERT INTO comic_panels (issue, page, stamp, version, width, height, confidence, panels, note) VALUES (?,?,?,?,?,?,?,?,?) " +
-                    "ON CONFLICT(issue, page) DO UPDATE SET stamp = excluded.stamp, version = excluded.version, width = excluded.width, height = excluded.height, confidence = excluded.confidence, panels = excluded.panels, note = excluded.note",
-            ).use { p ->
-                for ((n, page) in pages) {
-                    p.setString(1, issue.id); p.setInt(2, n); p.setLong(3, issue.stamp); p.setInt(4, version); p.setInt(5, page.width); p.setInt(6, page.height)
-                    p.setDouble(7, round(page.confidence)); p.setString(8, encode(page.panels)); p.setString(9, page.note)
-                    p.addBatch()
+            // One transaction for the batch. Inside one already open (autoCommit off) the caller's commit decides: nothing is committed or rolled back here.
+            val own = db.autoCommit
+            if (own) db.autoCommit = false
+            try {
+                db.prepareStatement(
+                    "INSERT INTO comic_panels (issue, page, stamp, version, width, height, confidence, panels, note) VALUES (?,?,?,?,?,?,?,?,?) " +
+                        "ON CONFLICT(issue, page) DO UPDATE SET stamp = excluded.stamp, version = excluded.version, width = excluded.width, height = excluded.height, confidence = excluded.confidence, panels = excluded.panels, note = excluded.note",
+                ).use { p ->
+                    for ((n, page) in pages) {
+                        p.setString(1, issue.id); p.setInt(2, n); p.setLong(3, issue.stamp); p.setInt(4, version); p.setInt(5, page.width); p.setInt(6, page.height)
+                        p.setDouble(7, round(page.confidence)); p.setString(8, encode(page.panels)); p.setString(9, page.note)
+                        p.addBatch()
+                    }
+                    p.executeBatch()
                 }
-                p.executeBatch()
+                if (own) db.commit()
+            } catch (e: Throwable) {
+                if (own) runCatching { db.rollback() }
+                throw e
+            } finally {
+                if (own) db.autoCommit = true
             }
         }
     }

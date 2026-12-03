@@ -9,7 +9,7 @@ class SyncRightsTest {
         requireSyncRights("admin", restart = false)
         requireSyncRights("admin", restart = true)
         requireSyncRights("admin", restart = false, pause = true)
-        assertFailsWith<IllegalArgumentException> { requireSyncRights("member", restart = true) }
-        assertFailsWith<IllegalArgumentException> { requireSyncRights("member", restart = false, pause = true) }
+        assertFailsWith<Forbidden> { requireSyncRights("member", restart = true) }
+        assertFailsWith<Forbidden> { requireSyncRights("member", restart = false, pause = true) }
     }
 }

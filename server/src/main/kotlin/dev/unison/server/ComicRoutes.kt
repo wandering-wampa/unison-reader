@@ -96,7 +96,6 @@ fun Route.comicRoutes(lib: ComicLibrary?, users: Users, clock: () -> Long = Syst
         val i = issueOf(call) ?: return@get unknown(call)
         if (!i.ready) return@get call.respond(HttpStatusCode.NotFound, Message("No pages"))
         val withPanels = call.request.queryParameters["panels"] == "1" && lib.panels.enabled
-        call.response.header(HttpHeaders.ETag, if (withPanels) "\"${i.stamp}-download-panels-${lib.panels.version}\"" else "\"${i.stamp}-download\"")
         call.response.header(HttpHeaders.CacheControl, "private, no-store")
         call.response.header(HttpHeaders.ContentDisposition, ContentDisposition.Attachment.withParameter(ContentDisposition.Parameters.FileName, "issue-${i.id}.zip").toString())
         try {
@@ -136,7 +135,7 @@ fun Route.comicRoutes(lib: ComicLibrary?, users: Users, clock: () -> Long = Syst
         val body = call.receive<ComicPositionIn>()
         require(body.page >= 0) { "Page must not be negative" }
         val base = call.request.queryParameters["base"]?.toLongOrNull()
-        val (saved, place) = comics.savePlace(call.user.id, i, body.device.ifBlank { device(call) }, body.name.ifBlank { deviceNameOf(call) }, body.page, base, clock())
+        val (saved, place) = comics.savePlace(call.user.id, i, body.device.take(MAX_NAME).ifBlank { device(call) }, body.name.take(MAX_NAME).ifBlank { deviceNameOf(call) }, body.page, base, clock())
         call.respond(if (saved) HttpStatusCode.OK else HttpStatusCode.Conflict, place)
     }
 
@@ -151,6 +150,9 @@ fun Route.comicRoutes(lib: ComicLibrary?, users: Users, clock: () -> Long = Syst
 }
 
 private const val CACHE = "private, max-age=86400"
+
+/** A device id or name sent by a client is cut to the length the token list keeps device names at. */
+private const val MAX_NAME = 60
 
 private fun seriesRow(s: ComicSeries, issues: List<ComicIssue>, places: Map<String, ComicPlace>): ComicSeriesRow {
     val cover = issues.firstOrNull { it.grp == "" && it.ready } ?: issues.firstOrNull { it.ready }
@@ -178,10 +180,12 @@ private suspend fun sendPage(call: ApplicationCall, lib: ComicLibrary, issue: Co
     catch (e: Throwable) { log.warn("Page $n of ${java.io.File(issue.path).name} could not be read: ${e.message}"); return call.respond(HttpStatusCode.InternalServerError, Message("This page could not be read")) }
     call.response.header(HttpHeaders.ETag, etag)
     call.response.header(HttpHeaders.CacheControl, CACHE)
-    page.use {
+    // The archive stays open until the bytes are written, whenever the engine writes them; the stream's own producer closes it.
+    try {
         if (page.file != null) call.respond(LocalFileContent(page.file, page.type))
-        else call.respondOutputStream(page.type, HttpStatusCode.OK) { copyLimited(page.input!!, this) }
-    }
+        else call.respondOutputStream(page.type, HttpStatusCode.OK) { page.use { copyLimited(page.input!!, this) } }
+    } catch (t: Throwable) { page.close(); throw t }
+    if (page.file != null) page.close()
 }
 
 private fun copyLimited(from: InputStream, to: OutputStream) {

@@ -16,7 +16,7 @@ I built it for my own household's library and it's shared as it is. The [Status]
 
 ## Pairing, syncing and reading
 
-You point the server at two folders: a folder of ebooks (a Calibre library, or just EPUB files) and a folder of audiobooks. It reads them and never writes to either. A third folder of comics (CBZ and CBR archives) is optional and is read the same way. The server matches each audiobook to its ebook by title, author and series. The ones it can't match show up in a list, and an admin pairs them by hand.
+You point the server at two folders: a folder of ebooks (a Calibre library, or just EPUB files) and a folder of audiobooks. It reads them and never writes to either. A third folder of comics (`.cbz`, `.cbr`, `.zip` and `.rar` files) is optional and is read the same way. The server matches each audiobook to its ebook by title, author and series. The ones it can't match show up in a list, and an admin pairs them by hand.
 
 For each pair, the server runs the audio through NVIDIA's QuartzNet 15x5, a small English speech-recognition model, and lines what it hears up against the book's text. That gives a start and end time for nearly every sentence. The model runs on the server's own processor, with no graphics card, and no audio or text leaves the machine. It knows only the English alphabet, so narration follow is for books in English. A thirty-hour audiobook takes about twenty minutes on a six-core laptop processor. A sentence it can't place is left unmatched. Nothing is guessed from page position or elapsed time. [How the alignment works](docs/ALIGNMENT.md) has the method and the measurements.
 
@@ -57,7 +57,7 @@ Comics are optional. Give the server a comics folder and the app and the web cli
   <img src="docs/screenshots/web-shelf-finished.jpg" width="60%" alt="My shelf on the web with the Finished section open, listing three finished books">
 </p>
 
-Two smaller things. People can ask for books the library doesn't have, and the request is marked as arrived when the book turns up. Reading and listening time is counted per person, with streaks and a one-page review of the year that you can save as a picture.
+Anyone in the house can ask for a book the library doesn't have, and the request is marked as arrived when a scan finds it. Reading and listening time is counted for each person, with streaks and a one-page review of the year that can be saved as a picture.
 
 <p align="center">
   <img src="docs/screenshots/web-year.jpg" width="60%" alt="The year in review on the web">
@@ -102,7 +102,7 @@ This needs the Compose plugin (the command is `docker compose`, not `docker-comp
 
 To build the image yourself instead, run `docker build -t unisonserver:local .` in a clone of this repository and set `UNISON_IMAGE=unisonserver:local` in `.env`.
 
-[The server guide](docs/SERVER.md) covers the settings, the first sign-in, updating and putting a reverse proxy in front of it.
+[The server guide](docs/SERVER.md) covers the settings, the first sign-in, people and devices, updating, backups, a reverse proxy and comics.
 
 ## Download
 
@@ -110,7 +110,9 @@ The APK is on the [Releases page](https://github.com/wandering-wampa/unison-read
 
 ## Documentation
 
-- [Running the server: setup, settings, design, API](docs/SERVER.md)
+- [Running the server: setup, settings, people, backups, comics](docs/SERVER.md)
+- [The HTTP API](docs/API.md)
+- [Why the server behaves as it does](docs/SERVER_DESIGN.md)
 - [Building the apps and the server](docs/BUILD.md)
 - [How the alignment works](docs/ALIGNMENT.md)
 - [Testing](docs/TESTING.md)

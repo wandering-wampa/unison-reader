@@ -339,8 +339,7 @@ class FormattedReader(
         evaluateJavascript("window.readerToc()") { result ->
             runCatching {
                 val labels = JSONArray(JSONTokener(result).nextValue().toString())
-                com.google.android.material.dialog
-                    .MaterialAlertDialogBuilder(context)
+                UnisonDialogBuilder(context)
                     .setTitle("Contents")
                     .setItems(Array(labels.length()) { labels.getString(it) }) { _, index ->
                         evaluateJavascript("window.readerTocGo($index)", null)

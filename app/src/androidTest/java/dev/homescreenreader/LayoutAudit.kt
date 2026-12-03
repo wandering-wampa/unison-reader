@@ -33,6 +33,7 @@ import java.util.Locale
  *  - `out-of-bounds`: a text or control beyond the screen's width, beyond its parent's width, under a system bar or cutout, or
  *    (outside a vertical scroller) beyond the screen's height.
  *  - `overlap`: two clickable views, neither an ancestor of the other, whose visible rectangles intersect by more than 2 dp both ways.
+ *  - `transport-whole`: a button of the player's transport row ([SqueezeRow]) whose visible part is smaller than the button, at scroll zero.
  *  - `tap-target`: a clickable view under 48 dp in width or height (its own size, unless its parent has a TouchDelegate).
  *
  * Views below the fold of a scroller are audited too (their layout does not depend on the scroll position): sizes and lines
@@ -61,10 +62,16 @@ class LayoutAudit(
         const val WIDE_SHEET_DP = 640
         /** big-cover: a CoverSlot may not be wider than this (dp). */
         const val BIG_COVER_DP = 240
+        /** big-cover: the Now listening page's cover (in a box in a [ListeningStage]) may be this wide (dp). */
+        const val PLAYER_COVER_DP = 340
         /** bar-spread: a bottom-bar tab cell may not be wider than this (dp). */
         const val BAR_CELL_DP = 168
         /** The bottom bar's tabs, by content description (`MainActivity.bottomBar`). */
         val BAR_TABS = setOf("Home", "eBooks", "Audiobooks", "Comics")
+        /** bar-spread: the mini player card may not be wider than this (dp), four tabs' worth (`MainActivity.miniPlayer`). */
+        const val MINI_CARD_DP = 672
+        /** The mini player card's content description. */
+        const val MINI_CARD_DESCRIPTION = "Open audiobook player"
     }
 
     class Node(
@@ -83,12 +90,17 @@ class LayoutAudit(
             setOf("text-cut"),
             "a book, series, author, narrator, genre, chapter or other text that comes from the library has no natural limit and may ellipsize or wrap to a cut line",
             "2026-12-01",
-        ) { n, _ -> (n.view as? TextView)?.let { isLibraryText(norm(it.text)) } == true },
+        ) { n, _ -> (n.view as? TextView)?.let { isLibraryText(norm(it.text)) || it.contentDescription?.let { d -> isLibraryText(norm(d)) } == true } == true },   // a caption with a word cut carries its whole text as its description
         Allowed(
             setOf("out-of-bounds"),
             "a row of chips or tabs inside a horizontal scroller is meant to run past the edge and scroll sideways",
             "2026-12-01",
         ) { n, _ -> n.scrollH },
+        Allowed(
+            setOf("wide-control"),
+            "the Finished fold header on My shelf spans the grid it opens",
+            "2026-12-02",
+        ) { n, _ -> n.view is LinearLayout && n.view.contentDescription?.toString()?.startsWith("Finished, ") == true },
         Allowed(
             setOf("overlap"),
             "the ebook reader's page is a WebView that fills the screen under the controls drawn over it",
@@ -243,6 +255,13 @@ class LayoutAudit(
                 }
             }
 
+            // transport-whole: the Now listening page's transport row (previous, -15s, play, +30s, next) is whole on the first screen
+            if (clickable && v.parent is SqueezeRow) {
+                val seen = Rect()
+                if (!v.getGlobalVisibleRect(seen) || seen.width() < v.width - 1 || seen.height() < v.height - 1)
+                    fail("transport-whole", n, null, "${name(v)} of the transport row is cut or out of sight on the first screen: ${if (seen.isEmpty) "none" else "${dp(seen.width())} x ${dp(seen.height())} dp"} of ${dp(v.width)} x ${dp(v.height)} dp shows")
+            }
+
             // tap-target
             if (clickable && (v.width < bigger || v.height < bigger) && (v.parent as? View)?.touchDelegate == null)
                 fail("tap-target", n, null, "${name(v)} is ${dp(v.width)} x ${dp(v.height)} dp, under 48 dp")
@@ -254,10 +273,13 @@ class LayoutAudit(
                     fail("wide-text", n, null, "${name(v)} has ${tv.lineCount} lines and is ${dp(v.width)} dp wide, over $WIDE_TEXT_DP dp")
                 if ((v is Button || v is EditText || v is SeekBar || clickable) && w > WIDE_CONTROL_DP)
                     fail("wide-control", n, null, "${name(v)} is ${dp(v.width)} dp wide, over $WIDE_CONTROL_DP dp")
-                if (v is CoverSlot && w > BIG_COVER_DP)
-                    fail("big-cover", n, null, "${name(v)} is ${dp(v.width)} x ${dp(v.height)} dp, over $BIG_COVER_DP dp wide")
+                val limit = if (v is CoverSlot && v.parent?.parent is ListeningStage) PLAYER_COVER_DP else BIG_COVER_DP
+                if (v is CoverSlot && w > limit)
+                    fail("big-cover", n, null, "${name(v)} is ${dp(v.width)} x ${dp(v.height)} dp, over $limit dp wide")
                 if (isBarCell(v) && w > BAR_CELL_DP)
                     fail("bar-spread", n, null, "${name(v)} is ${dp(v.width)} dp wide, over $BAR_CELL_DP dp")
+                if (v is LinearLayout && v.isClickable && v.contentDescription?.toString() == MINI_CARD_DESCRIPTION && w > MINI_CARD_DP)
+                    fail("bar-spread", n, null, "the mini player card is ${dp(v.width)} dp wide, over $MINI_CARD_DP dp")
             }
         }
 

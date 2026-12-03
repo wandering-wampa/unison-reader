@@ -7,13 +7,24 @@ import java.net.URLEncoder
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Talks to UnisonServer: the library it holds, the files it serves, and the reading position it keeps. */
 /**
- * Debug builds only, for testing a book the server is still syncing when none is: the work named here is shown as
- * half-synced (shelf "preparing", this percent, the first part of its alignment). Set from the `debug` preferences
- * (`simulatePreparing` = "<work id>:<percent>"); never set in a release build.
+ * An HTTP answer that was not a success. `status` is the code; `ownJson` is true when the body was this server's own error
+ * (a JSON object with a "message"), false for an empty body or a page from something in front of it (a reverse proxy), so a
+ * 404 can be told from "this server has no such thing". `what` is the path or the thing asked for. Still an
+ * [IllegalStateException] with the "Server answered N for what: message" text, for the places that only show it.
  */
-object DebugServer { @Volatile var preparing: Pair<String, Int>? = null }
+class ServerRefusal(val status: Int, val what: String, val ownJson: Boolean, val detail: String = "") :
+    IllegalStateException("Server answered $status for $what" + if (detail.isNotBlank()) ": $detail" else "") {
+    companion object {
+        /** The refusal for an answer with this body; `detail` is the server's own message when it sent one. */
+        fun of(status: Int, what: String, body: String): ServerRefusal {
+            val own = runCatching { JSONObject(body).takeIf { it.has("message") }?.getString("message") }.getOrNull()
+            return ServerRefusal(status, what, own != null, own?.take(120) ?: "")
+        }
+    }
+}
+
+/** Talks to UnisonServer: the library it holds, the files it serves, and the reading position it keeps. */
 
 class ServerClient(base: String, private val token: String, private val device: String) {
     val base = normalize(base)
@@ -90,9 +101,7 @@ class ServerClient(base: String, private val token: String, private val device: 
 
     fun alignment(id: String): List<Anchor> {
         val a = JSONArray(text("/api/works/$id/alignment"))
-        val all = List(a.length()) { i -> val x = a.getJSONObject(i); Anchor(x.getInt("passage"), x.getLong("start"), x.getLong("end"), x.getDouble("confidence")) }
-        val sim = DebugServer.preparing?.takeIf { it.first == id } ?: return all
-        return all.sortedBy { it.passage }.take(all.size * sim.second / 100)
+        return List(a.length()) { i -> val x = a.getJSONObject(i); Anchor(x.getInt("passage"), x.getLong("start"), x.getLong("end"), x.getDouble("confidence")) }
     }
 
     fun position(id: String): Position? = runCatching { position(JSONObject(text("/api/works/$id/position"))) }.getOrNull()?.takeIf { it.updated > 0 }
@@ -202,7 +211,7 @@ class ServerClient(base: String, private val token: String, private val device: 
             c.outputStream.use { it.write(JSONObject().put("passage", passage).put("audio", audio).toString().toByteArray()) }
             val code = c.responseCode
             val answer = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.readText().orEmpty()
-            check(code in 200..299 || code == 409) { "Server answered $code for the position" }
+            if (code !in 200..299 && code != 409) throw ServerRefusal.of(code, "the position", answer)
             return Saved(code != 409, position(JSONObject(answer)))
         } finally { c.disconnect() }
     }
@@ -236,12 +245,12 @@ class ServerClient(base: String, private val token: String, private val device: 
     class ComicSaved(val saved: Boolean, val place: ComicPlace)
 
     /** The raw answer of `GET /api/comics`, or null when the server has no such route (an older server: no comics). */
-    fun comicsJson(): String? = try { text("/api/comics") } catch (e: IllegalStateException) { if (e.message.orEmpty().startsWith("Server answered 404")) null else throw e }
+    fun comicsJson(): String? = try { text("/api/comics") } catch (e: ServerRefusal) { if (e.status == 404) null else throw e }
     fun comicSeriesJson(id: String): String = text("/api/comics/series/$id")
     fun comicContinueJson(): String = text("/api/comics/continue")
 
     /** The raw answer of GET /api/me/continue, or null when the server has no such route (an older server). */
-    fun continueJson(): String? = try { text("/api/me/continue") } catch (e: IllegalStateException) { if (e.message.orEmpty().startsWith("Server answered 404")) null else throw e }
+    fun continueJson(): String? = try { text("/api/me/continue") } catch (e: ServerRefusal) { if (e.status == 404) null else throw e }
     fun comicIssue(id: String): ComicIssueDetail = comicIssueDetail(JSONObject(text("/api/comics/issues/$id")))
     fun comicPosition(id: String): ComicPlace = comicPlace(JSONObject(text("/api/comics/issues/$id/position")))
 
@@ -253,14 +262,14 @@ class ServerClient(base: String, private val token: String, private val device: 
             c.outputStream.use { it.write(JSONObject().put("page", page).toString().toByteArray()) }
             val code = c.responseCode
             val answer = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.readText().orEmpty()
-            check(code in 200..299 || code == 409) { "Server answered $code for the place" }
+            if (code !in 200..299 && code != 409) throw ServerRefusal.of(code, "the place", answer)
             return ComicSaved(code != 409, comicPlace(JSONObject(answer)))
         } finally { c.disconnect() }
     }
     /** Marks an issue read or unread for this person; answers the place that results. */
     fun setComicRead(id: String, read: Boolean): ComicPlace = comicPlace(JSONObject(text("/api/comics/issues/$id/read", if (read) "PUT" else "DELETE")))
     /** The raw answer of `GET /api/me/comics/shelf`, or null when the server has no such route (an older server). */
-    fun comicShelfJson(): String? = try { text("/api/me/comics/shelf") } catch (e: IllegalStateException) { if (e.message.orEmpty().startsWith("Server answered 404")) null else throw e }
+    fun comicShelfJson(): String? = try { text("/api/me/comics/shelf") } catch (e: ServerRefusal) { if (e.status == 404) null else throw e }
     /** Puts a series (`kind` "series") or an issue ("issues") on My shelf, or takes it off; answers the whole shelf as text. A 404 means it is gone from the server. */
     fun setComicShelved(kind: String, id: String, on: Boolean): String = text("/api/me/comics/shelf/${if (kind == "series") "series" else "issues"}/$id", if (on) "PUT" else "DELETE")
     /** `direction` is "ltr", "rtl" or "" (follow the files); answers the series row with the direction now in effect. */
@@ -285,7 +294,7 @@ class ServerClient(base: String, private val token: String, private val device: 
         c.setRequestProperty("Accept", "application/zip")
         try {
             opened { runCatching { c.disconnect() } }
-            check(c.responseCode in 200..299) { "Server answered ${c.responseCode} for $path" }
+            if (c.responseCode !in 200..299) throw refusal(c, path)
             return c.inputStream.use(read)
         } finally { c.disconnect() }
     }
@@ -297,7 +306,7 @@ class ServerClient(base: String, private val token: String, private val device: 
         dest.parentFile?.mkdirs()
         val c = open(path, "GET")
         try {
-            check(c.responseCode in 200..299) { "Server answered ${c.responseCode} for $path" }
+            if (c.responseCode !in 200..299) throw refusal(c, path)
             val total = c.contentLengthLong
             val tmp = File(dest.path + ".part")
             c.inputStream.use { input ->
@@ -317,15 +326,15 @@ class ServerClient(base: String, private val token: String, private val device: 
         } finally { c.disconnect() }
     }
 
-    private fun work(w: JSONObject, shelf: String): Work { val sim = DebugServer.preparing?.takeIf { it.first == w.getString("id") }; return Work(
+    private fun work(w: JSONObject, shelf: String): Work = Work(
         w.getString("id"), w.getString("title"), w.getString("author"), w.optString("narrator", ""),
         !w.isNull("ebookPath"), !w.isNull("audioDir"), w.optString("ebookFormat", "epub").ifBlank { "epub" }, w.optLong("duration"), w.optInt("passages"),
-        if (sim != null) "Syncing" else w.optString("status", ""), sim?.second ?: w.optInt("syncedPercent"), if (sim != null) "preparing" else shelf, w.optBoolean("cover"),
+        w.optString("status", ""), w.optInt("syncedPercent"), shelf, w.optBoolean("cover"),
         subtitle = w.optString("subtitle", ""), description = w.optString("description", ""), publishedYear = w.optString("publishedYear", ""),
         publisher = w.optString("publisher", ""), rating = w.optDouble("rating", 0.0), genres = strings(w.optJSONArray("genres")),
         series = w.optJSONArray("series")?.let { a -> List(a.length()) { i -> val s = a.getJSONObject(i); SeriesRef(s.getString("name"), if (s.isNull("sequence")) null else s.getDouble("sequence")) } } ?: emptyList(),
         authors = strings(w.optJSONArray("authors")), narrators = strings(w.optJSONArray("narrators")), coverVersion = w.optLong("coverVersion"), audioCover = w.optBoolean("audioCover"),
-    ) }
+    )
 
     private fun position(o: JSONObject) = Position(o.getInt("passage"), o.getLong("audio"), o.optLong("updated"), o.optString("by"))
 
@@ -336,10 +345,13 @@ class ServerClient(base: String, private val token: String, private val device: 
             val code = c.responseCode
             val stream = if (code in 200..299) c.inputStream else c.errorStream
             val answer = stream?.bufferedReader()?.readText().orEmpty()
-            check(code in 200..299) { "Server answered $code for $path${answer.takeIf { it.isNotBlank() }?.let { ": " + runCatching { JSONObject(it).optString("message") }.getOrDefault(it).take(120) } ?: ""}" }
+            if (code !in 200..299) throw ServerRefusal.of(code, path, answer)
             return answer
         } finally { c.disconnect() }
     }
+
+    private fun refusal(c: HttpURLConnection, path: String) =
+        ServerRefusal.of(c.responseCode, path, runCatching { c.errorStream?.bufferedReader()?.use { it.readText(); }.orEmpty() }.getOrDefault(""))
 
     private fun open(path: String, method: String): HttpURLConnection =
         (URL(base + path).openConnection() as HttpURLConnection).apply {

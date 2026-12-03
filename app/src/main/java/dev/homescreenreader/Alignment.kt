@@ -262,7 +262,7 @@ object Alignment {
             val versions = context.getSharedPreferences("alignment-versions", 0)
             if (versions.getInt(book.id, 0) != VERSION) {
                 db.invalidateAlignment(book.id)
-                versions.edit().putInt(book.id, VERSION).commit()
+                versions.edit().putInt(book.id, VERSION).apply()
             }
             val units = units(book)
             val done = db.doneUnits(book.id).toMutableSet()

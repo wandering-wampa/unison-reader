@@ -1,6 +1,7 @@
 package dev.homescreenreader
 
 import android.content.Context
+import android.util.Log
 import java.io.File
 import org.json.JSONObject
 
@@ -25,8 +26,7 @@ class Comics private constructor(private val context: Context) {
         fun forget(context: Context) = of(context).forget()
 
         /** "#14" for a numbered issue; a label taken from the file name as it is; blank without a label. */
-        fun issueNo(i: ServerClient.ComicIssueRow) = issueNo(i.numberLabel, i.number != null)
-        fun issueNo(numberLabel: String, numbered: Boolean) = if (numberLabel.isBlank()) "" else (if (numbered) "#" else "") + numberLabel.removePrefix("#")
+        fun issueNo(i: ServerClient.ComicIssueRow) = ComicShelfRules.issueLabel(i.numberLabel, i.number != null)
         /** "#14 The Innocents": the number and the title; the number alone when there is no title. */
         fun issueText(i: ServerClient.ComicIssueRow): String {
             val no = issueNo(i)
@@ -82,12 +82,19 @@ class Comics private constructor(private val context: Context) {
         else File(dir, name).takeIf { it.isFile }?.let { runCatching { it.readText() }.getOrNull() }.also { memory[name] = it }
     }
 
-    /** True when `text` differs from what was kept. */
+    /**
+     * True when `text` differs from what was kept and is now kept. A write that fails (no space, a locked file) changes nothing:
+     * what is read stays what is on disk, so nothing looks saved that a restart would lose, and the next refresh tries again.
+     */
     private fun write(name: String, text: String): Boolean = synchronized(lock) {
         if (read(name) == text) return false
-        dir.mkdirs()
         val tmp = File(dir, "$name.part")
-        runCatching { tmp.writeText(text); if (!tmp.renameTo(File(dir, name))) { File(dir, name).delete(); tmp.renameTo(File(dir, name)) } }
+        val placed = runCatching {
+            dir.mkdirs()
+            tmp.writeText(text)
+            File(dir, name).let { dest -> tmp.renameTo(dest) || (dest.delete() && tmp.renameTo(dest)) }
+        }.onFailure { Log.w("Unison", "Could not keep $name", it) }.getOrDefault(false)
+        if (!placed) { runCatching { tmp.delete() }; memory.remove(name); return false }
         memory[name] = text
         true
     }
@@ -233,7 +240,8 @@ class Comics private constructor(private val context: Context) {
         if (!force && !sent.dirty) return Push.Nothing
         val answer = try { client.putComicPosition(issue, sent.page, if (force) null else sent.base) } catch (e: Exception) {
             // An issue the server no longer has cannot be pushed ever: drop what is owed rather than retry for ever.
-            if (e.message.orEmpty().startsWith("Server answered 404")) { synchronized(lock) { place(issue)?.let { save(issue, Place(it.page, it.pages, it.done, it.moved, it.base, false, null)) } }; return Push.Nothing }
+            // Only this server's own 404 says so: one from something in front of it (a proxy's page) leaves the place owed.
+            if (e is ServerRefusal && e.status == 404 && e.ownJson) { synchronized(lock) { place(issue)?.let { save(issue, Place(it.page, it.pages, it.done, it.moved, it.base, false, null)) } }; return Push.Nothing }
             return Push.Unreachable
         }
         synchronized(lock) {
@@ -342,7 +350,7 @@ class Comics private constructor(private val context: Context) {
                 if (write("shelf.json", client.setComicShelved(kind, id, at >= 0))) changed = true
             } catch (e: Exception) {
                 // A series or issue the server no longer has is dropped quietly; anything else stays owed.
-                if (!(at >= 0 && e.message.orEmpty().startsWith("Server answered 404"))) return changed
+                if (!(at >= 0 && e is ServerRefusal && e.status == 404 && e.ownJson)) return changed
             }
             if (shelfOwed()[key] == at) setShelfOwed(key, null)
         }
@@ -398,6 +406,8 @@ class Comics private constructor(private val context: Context) {
         return if (l != null && (l.dirty || l.moved > row.updated || l.base > row.updated)) Shown(l.page, l.done, l.moved) else Shown(row.page, row.done, row.updated)
     }
 
+    /** Committed, like `ReadingState.forgetPersonalState`: owed places must not survive a kill to be sent as the next account's. */
+    @android.annotation.SuppressLint("ApplySharedPref")
     private fun forget() {
         synchronized(lock) {
             prefs.edit().clear().commit()

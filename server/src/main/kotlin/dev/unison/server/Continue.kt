@@ -1,6 +1,7 @@
 package dev.unison.server
 
 import dev.homescreenreader.ContinueRules
+import dev.homescreenreader.Figures
 import kotlinx.serialization.Serializable
 
 /** The book behind a Home card: what it is, what it offers and where this person is in it. `readAt` and `listenAt` are 0 when it was never read or listened to. */
@@ -35,8 +36,10 @@ object Continue {
 
     fun forUser(user: Long, catalog: Catalog, users: Users, stats: Stats, comics: Comics?): ContinueAnswer {
         val sessions = stats.latestSessions(user)
-        val candidates = users.shelf(user).filter { it.state != "finished" }.mapNotNull { e ->
-            val work = catalog.work(e.work) ?: return@mapNotNull null
+        val open = users.shelf(user).filter { it.state != "finished" }
+        val works = catalog.worksByIds(open.map { it.work }).associateBy { it.id }
+        val candidates = open.mapNotNull { e ->
+            val work = works[e.work] ?: return@mapNotNull null
             val place = catalog.latestPosition(user, e.work)?.takeIf { it.passage > 0 || it.audio > 0 } ?: return@mapNotNull null
             val (sessionRead, sessionListen) = sessions[work.id] ?: (0L to 0L)
             var read = 0L; var listen = 0L
@@ -65,8 +68,8 @@ object Continue {
 
     private fun book(c: Candidate, kind: String): ContinueBook {
         val w = c.work; val p = c.place
-        val byPassage = if (w.passages > 0) Math.round(p.passage * 100.0 / w.passages).toInt() else 0
-        val byAudio = if (w.duration > 0) Math.round(p.audio * 100.0 / w.duration).toInt() else 0
+        val byPassage = Figures.percent(p.passage, w.passages)
+        val byAudio = Figures.percent(p.audio, w.duration)
         val percent = when (kind) {
             "reading" -> byPassage
             "listening" -> byAudio

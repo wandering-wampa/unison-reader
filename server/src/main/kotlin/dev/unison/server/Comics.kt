@@ -9,11 +9,13 @@ import org.json.JSONArray
 /** What a scan compares a file against: an issue without its page names. */
 class ComicKnown(val id: String, val series: String, val grp: String, val path: String, val stamp: Long, val status: String, val missingSince: Long?, val added: Long, val size: Long = 0)
 
-class ComicSeries(val id: String, val name: String, val year: String, val publisher: String, val summary: String, val direction: String)
+class ComicSeries(val id: String, val name: String, val year: String, val publisher: String, val direction: String)
 
 class ComicIssue(
     val id: String, val series: String, val grp: String, val number: Double?, val numberLabel: String, val title: String, val summary: String,
-    val writers: String, val year: Int, val month: Int, val path: String, val stamp: Long, val kind: String, val pages: Int, val pageNames: List<String>,
+    val writers: String, val year: Int, val month: Int, val path: String, val stamp: Long, val kind: String, val pages: Int,
+    /** The entry names of the pages in reading order. Empty in the lists (`issues`, `issuesBySeries`), which do not load them: `issue(id)` has them. */
+    val pageNames: List<String>,
     val status: String, val error: String, val missingSince: Long?, val direction: String, val added: Long, val updated: Long, val size: Long = 0,
 ) {
     val ready get() = status == "ready" && pages > 0
@@ -39,14 +41,14 @@ class Comics(private val db: Connection) {
                     status TEXT NOT NULL DEFAULT 'ready', error TEXT NOT NULL DEFAULT '', missing_since INTEGER, direction TEXT NOT NULL DEFAULT 'ltr',
                     added INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0)""",
                 )
-                // A reader's own choice of direction for a series (added after the first release): '' follows the files.
+                // A reader's own choice of direction for a series: '' follows the files. The column is added to databases made without it.
                 val columns = s.executeQuery("PRAGMA table_info(comic_series)").use { r -> buildList { while (r.next()) add(r.getString("name")) } }
                 if ("direction_set" !in columns) s.execute("ALTER TABLE comic_series ADD COLUMN direction_set TEXT NOT NULL DEFAULT ''")
-                // The archive's size in bytes, for clients that show what a download takes (added later); 0 until the scan has seen the file.
+                // The archive's size in bytes, for clients that show what a download takes; 0 until the scan has seen the file. Added to databases made without it.
                 val issueColumns = s.executeQuery("PRAGMA table_info(comic_issues)").use { r -> buildList { while (r.next()) add(r.getString("name")) } }
                 if ("size" !in issueColumns) s.execute("ALTER TABLE comic_issues ADD COLUMN size INTEGER NOT NULL DEFAULT 0")
                 s.execute("CREATE INDEX IF NOT EXISTS comic_issues_series ON comic_issues (series)")
-                // What a person keeps on My shelf: a whole series (`kind` series, `ref` its id) or a single issue (`kind` issue). Added after the first release; only added.
+                // What a person keeps on My shelf: a whole series (`kind` series, `ref` its id) or a single issue (`kind` issue).
                 s.execute("CREATE TABLE IF NOT EXISTS comic_shelf (user INTEGER NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL, added INTEGER NOT NULL, PRIMARY KEY (user, kind, ref))")
                 s.execute("CREATE TABLE IF NOT EXISTS comic_progress (user INTEGER NOT NULL, issue TEXT NOT NULL, device TEXT NOT NULL, page INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL, name TEXT NOT NULL DEFAULT '', PRIMARY KEY (user, issue, device))")
             }
@@ -60,31 +62,34 @@ class Comics(private val db: Connection) {
         db.prepareStatement(sql).use { p -> args.forEachIndexed { i, a -> p.setObject(i + 1, a) }; p.executeUpdate() }
     }
 
-    private fun series(r: ResultSet) = ComicSeries(r.getString("id"), r.getString("name"), r.getString("year"), r.getString("publisher"), r.getString("summary"), r.getString("direction_set").ifBlank { r.getString("direction") })
-    private fun issue(r: ResultSet) = ComicIssue(
+    private fun series(r: ResultSet) = ComicSeries(r.getString("id"), r.getString("name"), r.getString("year"), r.getString("publisher"), r.getString("direction_set").ifBlank { r.getString("direction") })
+    /** Every column of an issue except the page names, which only opening a page needs; the lists select these. */
+    private val LIST_COLUMNS = "id, series, grp, number, number_label, title, summary, writers, year, month, path, stamp, kind, pages, status, error, missing_since, direction, added, updated, size"
+
+    /** A row of `SELECT *` has the page names; a row of [LIST_COLUMNS] has none and its `pageNames` is empty. */
+    private fun issue(r: ResultSet, names: Boolean = true) = ComicIssue(
         r.getString("id"), r.getString("series"), r.getString("grp"), r.getDouble("number").takeIf { !r.wasNull() }, r.getString("number_label"), r.getString("title"),
         r.getString("summary"), r.getString("writers"), r.getInt("year"), r.getInt("month"), r.getString("path"), r.getLong("stamp"), r.getString("kind"), r.getInt("pages"),
-        JSONArray(r.getString("page_names")).let { a -> List(a.length()) { a.getString(it) } }, r.getString("status"), r.getString("error"),
+        if (names) JSONArray(r.getString("page_names")).let { a -> List(a.length()) { a.getString(it) } } else emptyList(), r.getString("status"), r.getString("error"),
         r.getLong("missing_since").takeIf { !r.wasNull() }, r.getString("direction"), r.getLong("added"), r.getLong("updated"), r.getLong("size"),
     )
 
     fun series(id: String): ComicSeries? = query("SELECT * FROM comic_series WHERE id = ?", id) { series(it) }.firstOrNull()
     fun issue(id: String): ComicIssue? = query("SELECT * FROM comic_issues WHERE id = ?", id) { issue(it) }.firstOrNull()
-    /** The issues of a series that are not hidden, in reading order. */
-    fun issues(seriesId: String): List<ComicIssue> = readingOrder(query("SELECT * FROM comic_issues WHERE series = ? AND missing_since IS NULL", seriesId) { issue(it) })
+    /** The issues of a series that are not hidden, in reading order, without their page names. */
+    fun issues(seriesId: String): List<ComicIssue> = readingOrder(query("SELECT $LIST_COLUMNS FROM comic_issues WHERE series = ? AND missing_since IS NULL", seriesId) { issue(it, names = false) })
     fun knownIssues(): List<ComicKnown> = query("SELECT id, series, grp, path, stamp, status, missing_since, added, size FROM comic_issues") {
         ComicKnown(it.getString(1), it.getString(2), it.getString(3), it.getString(4), it.getLong(5), it.getString(6), it.getLong(7).takeIf { _ -> !it.wasNull() }, it.getLong(8), it.getLong(9))
     }
     /** Series id to name, year and publisher. */
     fun knownSeries(): MutableMap<String, Triple<String, String, String>> =
         query("SELECT id, name, year, publisher FROM comic_series") { it.getString(1) to Triple(it.getString(2), it.getString(3), it.getString(4)) }.toMap().toMutableMap()
-    fun allIssues(): List<ComicIssue> = query("SELECT * FROM comic_issues") { issue(it) }
     fun presentCount(): Int = query("SELECT COUNT(*) FROM comic_issues WHERE missing_since IS NULL") { it.getInt(1) }.first()
 
     fun putSeries(s: ComicSeries, now: Long) {
         exec(
-            "INSERT INTO comic_series (id, name, year, publisher, summary, direction, updated) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, year = excluded.year, publisher = excluded.publisher, updated = excluded.updated",
-            s.id, s.name, s.year, s.publisher, s.summary, s.direction, now,
+            "INSERT INTO comic_series (id, name, year, publisher, direction, updated) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, year = excluded.year, publisher = excluded.publisher, updated = excluded.updated",
+            s.id, s.name, s.year, s.publisher, s.direction, now,
         )
     }
 
@@ -131,11 +136,9 @@ class Comics(private val db: Connection) {
     fun visibleSeries(): List<ComicSeries> =
         query("SELECT * FROM comic_series WHERE id IN (SELECT series FROM comic_issues WHERE missing_since IS NULL)") { series(it) }.sortedWith { a, b -> Scanner.compareNatural(a.name, b.name) }
 
-    /** The issues of every visible series, in reading order, by series. */
+    /** The issues of every visible series, in reading order, by series, without their page names. */
     fun issuesBySeries(): Map<String, List<ComicIssue>> =
-        query("SELECT * FROM comic_issues WHERE missing_since IS NULL") { issue(it) }.groupBy { it.series }.mapValues { readingOrder(it.value) }
-
-    // ---- progress
+        query("SELECT $LIST_COLUMNS FROM comic_issues WHERE missing_since IS NULL") { issue(it, names = false) }.groupBy { it.series }.mapValues { readingOrder(it.value) }
 
     // ---- the shelf (what the person keeps on My shelf; see ComicShelf.kt for how an entry is drawn from it)
 

@@ -103,7 +103,7 @@ internal class ComicPanelFeed(private val context: Context, private val issue: S
         asking = true
         kotlin.concurrent.thread(isDaemon = true) {
             var gone = false
-            val text = try { c.comicPanelsJson(issue, from) } catch (e: Exception) { gone = e.message.orEmpty().startsWith("Server answered 404"); null }
+            val text = try { c.comicPanelsJson(issue, from) } catch (e: Exception) { gone = e is ServerRefusal && e.status == 404; null }
             val p = text?.let { runCatching { ComicPanelRules.parse(it) }.getOrNull() }
             if (p != null && text != null) ComicPanelStore.put(context, issue, text, p)
             handler.post {

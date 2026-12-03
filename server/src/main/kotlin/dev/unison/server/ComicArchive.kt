@@ -12,6 +12,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -59,6 +60,9 @@ object ComicFiles {
 
     /** The ComicInfo entry to read: the shortest path, unless its name starts with "-", which an external program would take for an option. */
     fun infoEntry(names: List<String>): String? = names.filter { isInfo(it) }.minByOrNull { it.length }?.takeIf { !it.startsWith("-") }
+
+    /** bsdtar takes the names after its options as patterns (no option turns that off), so `*`, `?`, `[`, `]` and `\` in an entry name are escaped to match themselves. */
+    fun literalPattern(name: String): String = buildString { for (c in name) { if (c in "*?[]\\") append('\\'); append(c) } }
 
     /** Case-insensitive natural order of the whole entry path: "p2.jpg" before "p10.jpg". */
     fun inReadingOrder(names: List<String>) = names.sortedWith { a, b -> Scanner.compareNatural(a, b).takeIf { it != 0 } ?: a.compareTo(b) }
@@ -145,6 +149,8 @@ class ComicCache(val root: File, private val maxBytes: Long, private val bsdtar:
     private val log = LoggerFactory.getLogger("Comics")
     private val locks = ConcurrentHashMap<String, Any>()
     private val uses = ConcurrentHashMap<String, Int>()
+    /** Open leases per issue. Changed up under the issue's lock, so a folder with a reader is never deleted by [evict]. */
+    private val readers = ConcurrentHashMap<String, Int>()
 
     fun dir(issue: String) = File(root, issue)
     fun page(issue: String, n: Int) = File(dir(issue), n.toString())
@@ -159,9 +165,24 @@ class ComicCache(val root: File, private val maxBytes: Long, private val bsdtar:
         drop(issue); true
     }
 
-    /** The folder of the issue's pages, extracting the archive first when it is not there. `names` are the pages' entry names in reading order. */
-    fun ensure(issue: String, archive: File, kind: String, names: List<String>): File {
-        synchronized(locks.computeIfAbsent(issue) { Any() }) {
+    /** The folder of the issue's pages, extracting the archive first when it is not there. `names` are the pages' entry names in reading order. The folder is not marked in use: see [lease]. */
+    fun ensure(issue: String, archive: File, kind: String, names: List<String>): File = unpack(issue, archive, kind, names, hold = false)
+
+    /** A folder that is being read. Closing it (any number of times) releases the mark; while it is held the folder is never evicted. */
+    class Lease(val dir: File, private val release: () -> Unit) : Closeable {
+        private val released = AtomicBoolean(false)
+        override fun close() { if (released.compareAndSet(false, true)) release() }
+    }
+
+    /** Like [ensure], but the folder is marked in use from inside the issue's lock until the returned lease is closed. Close it on every path. */
+    fun lease(issue: String, archive: File, kind: String, names: List<String>): Lease {
+        val dir = unpack(issue, archive, kind, names, hold = true)
+        return Lease(dir) { readers.compute(issue) { _, n -> if (n == null || n <= 1) null else n - 1 } }
+    }
+
+    private fun unpack(issue: String, archive: File, kind: String, names: List<String>, hold: Boolean): File {
+        var unpacked = false
+        val dir = synchronized(locks.computeIfAbsent(issue) { Any() }) {
             uses.merge(issue, 1, Int::plus)
             val dir = dir(issue)
             if (!isCached(issue)) {
@@ -181,12 +202,15 @@ class ComicCache(val root: File, private val maxBytes: Long, private val bsdtar:
                     File(dir, ".done").writeText("")
                 } catch (e: Throwable) { dir.deleteRecursively(); throw e }
                 finally { File(dir, ".tmp").deleteRecursively() }
-                dir.setLastModified(System.currentTimeMillis())
-                evict(except = issue)
+                unpacked = true
             }
             dir.setLastModified(System.currentTimeMillis())
-            return dir
+            if (hold) readers.merge(issue, 1, Int::plus)
+            dir
         }
+        // Other issues' folders go only after this issue's lock is released: each is deleted under its own lock, and never two locks at once.
+        if (unpacked) evict(except = issue)
+        return dir
     }
 
     /** Each image entry into `<tmp>/<index>`, in the archive's own order (a solid archive must be read from the start, so every entry is decoded and only the pictures kept). */
@@ -215,7 +239,7 @@ class ComicCache(val root: File, private val maxBytes: Long, private val bsdtar:
                 found[tmp.toPath().relativize(p).joinToString("/") { it.toString() }] = p
             }
         }
-        for ((rel, i) in assign(names, found.keys.toList())) Files.move(found[rel]!!, File(dir, i.toString()).toPath())
+        for ((rel, i) in assignAll(names, found.keys.toList())) Files.move(found[rel]!!, File(dir, i.toString()).toPath())
     }
 
     private fun moveUp(tmp: File, dir: File) {
@@ -238,19 +262,31 @@ class ComicCache(val root: File, private val maxBytes: Long, private val bsdtar:
             val pictures = ComicFiles.inReadingOrder(extracted.filter { ComicFiles.isPage(it) })
             return if (pictures.size == pages.size) pictures.withIndex().associate { it.value to it.index } else matched.associateWith { byName.getValue(it) }
         }
+
+        /** [assign], but an extraction that leaves any page without a file fails: an incomplete folder is never marked done. */
+        fun assignAll(pages: List<String>, extracted: List<String>): Map<String, Int> {
+            val found = assign(pages, extracted)
+            if (found.values.toSet().size != pages.size) throw IllegalStateException("${pages.size - found.values.toSet().size} of ${pages.size} pages were not found in the extracted files")
+            return found
+        }
     }
 
-    fun drop(issue: String) { dir(issue).deleteRecursively() }
+    /** Removes the issue's folder. It takes the lock `ensure` holds, so it never deletes pages that are being unpacked. */
+    fun drop(issue: String) { synchronized(locks.computeIfAbsent(issue) { Any() }) { dir(issue).deleteRecursively() } }
 
-    private fun size(d: File) = d.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    /** A folder another thread is unpacking or deleting may vanish while it is walked; what is gone counts as nothing. */
+    private fun size(d: File) = runCatching { d.walkTopDown().filter { it.isFile }.sumOf { it.length() } }.getOrDefault(0L)
 
-    /** The least recently used issue folders go until the total fits; the one in use stays even when it alone is over. */
+    /** The least recently used issue folders go until the total fits; the one in use, and any that is being read, stays even when it alone is over. */
     private fun evict(except: String) {
         val dirs = root.listFiles { f -> f.isDirectory }?.toList().orEmpty()
         var total = dirs.sumOf { size(it) }
         for (d in dirs.filter { it.name != except }.sortedBy { it.lastModified() }) {
             if (total <= maxBytes) break
-            total -= size(d); d.deleteRecursively()
+            synchronized(locks.computeIfAbsent(d.name) { Any() }) {
+                if ((readers[d.name] ?: 0) > 0) return@synchronized
+                total -= size(d); d.deleteRecursively()
+            }
         }
     }
 }
@@ -293,12 +329,12 @@ class ComicArchives(val cache: ComicCache, val bsdtar: Bsdtar?) {
         ComicListing("rar4", ComicFiles.inReadingOrder(names.filter { ComicFiles.isPage(it) }), info)
     }
 
-    private fun listBsdtar(tar: Bsdtar, file: File, kind: String): ComicListing {
+    internal fun listBsdtar(tar: Bsdtar, file: File, kind: String): ComicListing {
         val (code, out) = tar.run(listOf("-t", "-f", file.path))
         if (code != 0) throw IllegalStateException("bsdtar could not list the archive (exit $code)")
         val names = String(out, Charsets.UTF_8).lines().map { it.trimEnd('\r').replace('\\', '/') }.filter { it.isNotEmpty() && !it.endsWith("/") }
         val infoName = ComicFiles.infoEntry(names)
-        val info = infoName?.let { n -> tar.run(listOf("-x", "-O", "-f", file.path, n), keep = ComicFiles.MAX_INFO_BYTES).takeIf { it.first == 0 }?.second?.let(ComicNames::parseInfo) }
+        val info = infoName?.let { n -> tar.run(listOf("-x", "-O", "-f", file.path, ComicFiles.literalPattern(n)), keep = ComicFiles.MAX_INFO_BYTES).takeIf { it.first == 0 }?.second?.let(ComicNames::parseInfo) }
         return ComicListing(kind, ComicFiles.inReadingOrder(names.filter { ComicFiles.isPage(it) }), info)
     }
 
@@ -386,14 +422,16 @@ class ComicArchives(val cache: ComicCache, val bsdtar: Bsdtar?) {
             }
         }
         // RAR5 and solid RAR4 go through the page cache, which unpacks the whole issue once.
-        val dir = try { cache.ensure(issue.id, file, issue.kind, issue.pageNames) } catch (e: Throwable) { throw ArchiveFailure((e.message ?: e.javaClass.simpleName).lineSequence().first().take(200)) }
-        for (n in order) {
-            if (stop()) return
-            deliver(n) {
-                val f = File(dir, n.toString())
-                if (!f.isFile) throw IllegalStateException("The page was not found after extracting")
-                if (f.length() > ComicFiles.MAX_PAGE_BYTES) throw PageTooLarge()
-                f.inputStream().use { readCapped(it) }
+        val lease = try { cache.lease(issue.id, file, issue.kind, issue.pageNames) } catch (e: Throwable) { throw ArchiveFailure((e.message ?: e.javaClass.simpleName).lineSequence().first().take(200)) }
+        lease.use {
+            for (n in order) {
+                if (stop()) return
+                deliver(n) {
+                    val f = File(lease.dir, n.toString())
+                    if (!f.isFile) throw IllegalStateException("The page was not found after extracting")
+                    if (f.length() > ComicFiles.MAX_PAGE_BYTES) throw PageTooLarge()
+                    f.inputStream().use { readCapped(it) }
+                }
             }
         }
     }
@@ -406,16 +444,16 @@ class ComicArchives(val cache: ComicCache, val bsdtar: Bsdtar?) {
     fun repack(issue: ComicIssue, out: OutputStream, onPage: ((Int, ByteArray) -> Unit)? = null, last: ((ZipOutputStream) -> Unit)? = null) {
         val zip = ZipOutputStream(out)
         zip.setMethod(ZipOutputStream.STORED)
-        for (n in 0 until issue.pages) {
-            open(issue, n).use { page ->
-                val bytes = if (page.file != null) page.file.inputStream().use { readCapped(it) } else readCapped(page.input!!)
-                val entry = ZipEntry(ComicFiles.pageEntryName(n, page.type, issue.pageNames[n]))
-                entry.method = ZipEntry.STORED
-                entry.size = bytes.size.toLong(); entry.compressedSize = bytes.size.toLong()
-                entry.crc = CRC32().also { it.update(bytes) }.value
-                zip.putNextEntry(entry); zip.write(bytes); zip.closeEntry()
-                onPage?.invoke(n, bytes)
-            }
+        // The archive is opened once for all the pages; a page that cannot be read fails the whole download.
+        readPages(issue, (0 until issue.pages).toList(), { false }) { n, bytes, why ->
+            if (bytes == null) throw if (why == PageTooLarge.MESSAGE) PageTooLarge() else IllegalStateException(why ?: "The page could not be read")
+            val type = ComicFiles.imageType(bytes, minOf(16, bytes.size), issue.pageNames[n])
+            val entry = ZipEntry(ComicFiles.pageEntryName(n, type, issue.pageNames[n]))
+            entry.method = ZipEntry.STORED
+            entry.size = bytes.size.toLong(); entry.compressedSize = bytes.size.toLong()
+            entry.crc = CRC32().also { it.update(bytes) }.value
+            zip.putNextEntry(entry); zip.write(bytes); zip.closeEntry()
+            onPage?.invoke(n, bytes)
         }
         // A caller may add one more entry after the pages (the panels' file), before the directory is written.
         last?.invoke(zip)
@@ -428,14 +466,16 @@ class ComicArchives(val cache: ComicCache, val bsdtar: Bsdtar?) {
         return bytes
     }
 
-    class PageTooLarge : Exception("The page is larger than 64 MB")
+    class PageTooLarge : Exception(MESSAGE) { companion object { const val MESSAGE = "The page is larger than 64 MB" } }
 
     private fun cached(issue: ComicIssue, n: Int): OpenedPage {
-        val dir = cache.ensure(issue.id, File(issue.path), issue.kind, issue.pageNames)
-        val f = File(dir, n.toString())
-        if (!f.isFile) throw IllegalStateException("The page was not found after extracting")
-        if (f.length() > ComicFiles.MAX_PAGE_BYTES) throw PageTooLarge()
-        return OpenedPage(ComicFiles.sniff(f).let { if (it == ContentType.Application.OctetStream) ComicFiles.imageType(ByteArray(0), 0, issue.pageNames[n]) else it }, f.length(), f, null, null)
+        val lease = cache.lease(issue.id, File(issue.path), issue.kind, issue.pageNames)
+        try {
+            val f = File(lease.dir, n.toString())
+            if (!f.isFile) throw IllegalStateException("The page was not found after extracting")
+            if (f.length() > ComicFiles.MAX_PAGE_BYTES) throw PageTooLarge()
+            return OpenedPage(ComicFiles.sniff(f).let { if (it == ContentType.Application.OctetStream) ComicFiles.imageType(ByteArray(0), 0, issue.pageNames[n]) else it }, f.length(), f, null, lease)
+        } catch (t: Throwable) { lease.close(); throw t }
     }
 
     private fun streamed(raw: InputStream, length: Long, name: String, owner: Closeable): OpenedPage {

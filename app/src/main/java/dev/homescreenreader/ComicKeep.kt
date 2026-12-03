@@ -41,7 +41,7 @@ object ComicKeep {
         val pages: Int, val direction: String, val bytes: Long, val kept: Long,
     ) {
         /** "#14", or the label as it is when the issue is not numbered, or blank. */
-        val no: String get() = Comics.issueNo(numberLabel, numbered)
+        val no: String get() = ComicShelfRules.issueLabel(numberLabel, numbered)
         /** "#14 The Innocents"; the number alone when there is no title. */
         val text: String get() = listOf(no, title.takeIf { it.isNotBlank() && !it.equals(no, true) }.orEmpty()).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Issue" }
 
@@ -115,9 +115,6 @@ object ComicKeep {
 
     /** Every kept issue, by series name then number then name. */
     fun kept(): List<Meta> = index.values.sortedWith(compareBy<Meta, String>(String.CASE_INSENSITIVE_ORDER) { it.seriesName }.thenBy { it.series }.thenBy { it.numberLabel.toDoubleOrNull() ?: Double.MAX_VALUE }.thenBy { it.numberLabel }.thenBy { it.issue })
-
-    /** The bytes of all kept issues. */
-    fun totalBytes(): Long = index.values.sumOf { it.bytes }
 
     /**
      * What the reader needs of a kept issue with no answer from the server: page count, direction, names. Null when it is not kept.
@@ -347,9 +344,9 @@ object ComicKeep {
             e is Refused -> m
             "No space left" in m || "ENOSPC" in m -> "Not enough space on this phone"
             e is java.net.UnknownHostException || e is java.net.ConnectException || e is java.net.SocketTimeoutException -> "Could not reach your server"
-            "Server answered 401" in m -> "Your sign-in has expired"
-            "Server answered 404" in m -> "The server does not have this issue any more"
-            "Server answered" in m -> m.substringBefore(" for ").ifBlank { "The server refused" }
+            e is ServerRefusal && e.status == 401 -> "Your sign-in has expired"
+            e is ServerRefusal && e.status == 404 -> "The server does not have this issue any more"
+            e is ServerRefusal -> "Server answered ${e.status}"
             e is IOException && m.isBlank() -> "The connection was lost"
             else -> m.take(80).ifBlank { "Could not keep it" }
         }

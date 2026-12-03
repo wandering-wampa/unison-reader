@@ -1,4 +1,4 @@
-# UnisonServer as a Compose stack (see docs/SERVER.md, "Running it").
+# UnisonServer as a Compose stack (see docs/SERVER.md, "Starting it").
 # Its settings come from the .env file beside this one: copy .env.example to .env and fill in the two library folders.
 # Both libraries are mounted read-only: the server never writes beside the audiobooks or inside
 # the Calibre library. Everything it produces lives in the data folder, ./data unless .env says otherwise.
@@ -18,6 +18,9 @@ services:
       - UNISON_WANTED_WEBHOOK=${UNISON_WANTED_WEBHOOK:-}
       # Comics are off unless .env names a folder: the variable is then /comics (the mount below), otherwise empty.
       - UNISON_COMICS=${UNISON_COMICS:+/comics}
+      # How comic panels are found (all, open or off) and how many megabytes of unpacked comic pages are kept; see docs/SERVER.md.
+      - UNISON_COMIC_PANELS=${UNISON_COMIC_PANELS:-all}
+      - UNISON_COMIC_CACHE_MB=${UNISON_COMIC_CACHE_MB:-2048}
     volumes:
       - ${UNISON_AUDIOBOOKS:?set UNISON_AUDIOBOOKS in .env to your audiobook folder (see .env.example)}:/audiobooks:ro
       - ${UNISON_EBOOKS:?set UNISON_EBOOKS in .env to your ebook folder (see .env.example)}:/ebooks:ro

@@ -106,7 +106,7 @@ object Server {
             db.unitDone(id, "server", anchors, 0, book.duration)
             db.status(id, "Synced")
         }
-        context.getSharedPreferences("alignment-versions", 0).edit().putInt(id, Alignment.VERSION).commit()
+        context.getSharedPreferences("alignment-versions", 0).edit().putInt(id, Alignment.VERSION).apply()
         state.setServerWork(id, work.id, download)
         // Added before the server finished matching text to audio: what it matches from here on is fetched as it comes (refreshSync).
         state.syncPending(id, !audioOnly && tracks.isNotEmpty() && detail.work.shelf != "ready")
@@ -206,7 +206,7 @@ object Server {
     private val owing = Any()
 
     /** A refusal that sending again cannot change (a mark on a sentence the book no longer has, say): the entry is dropped. */
-    private fun refused(e: Throwable?) = Regex("Server answered (4\\d\\d)").find(e?.message.orEmpty())?.groupValues?.get(1)?.let { it !in setOf("401", "408", "429") } == true
+    private fun refused(e: Throwable?) = e is ServerRefusal && e.status in 400..499 && e.status !in setOf(401, 408, 429)
 
     /**
      * Sends what this device owes the server: reading sessions, bookmark and highlight changes, shelf changes. Each

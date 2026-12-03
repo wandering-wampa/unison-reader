@@ -147,7 +147,7 @@ class Scanner(
      * Looks for the audiobook's own picture for every work with audio, in this order: cover/folder .jpg/.png (any case),
      * another picture in the folder (a name with cover, folder or front first, else the largest), then art embedded in the
      * first audio file, extracted into the data folder. It is kept as the work's audio cover (`audio_cover_path`), whether
-     * or not the work has another cover; a work with no cover file of its own also takes it as its main cover, as before.
+     * or not the work has another cover; a work with no cover file of its own also takes it as its main cover.
      * A work that has its audio picture is not listed again until its audio changes; one without it is listed on every
      * pass, so a picture added later is noticed. ffmpeg runs once per audio stamp (`cover_checked`).
      * A new picture moves the work's `updated`, which is what clients read.
@@ -159,7 +159,7 @@ class Scanner(
         if (known != null && !audioChanged) { mainFrom(known); return }
         val picture = folderPicture(dir)
         if (picture != null) { catalog.setAudioCover(id, picture.path); mainFrom(picture.path); return }
-        // An earlier release gave an audio-only work the art taken out of its first file as its cover: that is its audio picture.
+        // A work whose main cover is the art already taken out of its first file has that as its audio picture.
         if (target.isFile && catalog.libraryCover(id) == target.path) { catalog.setAudioCover(id, target.path); return }
         if (files.isEmpty() || catalog.coverChecked(id) == stamp) { if (known != null) mainFrom(known); return }
         val found = try {

@@ -3,7 +3,6 @@ package dev.homescreenreader
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 
 /**
  * Settings, "Comics on this phone" (route `comicKept`): the issues kept here, by series, each with its size and a Remove button,
@@ -56,7 +55,7 @@ class ComicKeepScreen(private val a: MainActivity) {
             }
             ui.space(content, 28)
             content.addView(ui.button("Remove all", false) {
-                MaterialAlertDialogBuilder(a)
+                UnisonDialogBuilder(a)
                     .setTitle("Remove all comics from this phone?")
                     .setMessage("${list.size} ${if (list.size == 1) "issue" else "issues"} (${ComicKeep.mb(list.sumOf { it.bytes })}) go. They stay on your server, and your places in them are kept.")
                     .setPositiveButton("Remove all") { _, _ -> ComicKeep.removeAll(); a.note("Comics are off this phone") }
