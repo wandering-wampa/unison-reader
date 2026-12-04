@@ -75,3 +75,8 @@ The six comic issues come from the Internet Archive, each from an item whose pag
 | Koko and Kola 1 | Magazine Enterprises, 1946 | [koko-and-kola-001](https://archive.org/details/koko-and-kola-001) | 66.7 MB |
 
 The uploaders and the item pages mark the comics public domain. The pages don't state a copyright-renewal search. The scans of Koko and Kola are by Mark Bowen.
+
+## Video playback
+
+- **hls.js** (`server/src/main/resources/web/hls.min.js`, v1.5.17): Apache-2.0, used by the web client to play HLS streams in browsers without native HLS support.
+- **AndroidX Media3** (`media3-exoplayer-hls`, `media3-ui`): Apache-2.0, used by the Android app for Direct Play and HLS video playback.

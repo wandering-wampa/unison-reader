@@ -60,9 +60,13 @@ class MainActivity : AppCompatActivity() {
     /** Whether the sentence at [lastPosition] carries the narration highlight. */
     private var highlighted = false
     private var wasPlaying = false
-    internal val ui by lazy { BookishUi(this) }
+    private var uiCache: BookishUi? = null
+    internal val ui: BookishUi get() = uiCache ?: BookishUi(this).also { uiCache = it }
+    internal fun refreshUi() { uiCache = BookishUi(this) }
     /** The comics screens (the Comics tab, a series, the reader's door) and Home's comic hero: `ComicScreens.kt`. */
     internal val comicScreens by lazy { ComicScreens(this) }
+    /** Watch mode screens (Watch Home, Movies, TV Shows, Collections, Title Detail): `VideoScreens.kt`. */
+    internal val videoScreens by lazy { VideoScreens(this) }
     /** A screen that is not a book's: no book is the current one. */
     internal fun leaveBook() { current = null }
     private var pageFrame: ReaderPageFrame? = null
@@ -326,7 +330,7 @@ class MainActivity : AppCompatActivity() {
         val leaving = trail.lastOrNull()
         if (leaving != null && leaving != route) screenScroll?.let { scrolls[leaving] = it.scrollY }
         val signedOut = state.serverToken.isBlank() && !state.standalone
-        if (route == "library" || route == "comics" || (route == "signin" && signedOut)) { trail.clear(); trail.add(route); return }
+        if (route == "library" || route == "comics" || route in setOf("watchHome", "watchMovies", "watchTv", "watchCollections") || (route == "signin" && signedOut)) { trail.clear(); trail.add(route); return }
         val at = trail.indexOf(route)
         if (at >= 0) { while (trail.size > at + 1) trail.removeAt(trail.lastIndex); return }
         // Opened straight from outside (a widget, a notification): the library is behind it.
@@ -375,6 +379,7 @@ class MainActivity : AppCompatActivity() {
             "search" -> searchScreen(book() ?: return false, arg.substringAfter('|') == "true")
             "allMarks" -> allMarksScreen()
             "settings" -> settings()
+            "style" -> styleScreen()
             "stats" -> statsScreen()
             "year" -> yearScreen(arg.toIntOrNull())
             "downloads" -> downloadsScreen()
@@ -385,6 +390,13 @@ class MainActivity : AppCompatActivity() {
             "comicSeries" -> comicScreens.seriesScreen(arg.substringBefore('|'), arg.substringAfter('|', ""))
             "comicKept" -> comicScreens.keptScreen()
             "comic" -> comicScreens.comicReader(arg.substringBefore('|'), arg.substringAfter('|', "").toIntOrNull())
+            "watchHome" -> videoScreens.watchHomeScreen()
+            "watchMovies" -> videoScreens.moviesScreen()
+            "watchTv" -> videoScreens.tvScreen()
+            "watchCollections" -> videoScreens.collectionsScreen()
+            "watchCollection" -> videoScreens.collectionDetailScreen(arg)
+            "watchDetail" -> videoScreens.detailScreen(arg)
+            "watchStats" -> videoScreens.statsScreen()
             "list" -> listScreen(arg)
             "wanted" -> wantedScreen()
             "lookup" -> lookupScreen()
@@ -492,7 +504,7 @@ class MainActivity : AppCompatActivity() {
     private var miniBarPlay: ImageButton? = null
     private var playerUpdate: Runnable? = null
 
-    private fun goHome() { librarySearch = ""; state.libraryTab = "shelf"; library() }
+    internal fun goHome() { librarySearch = ""; state.libraryTab = "shelf"; library() }
     /** eBooks or Audiobooks ("ebooks" or "audio"): the sub-view it was left on comes back; the filter starts again when the section changes. */
     private fun goSection(tab: String) {
         librarySearch = ""
@@ -508,7 +520,16 @@ class MainActivity : AppCompatActivity() {
         val route = last.substringBefore(':')
         val pageFormat = formatOf(last.substringAfter(':', ""))
         val sectionOfFormat = if ((pageFormat ?: state.lastFormat) == "audio") "audio" else "ebooks"
-        val section = when {
+        val inWatch = videoScreens.isWatchRoute(last)
+        val section = if (inWatch) {
+            when (route) {
+                "watchHome" -> "watchHome"
+                "watchMovies" -> "watchMovies"
+                "watchTv" -> "watchTv"
+                "watchCollections", "watchCollection" -> "watchCollections"
+                else -> ""
+            }
+        } else when {
             route == "library" -> when (state.libraryTab) { "ebooks" -> "ebooks"; "audio" -> "audio"; else -> "home" }
             route in setOf("comics", "comicSeries", "comic") -> "comics"
             route in setOf("journal", "lists", "list", "wanted", "lookup", "found") -> ""
@@ -521,7 +542,13 @@ class MainActivity : AppCompatActivity() {
             else -> ""
         }
         val bar = ui.column()
-        ui.rule(bar)
+        when (ui.style) {
+            "index" -> bar.addView(View(this).apply { setBackgroundColor(ui.heading) }, LinearLayout.LayoutParams(-1, dp(1)))
+            "kinetic" -> bar.addView(View(this).apply { setBackgroundColor(ui.line) }, LinearLayout.LayoutParams(-1, dp(2)))
+            "deck" -> { bar.setBackgroundColor(ui.surface); bar.elevation = dp(4).toFloat() }
+            "atmos" -> Unit
+            else -> ui.rule(bar)
+        }
         val tabLabels = ArrayList<TextView>()
         // Three or four items: the pill behind the icon is 64 dp wide, and each label is one line. A tab is at most 168 dp wide and the group stands in the middle.
         val row = TabRow(this, dp(168), tabLabels)
@@ -532,15 +559,65 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER; isClickable = true; isSelected = on; setPadding(0, dp(8), 0, dp(8))
                 contentDescription = label; setOnClickListener { action() }
             }
-            cell.addView(ImageView(this).apply { setImageDrawable(BookishIcon(icon, if (on) ui.ink else ui.muted)); setPadding(dp((pill - 24) / 2), dp(4), dp((pill - 24) / 2), dp(4)); if (on) background = ui.shape(ui.surfaceHigh, 16) }, LinearLayout.LayoutParams(dp(pill), dp(32)))
-            cell.addView(ui.text(label, 12f).apply { gravity = Gravity.CENTER; maxLines = 1; setTextColor(if (on) ui.ink else ui.muted); setPadding(0, dp(4), 0, 0); if (on) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL); tabLabels.add(this) })
+            val activeIconColor = when (ui.style) {
+                "stage", "lounge" -> if (on) ui.accent else ui.muted
+                "deck", "kinetic", "atmos" -> if (on) ui.onSelected else ui.muted
+                else -> if (on) ui.ink else ui.muted
+            }
+            val activeLabelColor = when (ui.style) {
+                "stage", "lounge" -> if (on) ui.accent else ui.muted
+                "kinetic" -> if (on) ui.onSelected else ui.muted
+                "atmos" -> if (on) ui.onSelected else ui.muted
+                else -> if (on) ui.ink else ui.muted
+            }
+            if (on && (ui.style == "index" || ui.style == "lounge")) {
+                cell.addView(View(this).apply { setBackgroundColor(ui.accent) }, LinearLayout.LayoutParams(dp(26), dp(2)).apply { bottomMargin = dp(4) })
+            }
+            if (on && ui.style == "kinetic") {
+                cell.background = ui.shape(ui.selected, 4)
+            } else if (on && ui.style == "atmos") {
+                cell.background = ui.shape(ui.selected, 20)
+            }
+            cell.addView(ImageView(this).apply {
+                setImageDrawable(BookishIcon(icon, activeIconColor))
+                setPadding(dp((pill - 24) / 2), dp(4), dp((pill - 24) / 2), dp(4))
+                if (on) {
+                    when (ui.style) {
+                        "default" -> background = ui.shape(ui.surfaceHigh, 16)
+                        "deck" -> background = ui.shape(ui.selected, 12)
+                        "stage" -> background = ui.shape(ui.surfaceHigh, 16)
+                    }
+                }
+            }, LinearLayout.LayoutParams(dp(pill), dp(32)))
+            cell.addView(ui.text(label, 12f).apply {
+                gravity = Gravity.CENTER; maxLines = 1; setTextColor(activeLabelColor); setPadding(0, dp(4), 0, 0)
+                if (on) typeface = if (ui.style == "kinetic") ui.mono else Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                else if (ui.style == "kinetic") typeface = ui.mono
+                tabLabels.add(this)
+            })
             row.addView(cell)
         }
-        item("home", "home", "Home") { goHome() }
-        item("ebooks", "book", "eBooks") { goSection("ebooks") }
-        item("audio", "headphones", "Audiobooks") { goSection("audio") }
-        if (comicScreens.enabled) item("comics", "comics", "Comics") { comicScreens.comicsScreen() }
-        bar.addView(row)
+        if (inWatch) {
+            item("watchHome", "watch", "Theater") { videoScreens.watchHomeScreen() }
+            item("watchMovies", "movies", "Movies") { videoScreens.moviesScreen() }
+            item("watchTv", "tv", "TV Shows") { videoScreens.tvScreen() }
+            item("watchCollections", "collections", "Lists") { videoScreens.collectionsScreen() }
+        } else {
+            item("home", "home", "Home") { goHome() }
+            item("ebooks", "book", "eBooks") { goSection("ebooks") }
+            item("audio", "headphones", "Audiobooks") { goSection("audio") }
+            if (comicScreens.enabled) item("comics", "comics", "Comics") { comicScreens.comicsScreen() }
+        }
+        if (ui.style == "atmos") {
+            val dock = FrameLayout(this).apply {
+                background = ui.cardBg(ui.surface, 28, 1)
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+            }
+            dock.addView(row, FrameLayout.LayoutParams(-1, -2))
+            bar.addView(dock, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(12), dp(4), dp(12), dp(8)) })
+        } else {
+            bar.addView(row)
+        }
         return bar
     }
 
@@ -578,6 +655,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshMiniBar() {
         val bar = miniBar ?: return
+        if (videoScreens.isWatchRoute(trail.lastOrNull().orEmpty())) { if (bar.visibility != View.GONE) bar.visibility = View.GONE; return }
         val id = PlaybackService.playingBook()
         if (id == null) { if (bar.visibility != View.GONE) bar.visibility = View.GONE; miniBarBook = null; return }
         var b = miniBarBook
@@ -1005,6 +1083,7 @@ class MainActivity : AppCompatActivity() {
             val result = runCatching { Triple(client.works(), client.series(), client.authors()) }
             val shelf = runCatching { client.shelf() }.getOrNull()
             val comicsWas = comicScreens.enabled
+            val videoWas = videoScreens.enabled
             val expired = (result.exceptionOrNull() as? ServerRefusal)?.status == 401 && state.serverToken.isNotBlank()
             // The screen first, with what it needs.
             runOnUiThread {
@@ -1045,6 +1124,9 @@ class MainActivity : AppCompatActivity() {
             val arrived = runCatching { client.requests() }.getOrNull()?.filter { it.mine && it.status == "arrived" }
             // Whether the server has comics, its series list, the places owed to it and the Home offer.
             if (runCatching { comicScreens.store.refresh(client) }.getOrDefault(false)) changed = true
+            if (runCatching { videoScreens.store.refresh(state) }.getOrDefault(false)) changed = true
+            val appearanceChanged = runCatching { Server.syncAppearance(this) }.getOrDefault(false)
+            if (appearanceChanged) changed = true
             if (fetchContinue(client)) changed = true
             // Once per session the shelf here and the server's are brought into step: what this device still owes is
             // sent, and the rest follows the server, so a book taken off the shelf elsewhere stays off.
@@ -1054,9 +1136,13 @@ class MainActivity : AppCompatActivity() {
             }
             runOnUiThread {
                 if (gone()) return@runOnUiThread
+                if (appearanceChanged) {
+                    refreshUi()
+                    ReaderApplication.applyTheme(state.appTheme)
+                }
                 if (progress != null) { if (progressKey(progress) != progressKey(serverSeriesProgress)) changed = true; serverSeriesProgress = progress }
-                // The Comics tab appearing or going away is a change of the bar, which only a fresh screen redraws.
-                if (generation == libraryGeneration) { if (comicScreens.enabled != comicsWas && trail.lastOrNull() == "library") library() else if (changed) then() }
+                // The Comics tab, Watch mode switch, or synced theme changing redraws the full chrome.
+                if (generation == libraryGeneration) { if ((comicScreens.enabled != comicsWas || videoScreens.enabled != videoWas || appearanceChanged) && trail.lastOrNull() == "library") library() else if (changed) then() }
                 if (arrived != null) announceArrivals(arrived)
             }
         }
@@ -1290,7 +1376,13 @@ class MainActivity : AppCompatActivity() {
         val mast = ui.topRow()
         val night = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
         mast.addView(ImageView(this).apply { setImageResource(if (night) R.drawable.unison_mark_dark else R.drawable.unison_mark_light); contentDescription = "Unison" }, LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(12) })
-        mast.addView(ui.caption("UNISON"), LinearLayout.LayoutParams(0, -2, 1f))
+        if (videoScreens.enabled) {
+            val holder = LinearLayout(this).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
+            holder.addView(videoScreens.modeSwitch(videoScreens.isWatchRoute(trail.lastOrNull().orEmpty())))
+            mast.addView(holder, LinearLayout.LayoutParams(0, -2, 1f))
+        } else {
+            mast.addView(ui.caption("UNISON"), LinearLayout.LayoutParams(0, -2, 1f))
+        }
         if (Alignment.onDevice) mast.addView(ui.icon("plus", "Import files") { pick(null) })
         mast.addView(ui.icon("journal", "Journal") { journalScreen() })
         mast.addView(ui.icon("settings", "Settings") { settings() })
@@ -3464,9 +3556,16 @@ class MainActivity : AppCompatActivity() {
         val looks = listOf("paper" to "Paper", "white" to "White", "night" to "Dusk", "black" to "Black", "system" to "Matches the app")
         val faces = listOf("literata" to "Literata", "serif" to "Classic", "sans" to "Sans", "publisher" to "Original type")
         settingsGroup(body, "APPEARANCE").apply {
+            settingsRow(this, "sliders", "App style", ReadingState.uiThemeLabel(state.uiTheme)) { styleScreen() }
             // The app's light or dark, apart from the phone's; the reader's paper has its own choice below.
             settingsRow(this, "moon", "Theme", themes.first { it.first == state.appTheme }.second) {
-                choose(themes.map { it.second }) { state.appTheme = themes[it].first; ReaderApplication.applyTheme(state.appTheme); settings() }
+                choose(themes.map { it.second }) {
+                    state.appTheme = themes[it].first
+                    state.appearanceOwed = true
+                    ReaderApplication.applyTheme(state.appTheme)
+                    kotlin.concurrent.thread { Server.pushAppearance(this@MainActivity) }
+                    settings()
+                }
             }
             settingsRow(this, "book", "Reading appearance", listOfNotNull(looks.firstOrNull { it.first == state.theme }?.second, faces.firstOrNull { it.first == state.typeface }?.second, "${state.font} pt").joinToString("  ·  ")) { readingOptions { settings() } }
         }
@@ -3547,6 +3646,7 @@ class MainActivity : AppCompatActivity() {
                             kotlin.concurrent.thread { runCatching { client?.signOutDevice(mine) } }
                             state.serverToken = ""; state.serverUser = ""; state.serverRole = ""; state.standalone = false; serverWorks = null; serverShelf = null; serverSeriesProgress = null; serverLists = null
                             ComicKeep.cancelAll()
+                            videoScreens.store.forget()
                             signInScreen("Signed out.")
                         }.setNegativeButton("Cancel", null).show()
                 }
@@ -3562,13 +3662,117 @@ class MainActivity : AppCompatActivity() {
         return attrs.getDrawable(0).also { attrs.recycle() }
     }
 
+    /** Visual theme & layout picker synced per user across Android and Web. */
+    private fun styleScreen() {
+        arrive("style")
+        current = null
+        val body = screen("")
+        pageHeader(body, "SETTINGS") { settings() }
+        body.addView(ui.text("App style", 32f, true))
+        ui.space(body, 4)
+        body.addView(ui.text("Synced across your devices for this account.", 13f).apply { setTextColor(ui.muted) })
+        ui.space(body, 14)
+
+        val colorModes = listOf("system" to "Match phone", "light" to "Light", "dark" to "Dark")
+        body.addView(ui.caption("COLOR MODE"))
+        ui.space(body, 8)
+        val modeRow = ui.buttonRow(equal = true)
+        colorModes.forEach { (key, label) ->
+            val on = state.appTheme == key
+            modeRow.addView(ui.button(label, primary = on) {
+                if (state.appTheme != key) {
+                    state.appTheme = key
+                    state.appearanceOwed = true
+                    ReaderApplication.applyTheme(key)
+                    kotlin.concurrent.thread { Server.pushAppearance(this@MainActivity) }
+                    styleScreen()
+                }
+            }.apply { textSize = 12f; setPadding(dp(8), 0, dp(8), 0) })
+        }
+        body.addView(modeRow)
+        ui.space(body, 18)
+
+        body.addView(ui.caption("THEME & LAYOUT"))
+        ui.space(body, 8)
+
+        data class Option(val id: String, val name: String, val sub: String, val bgHex: String, val accHex: String)
+        val options = listOf(
+            Option("default", "Default", "Warm Reading Room & Night Room", "#FBF6EA", "#064D73"),
+            Option("stage", "Stage", "Full-bleed cinema hero & landscape rails", "#070709", "#E8B954"),
+            Option("index", "Index", "Editorial broadsheet, hairlines & contact sheet", "#F7F5EF", "#CF3721"),
+            Option("deck", "Deck", "Scandinavian modular Bento tiles & charts", "#ECEAE4", "#2A6B53"),
+            Option("kinetic", "Kinetic", "Broadcast hardware decks & monospace specs", "#101012", "#FF5B29"),
+            Option("atmos", "Atmos", "Spatial frosted glass & peek carousel", "#090D18", "#38BDF8"),
+            Option("lounge", "Lounge", "Screening room pair & curved marquee sheet", "#0E0A0C", "#E04E5F"),
+        )
+
+        options.forEachIndexed { idx, opt ->
+            if (idx > 0) ui.space(body, 8)
+            val active = state.uiTheme == opt.id
+            val card = ui.row().apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(ui.surface)
+                    cornerRadius = dp(ui.cardRadiusDp).toFloat()
+                    setStroke(dp(if (active) 2 else maxOf(1, ui.cardStrokeDp)), if (active) ui.accent else ui.line)
+                }
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                minimumHeight = dp(64)
+                isClickable = true
+                isSelected = active
+                contentDescription = "${opt.name}: ${opt.sub}" + if (active) ", selected" else ""
+                setOnClickListener {
+                    if (state.uiTheme != opt.id) {
+                        state.uiTheme = opt.id
+                        state.appearanceOwed = true
+                        refreshUi()
+                        kotlin.concurrent.thread { Server.pushAppearance(this@MainActivity) }
+                        styleScreen()
+                    }
+                }
+            }
+            val swatch = FrameLayout(this).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(android.graphics.Color.parseColor(opt.bgHex))
+                    cornerRadius = dp(8).toFloat()
+                    setStroke(dp(1), ui.line)
+                }
+            }
+            swatch.addView(View(this).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(android.graphics.Color.parseColor(opt.accHex))
+                    cornerRadius = dp(3).toFloat()
+                }
+            }, FrameLayout.LayoutParams(dp(26), dp(7), Gravity.TOP or Gravity.START).apply { setMargins(dp(6), dp(6), 0, 0) })
+            swatch.addView(View(this).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(0x38888888)
+                    cornerRadius = dp(3).toFloat()
+                }
+            }, FrameLayout.LayoutParams(dp(34), dp(12), Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(6), 0, 0, dp(6)) })
+            card.addView(swatch, LinearLayout.LayoutParams(dp(46), dp(36)).apply { marginEnd = dp(12) })
+
+            val words = ui.column()
+            words.addView(ui.text(opt.name, 16f, literary = true))
+            words.addView(ui.text(opt.sub, 12f).apply { setTextColor(ui.muted); maxLines = 2 })
+            card.addView(words, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+            if (active) {
+                card.addView(ImageView(this).apply { setImageDrawable(BookishIcon("check", ui.accent)) }, LinearLayout.LayoutParams(dp(20), dp(20)))
+            }
+            body.addView(card, LinearLayout.LayoutParams(-1, -2))
+        }
+        ui.space(body, 20)
+    }
+
     /** A rounded block of settings under a small capitals caption, in the style of the shelf's sections. */
     private fun settingsGroup(body: LinearLayout, caption: String?): LinearLayout {
         if (caption != null) {
             ui.space(body, 20)
             body.addView(ui.caption(caption).apply { setPadding(dp(6), 0, 0, dp(8)) })
         }
-        val group = ui.column().apply { background = ui.shape(ui.surface, 20); clipToOutline = true }
+        val group = ui.column().apply {
+            background = ui.cardBg(ui.surface, if (ui.style == "default") 20 else ui.cardRadiusDp, if (ui.style == "default" || ui.style == "deck") 0 else ui.cardStrokeDp)
+            clipToOutline = true
+        }
         body.addView(group, LinearLayout.LayoutParams(-1, -2))
         return group
     }

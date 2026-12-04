@@ -2,8 +2,10 @@
 
 Versions before 0.11.0 were not published: the first release in this repository is 0.11.0. They are listed for the record.
 
-## Unreleased
+## 0.16.0 (2026-12-04)
 
+- **Theater mode (Stage 1)**: added a strictly separated `Library | Theater` mode switcher on Android and Web for browsing and watching movies, TV shows, and collections without mixing video into Library mode or books into Theater mode. Backed by Plex (`UNISON_VIDEO_BACKEND=plex`, `UNISON_PLEX_URL`, `UNISON_PLEX_TOKEN`) or a local video folder, with per-user watch history, pinned collection rails, Theater stats, search, spoiler blur for unwatched episodes, a Media3 cinema player on Android, and an HLS cinema player on Web with audio and subtitle track selection.
+- **Cross-device 7-theme UI & Theater layout selector**: added a per-user **App style** picker on Android (**Settings → App style**) and Web (**Account → Appearance**) synced across devices via `GET/PUT /api/me/appearance` and `GET /api/me`. Preserves the original look as **`Default`** and adds six distinct visual and layout themes — **`Stage`**, **`Index`**, **`Deck`**, **`Kinetic`**, **`Atmos`**, and **`Lounge`** — each with Light, Dark, and System color modes, bespoke Theater Home and Title Detail layouts, and per-theme navigation styling while keeping active video playback `#000` and eBook reader papers untouched.
 - Phone, comics: the reader's bottom bar is the page slider and the page count. Fit, panel by panel, pages shown and reading direction are in a Page view panel that the sliders icon in the top bar opens; a choice applies at once, and the panel closes on the icon, the back key or a tap on the page. This replaces the row of chips.
 
 ## 0.15.2 (2026-12-03)

@@ -24,7 +24,8 @@ Many rows say "with `?format=`". `format=ebook` or `format=audio` keeps the work
 | `POST /api/login` | Body: `name`, `password`, `device`, and `web: true` for the browser cookie. Answers `token` and `user`. 401 for a wrong name or password, 429 with `Retry-After` after five misses from one address or for one name. |
 | `GET /api/setup` | No token needed. `needed` is true while no account has a password. While it is: `key` is true when this caller must send the setup key, `reset` after the admin password was reset, `minPassword`, and `library`, what the scan has found (`ebooks`, `audiobooks`, `paired`, `scanned`, `calibre`, `ebookFolderEmpty`, `audiobookFolderEmpty`). Once any account has a password it answers only `needed: false`. |
 | `POST /api/setup` | No token needed. Body: `password`, `key`, `device`, `web`. Gives the built-in admin its password and answers like a sign-in. 400 for a password under eight characters, 403 without the right key from an address that isn't private, 409 once any account has a password, 429 after five wrong keys from one address. |
-| `GET /api/me` | Who I am, and my devices. |
+| `GET /api/me` | Who I am, my devices, and my synced `appearance` (`uiTheme`, `colorMode`). |
+| `GET /api/me/appearance`, `PUT` | My synced appearance preferences across devices: `uiTheme` (`default`, `stage`, `index`, `deck`, `kinetic`, `atmos`, `lounge`) and `colorMode` (`system`, `light`, `dark`). 400 for an unknown theme or color mode. |
 | `DELETE /api/me/tokens/{prefix}` | Signs one of my devices out, by the start of its token as listed in `GET /api/me`. |
 | `POST /api/me/password` | Body: `current`, `password`. Signs out my other devices. 400 for a missing `current` or a short password, 403 for a wrong `current`, 429 after repeated wrong tries. |
 | `POST /api/me/cookie` | Sets the browser cookie for the token the browser already holds. |

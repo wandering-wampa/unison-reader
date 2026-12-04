@@ -27,7 +27,12 @@ foreach ($k in 'unison.audiobooks', 'unison.ebooks') { if (-not $local[$k]) { th
 # The data folder and the port are written out in full, so this stack does not depend on compose.yaml's defaults
 # (./data and 8095, for someone who copies .env.example by hand): a data folder that moved would start an empty database.
 $comicsLine = if ($local['unison.comics']) { "UNISON_COMICS=$($local['unison.comics'])`n" } else { '' }
-[IO.File]::WriteAllText("$stage\.env", "UNISON_AUDIOBOOKS=$($local['unison.audiobooks'])`nUNISON_EBOOKS=$($local['unison.ebooks'])`nUNISON_IMAGE=unisonserver:local`nUNISON_DATA=/opt/stacks/unisonserver/data`nUNISON_PORT=8095`nUNISON_WANTED_WEBHOOK=$($local['unison.wantedWebhook'])`nTZ=$($local['unison.timezone'])`n$comicsLine")
+$videoLines = ''
+if ($local['unison.videoBackend']) { $videoLines += "UNISON_VIDEO_BACKEND=$($local['unison.videoBackend'])`n" }
+if ($local['unison.plexUrl']) { $videoLines += "UNISON_PLEX_URL=$($local['unison.plexUrl'])`n" }
+if ($local['unison.plexToken']) { $videoLines += "UNISON_PLEX_TOKEN=$($local['unison.plexToken'])`n" }
+if ($local['unison.videoFolder']) { $videoLines += "UNISON_VIDEO_FOLDER=$($local['unison.videoFolder'])`n" }
+[IO.File]::WriteAllText("$stage\.env", "UNISON_AUDIOBOOKS=$($local['unison.audiobooks'])`nUNISON_EBOOKS=$($local['unison.ebooks'])`nUNISON_IMAGE=unisonserver:local`nUNISON_DATA=/opt/stacks/unisonserver/data`nUNISON_PORT=8095`nUNISON_WANTED_WEBHOOK=$($local['unison.wantedWebhook'])`nTZ=$($local['unison.timezone'])`n$comicsLine$videoLines")
 tar -czf "$env:TEMP\unisonserver.tgz" -C $stage .
 if ($LASTEXITCODE -ne 0) { throw 'Packaging failed.' }
 

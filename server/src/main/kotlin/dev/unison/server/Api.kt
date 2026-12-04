@@ -51,7 +51,8 @@ import org.slf4j.event.Level
 @Serializable class PairRequest(val ebookWork: String)
 @Serializable class LoginRequest(val name: String, val password: String, val device: String = "", val web: Boolean = false)
 @Serializable class LoginAnswer(val token: String, val user: User)
-@Serializable class Me(val user: User, val devices: List<DeviceToken>)
+@Serializable class AppearanceChange(val uiTheme: String? = null, val colorMode: String? = null)
+@Serializable class Me(val user: User, val devices: List<DeviceToken>, val appearance: UserAppearance = UserAppearance())
 @Serializable class NewUser(val name: String, val password: String, val role: String = "member")
 @Serializable class PasswordChange(val password: String, val current: String = "")
 @Serializable class ShelfChange(val state: String, val finishedAt: Long? = null)
@@ -84,14 +85,14 @@ internal val TokenKey = AttributeKey<String>("token")
  * browser cannot send a header: covers, audio, the ebook, and the position and session beacons. Tokens are
  * never accepted in the query string, so they never reach a log.
  */
-fun api(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, users: Users, stats: Stats, lists: Lists, rescan: () -> Unit, comics: ComicLibrary? = null) {
+fun api(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, users: Users, stats: Stats, lists: Lists, rescan: () -> Unit, comics: ComicLibrary? = null, video: VideoService? = null) {
     embeddedServer(Netty, port = config.port, host = "0.0.0.0") {
-        unisonModule(config, catalog, scanner, sync, users, stats, lists, rescan, comics)
+        unisonModule(config, catalog, scanner, sync, users, stats, lists, rescan, comics, video)
     }.start(wait = true)
 }
 
 /** The application itself: plugins, the web client and every route. [api] runs it on Netty; the route tests run it on Ktor's test host. */
-fun Application.unisonModule(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, users: Users, stats: Stats, lists: Lists, rescan: () -> Unit, comics: ComicLibrary? = null) {
+fun Application.unisonModule(config: Config, catalog: Catalog, scanner: Scanner, sync: SyncService, users: Users, stats: Stats, lists: Lists, rescan: () -> Unit, comics: ComicLibrary? = null, video: VideoService? = null) {
     val lookup = MetaLookup()
     run {
         install(ContentNegotiation) { json(Json { encodeDefaults = true; ignoreUnknownKeys = true }) }
@@ -105,7 +106,7 @@ fun Application.unisonModule(config: Config, catalog: Catalog, scanner: Scanner,
         }
         install(PartialContent)
         install(AutoHeadResponse)
-        install(CallLogging) { level = Level.INFO; filter { it.request.path().startsWith("/api") && !it.request.path().contains("/audio/") } }
+        install(CallLogging) { level = Level.INFO; filter { p -> p.request.path().let { it.startsWith("/api") && !it.contains("/audio/") && !it.startsWith("/api/video/sessions/") && !it.startsWith("/api/video/parts/") } } }
         install(StatusPages) {
             exception<IllegalArgumentException> { call, e -> call.respond(HttpStatusCode.BadRequest, Message(e.message ?: "Bad request")) }
             // A body that is not the JSON the route reads (a missing field, a wrong type) is the caller's mistake, not a failure here.
@@ -192,7 +193,12 @@ fun Application.unisonModule(config: Config, catalog: Catalog, scanner: Scanner,
                     }
                 }
                 route("/me") {
-                    get { call.respond(Me(call.user, users.tokens(call.user.id))) }
+                    get { call.respond(Me(call.user, users.tokens(call.user.id), users.appearance(call.user.id))) }
+                    get("/appearance") { call.respond(users.appearance(call.user.id)) }
+                    put("/appearance") {
+                        val req = call.receive<AppearanceChange>()
+                        call.respond(users.setAppearance(call.user.id, req.uiTheme, req.colorMode))
+                    }
                     delete("/tokens/{prefix}") {
                         val prefix = (call.parameters["prefix"] ?: "").removeSuffix("…")
                         users.revoke(call.user.id, prefix)
@@ -299,7 +305,7 @@ fun Application.unisonModule(config: Config, catalog: Catalog, scanner: Scanner,
                     }
                     put("/{id}/role") { requireAdmin(call); val id = call.parameters["id"]?.toLongOrNull() ?: throw IllegalArgumentException("User id required"); require(id != call.user.id) { "Change your own role from another admin's account" }; val r = call.receive<RoleChange>(); users.setRole(id, r.role); users.audit(call.user.name, "role changed", clientAddress(call), "${users.byId(id)?.name ?: "?"} → ${r.role}"); call.respond(Message("Role set")) }
                     // Start a person over: shelf, marks, positions and sessions gone; the account and its devices stay.
-                    delete("/{id}/data") { requireAdmin(call); val id = call.parameters["id"]?.toLongOrNull() ?: throw IllegalArgumentException("User id required"); val n = users.resetPersonal(id) + lists.resetPersonal(id) + catalog.clearPositions(id) + (comics?.comics?.let { it.clearPlaces(id) + it.clearShelf(id) } ?: 0) + stats.clear(id); users.audit(call.user.name, "progress reset", clientAddress(call), "${users.byId(id)?.name ?: "?"} ($n rows)"); call.respond(Message("Reset: $n rows removed")) }
+                    delete("/{id}/data") { requireAdmin(call); val id = call.parameters["id"]?.toLongOrNull() ?: throw IllegalArgumentException("User id required"); val n = users.resetPersonal(id) + lists.resetPersonal(id) + catalog.clearPositions(id) + (comics?.comics?.let { it.clearPlaces(id) + it.clearShelf(id) } ?: 0) + stats.clear(id); video?.store?.resetUser(id); users.audit(call.user.name, "progress reset", clientAddress(call), "${users.byId(id)?.name ?: "?"} ($n rows)"); call.respond(Message("Reset: $n rows removed")) }
                     delete("/{id}/tokens") { requireAdmin(call); val id = call.parameters["id"]?.toLongOrNull() ?: throw IllegalArgumentException("User id required"); val n = users.revokeAll(id); users.audit(call.user.name, "signed out everywhere", clientAddress(call), "${users.byId(id)?.name ?: "?"} ($n devices)"); call.respond(Message("Signed out of $n devices")) }
                     post { requireAdmin(call); val n = call.receive<NewUser>(); val u = users.create(n.name, n.password, n.role); users.audit(call.user.name, "member added", clientAddress(call), "${u.name} (${u.role})"); call.respond(u) }
                     delete("/{id}") { requireAdmin(call); val id = call.parameters["id"]?.toLongOrNull() ?: throw IllegalArgumentException("User id required"); val name = users.byId(id)?.name ?: "?"; users.delete(id); users.audit(call.user.name, "member removed", clientAddress(call), name); call.respond(Message("Removed")) }
@@ -515,6 +521,7 @@ fun Application.unisonModule(config: Config, catalog: Catalog, scanner: Scanner,
                     }
                 }
                 comicRoutes(comics, users)
+                videoRoutes(video, users, stats)
                 // Anything under /api that no route above took, for any method (signed-in callers only: the check above answers the rest with 401).
                 route("{...}") { handle { call.respond(HttpStatusCode.NotFound, Message("Not found")) } }
             }
@@ -533,8 +540,19 @@ private const val COOKIE = "unison"
 private fun bearer(call: ApplicationCall) = call.request.header(HttpHeaders.Authorization)?.removePrefix("Bearer ")?.trim()?.takeIf { it.isNotEmpty() }
 /** The cookie signs for what a browser fetches without headers: media and the ebook by GET, and the two page-hide beacons. */
 private fun cookieMayAuthorize(path: String, method: HttpMethod) =
-    (method == HttpMethod.Get && (Regex("^/api/works/[^/]+/(cover|ebook|audio/\\d+)$").matches(path) || Regex("^/api/comics/issues/[^/]+/(cover|pages/\\d+)$").matches(path))) ||
-        (method == HttpMethod.Post && (Regex("^/api/works/[^/]+/position$").matches(path) || path == "/api/me/sessions"))
+    (method == HttpMethod.Get && (
+        Regex("^/api/works/[^/]+/(cover|ebook|audio/\\d+)$").matches(path) ||
+            Regex("^/api/comics/issues/[^/]+/(cover|pages/\\d+)$").matches(path) ||
+            Regex("^/api/video/(art|parts|subtitles)/[^/]+$").matches(path) ||
+            Regex("^/api/video/trickplay/[^/]+(?:/\\d+)?$").matches(path) ||
+            path.startsWith("/api/video/sessions/")
+        )) ||
+        (method == HttpMethod.Post && (
+            Regex("^/api/works/[^/]+/position$").matches(path) ||
+                Regex("^/api/video/items/[^/]+/position$").matches(path) ||
+                Regex("^/api/video/sessions/[^/]+/heartbeat$").matches(path) ||
+                path == "/api/me/sessions"
+            ))
 private fun sessionCookie(call: ApplicationCall, token: String, maxAge: Int): Cookie {
     val https = call.request.header("X-Forwarded-Proto")?.equals("https", true) == true || call.request.origin.scheme == "https"
     return Cookie(COOKIE, token, maxAge = maxAge, path = "/api", secure = https, httpOnly = true, extensions = mapOf("SameSite" to "Strict"))
@@ -555,7 +573,7 @@ private fun work(call: ApplicationCall, catalog: Catalog): Work =
     catalog.work(call.parameters["id"] ?: throw IllegalArgumentException("Work id required")) ?: throw IllegalArgumentException("Unknown work")
 
 /** The asker's time zone (`X-Timezone`, an IANA name such as Europe/Warsaw), for days and hours in the statistics; the server's when absent or unknown. */
-private fun zone(call: ApplicationCall, stats: Stats): java.time.ZoneId = call.request.header("X-Timezone")?.takeIf { it.isNotBlank() && it.length <= 64 }?.let { runCatching { java.time.ZoneId.of(it) }.getOrNull() } ?: stats.defaultZone
+internal fun zone(call: ApplicationCall, stats: Stats): java.time.ZoneId = call.request.header("X-Timezone")?.takeIf { it.isNotBlank() && it.length <= 64 }?.let { runCatching { java.time.ZoneId.of(it) }.getOrNull() } ?: stats.defaultZone
 internal fun device(call: ApplicationCall) = call.request.header("X-Device")?.takeIf { it.isNotBlank() } ?: call.request.queryParameters["device"] ?: "default"
 
 private suspend fun serve(call: ApplicationCall, file: File, type: ContentType) {

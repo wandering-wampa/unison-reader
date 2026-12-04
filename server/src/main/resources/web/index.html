@@ -13,21 +13,31 @@
 <meta property="og:title" content="Unison">
 <meta property="og:description" content="Ebooks &amp; audiobooks">
 <meta property="og:image" content="/brand/open-graph.png">
-<script src="/theme.js?v=12"></script>
+<script src="/theme.js?v=13"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,500;0,7..72,600;1,7..72,400&family=Inter:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="/app.css?v=33">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=DM+Serif+Display&family=Fraunces:opsz,wght@9..144,400..700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,500;0,7..72,600;1,7..72,400&family=Lora:wght@500;600&family=Newsreader:opsz,wght@6..72,500;6..72,600&family=Outfit:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Space+Grotesk:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="/app.css?v=36">
 </head>
 <body>
 <header id="top" hidden>
   <a class="brand" href="#/shelf" aria-label="Unison shelf"><i class="mark"></i><span>Unison</span></a>
+  <div id="modeSwitch" class="mode-switch" role="tablist" aria-label="Mode" hidden>
+    <a href="#/shelf" data-mode="library" class="on">Library</a>
+    <a href="#/watch" data-mode="watch">Theater</a>
+  </div>
   <nav id="nav" aria-label="Library">
     <a href="#/shelf" data-tab="shelf">My Shelf</a>
     <a href="#/ebooks" data-tab="ebooks">eBooks</a>
     <a href="#/audiobooks" data-tab="audiobooks">Audiobooks</a>
     <a href="#/comics" data-tab="comics" hidden>Comics</a>
     <a href="#/lists" data-tab="journal">Journal</a>
+  </nav>
+  <nav id="watchNav" aria-label="Theater" hidden>
+    <a href="#/watch" data-wtab="watch">Theater</a>
+    <a href="#/watch/movies" data-wtab="movies">Movies</a>
+    <a href="#/watch/tv" data-wtab="tv">TV Shows</a>
+    <a href="#/watch/collections" data-wtab="collections">Collections</a>
   </nav>
   <form id="searchForm" role="search"><input id="search" type="search" placeholder="Search titles, authors, series, narrators" aria-label="Search the library"></form>
   <a id="now" class="now" href="#" hidden title="Open the player"><i></i><b></b><span></span></a>
@@ -41,6 +51,6 @@
 <main id="view" aria-live="polite"></main>
 <audio id="audio" preload="metadata"></audio>
 <div id="toast" hidden></div>
-<script src="/app.js?v=49"></script>
+<script src="/app.js?v=55"></script>
 </body>
 </html>

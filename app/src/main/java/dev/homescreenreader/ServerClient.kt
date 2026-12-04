@@ -232,7 +232,40 @@ object Server {
             for (id in state.serverBooks()) if (state.shelfOwed(id)) pushShelf(context, id)
             // Comic places read with no connection are owed to the server too (the store sends each place once, however many callers).
             Comics.of(context).let { c -> if (c.enabled) runCatching { c.flush(client) } }
+            if (state.appearanceOwed) pushAppearance(context)
         }
+    }
+
+    /** Sends the local cross-device theme & color mode to the server. Blocking. */
+    fun pushAppearance(context: Context): Boolean {
+        val state = ReadingState(context)
+        val client = client(state) ?: return false
+        return runCatching {
+            client.putAppearance(uiTheme = state.uiTheme, colorMode = state.appTheme)
+            state.appearanceOwed = false
+            true
+        }.getOrDefault(false)
+    }
+
+    /** Brings local theme & color mode into step with the server's (pushing unsent local edits first). Returns true if local values changed. Blocking. */
+    fun syncAppearance(context: Context): Boolean {
+        val state = ReadingState(context)
+        val client = client(state) ?: return false
+        if (state.appearanceOwed) {
+            pushAppearance(context)
+            return false
+        }
+        val remote = runCatching { client.appearance() }.getOrNull() ?: return false
+        var changed = false
+        if (remote.uiTheme in ReadingState.UI_THEMES && remote.uiTheme != state.uiTheme) {
+            state.uiTheme = remote.uiTheme
+            changed = true
+        }
+        if (remote.colorMode in setOf("system", "light", "dark") && remote.colorMode != state.appTheme) {
+            state.appTheme = remote.colorMode
+            changed = true
+        }
+        return changed
     }
 
     /**

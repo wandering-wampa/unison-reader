@@ -12,6 +12,7 @@ import kotlinx.serialization.Serializable
 import org.slf4j.LoggerFactory
 
 @Serializable data class User(val id: Long, val name: String, val role: String, val created: Long)
+@Serializable data class UserAppearance(val uiTheme: String = "default", val colorMode: String = "system")
 @Serializable data class DeviceToken(val token: String, val device: String, val created: Long, val lastSeen: Long)
 @Serializable data class AuditEntry(val time: Long, val user: String, val action: String, val address: String, val detail: String)
 @Serializable data class Mark(val passage: Int, val kind: String, val note: String = "", val text: String = "", val created: Long = 0)
@@ -39,6 +40,9 @@ class Users(private val db: Connection, private val legacyToken: String) {
                 s.execute("CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, user TEXT NOT NULL, action TEXT NOT NULL, address TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '')")
                 val columns = s.executeQuery("PRAGMA table_info(tokens)").use { r -> buildList { while (r.next()) add(r.getString("name")) } }
                 if ("prefix" !in columns) { s.execute("ALTER TABLE tokens ADD COLUMN prefix TEXT NOT NULL DEFAULT ''"); s.execute("ALTER TABLE tokens ADD COLUMN hashed INTEGER NOT NULL DEFAULT 0") }
+                val userCols = s.executeQuery("PRAGMA table_info(users)").use { r -> buildList { while (r.next()) add(r.getString("name")) } }
+                if ("ui_theme" !in userCols) s.execute("ALTER TABLE users ADD COLUMN ui_theme TEXT NOT NULL DEFAULT 'default'")
+                if ("color_mode" !in userCols) s.execute("ALTER TABLE users ADD COLUMN color_mode TEXT NOT NULL DEFAULT 'system'")
             }
         }
         // Tokens recorded in clear by earlier versions are replaced by their hashes, keeping the eight characters shown in device lists.
@@ -225,7 +229,25 @@ class Users(private val db: Connection, private val legacyToken: String) {
     }
     fun unshelve(user: Long, work: String) { exec("DELETE FROM shelf WHERE user = ? AND work = ?", user, work) }
 
+    // ---- cross-device appearance preferences (uiTheme + colorMode, per user)
+
+    fun appearance(user: Long): UserAppearance = query("SELECT ui_theme, color_mode FROM users WHERE id = ?", user) {
+        val theme = it.getString(1).takeIf { t -> t in VALID_UI_THEMES } ?: "default"
+        val mode = it.getString(2).takeIf { m -> m in VALID_COLOR_MODES } ?: "system"
+        UserAppearance(theme, mode)
+    }.firstOrNull() ?: UserAppearance()
+
+    fun setAppearance(user: Long, uiTheme: String? = null, colorMode: String? = null): UserAppearance {
+        val current = appearance(user)
+        val nextTheme = uiTheme?.trim()?.lowercase()?.also { require(it in VALID_UI_THEMES) { "Unknown theme: $it" } } ?: current.uiTheme
+        val nextMode = colorMode?.trim()?.lowercase()?.also { require(it in VALID_COLOR_MODES) { "Color mode must be system, light or dark" } } ?: current.colorMode
+        exec("UPDATE users SET ui_theme = ?, color_mode = ? WHERE id = ?", nextTheme, nextMode, user)
+        return UserAppearance(nextTheme, nextMode)
+    }
+
     companion object {
+        val VALID_UI_THEMES = setOf("default", "stage", "index", "deck", "kinetic", "atmos", "lounge")
+        val VALID_COLOR_MODES = setOf("system", "light", "dark")
         const val MIN_PASSWORD = 8
         const val WEB_IDLE_MS = 30L * 24 * 3600 * 1000
         const val APP_IDLE_MS = 365L * 24 * 3600 * 1000

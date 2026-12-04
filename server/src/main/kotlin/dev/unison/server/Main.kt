@@ -15,6 +15,11 @@ class Config(
     val port: Int,
     /** The optional comics folder (UNISON_COMICS). Null leaves the feature off: nothing is read, listed or asked for. */
     val comics: File? = null,
+    /** Optional video backend ("plex" or "folder"; null leaves video off). */
+    val videoBackend: String? = null,
+    val plexUrl: String? = null,
+    val plexToken: String? = null,
+    val videoFolder: File? = null,
 ) {
     companion object {
         fun fromEnvironment(): Config {
@@ -30,6 +35,10 @@ class Config(
                 workers = env("UNISON_WORKERS", (cores / 3).coerceIn(1, 4).toString()).toInt(),
                 port = env("PORT", "8080").toInt(),
                 comics = env("UNISON_COMICS", "").takeIf { it.isNotBlank() }?.let(::File),
+                videoBackend = System.getenv("UNISON_VIDEO_BACKEND")?.takeIf { it.isNotBlank() },
+                plexUrl = System.getenv("UNISON_PLEX_URL")?.takeIf { it.isNotBlank() },
+                plexToken = System.getenv("UNISON_PLEX_TOKEN")?.takeIf { it.isNotBlank() },
+                videoFolder = System.getenv("UNISON_VIDEO_FOLDER")?.takeIf { it.isNotBlank() }?.let(::File),
             )
         }
 
@@ -65,6 +74,7 @@ fun main() {
     val scanner = Scanner(config, catalog)
     val sync = SyncService(config, catalog, scanner)
     val comics = config.comics?.let { ComicLibrary.open(config, catalog) }
+    val video = VideoService.open(config)
     val lists = Lists(catalog.connection)
     // The still-wanted requests as a file beside the database, rewritten whenever the list changes, so another
     // program on the same host can act on them without a key to this server. Written whole and moved into place: a
@@ -118,18 +128,20 @@ fun main() {
     // backup to carry it off the machine; one at start as well.
     Thread({
         runCatching { catalog.backup(File(config.data, "backups")) }.onFailure { log.warn("Backup failed: ${it.message}") }
+        video?.let { v -> runCatching { v.store.backup(File(config.data, "backups")) }.onFailure { log.warn("Video backup failed: ${it.message}") } }
         while (true) {
             val now = java.time.LocalDateTime.now()
             var next = now.toLocalDate().atTime(2, 30)
             if (!next.isAfter(now)) next = next.plusDays(1)
             Thread.sleep(java.time.Duration.between(now, next).toMillis().coerceAtLeast(1000))
             runCatching { catalog.backup(File(config.data, "backups")) }.onSuccess { log.info("Backup written: ${it.name}") }.onFailure { log.warn("Backup failed: ${it.message}") }
+            video?.let { v -> runCatching { v.store.backup(File(config.data, "backups")) }.onSuccess { log.info("Video backup written: ${it.name}") }.onFailure { log.warn("Video backup failed: ${it.message}") } }
         }
     }, "backup").apply { isDaemon = true }.start()
-    api(config, catalog, scanner, sync, users, stats, lists, rescan, comics)
+    api(config, catalog, scanner, sync, users, stats, lists, rescan, comics, video)
 }
 
 object Version {
     // Kept in step with the app's version at each release.
-    const val NAME = "0.15.2"
+    const val NAME = "0.16.0"
 }

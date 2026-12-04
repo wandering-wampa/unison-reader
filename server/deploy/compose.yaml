@@ -7,6 +7,9 @@ services:
     # The published image unless .env names another: UNISON_IMAGE=unisonserver:local for one built from a clone.
     image: ${UNISON_IMAGE:-ghcr.io/wandering-wampa/unison-reader:latest}
     container_name: unisonserver
+    env_file:
+      - path: .env.video
+        required: false
     ports:
       - ${UNISON_PORT:-8095}:8080
     environment:
@@ -21,11 +24,16 @@ services:
       # How comic panels are found (all, open or off) and how many megabytes of unpacked comic pages are kept; see docs/SERVER.md.
       - UNISON_COMIC_PANELS=${UNISON_COMIC_PANELS:-all}
       - UNISON_COMIC_CACHE_MB=${UNISON_COMIC_CACHE_MB:-2048}
+      # Optional read-only video folder (for the folder backend; Plex settings live in optional .env.video beside compose.yaml).
+      - UNISON_VIDEO_FOLDER=${UNISON_VIDEO_FOLDER:+/video}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ${UNISON_AUDIOBOOKS:?set UNISON_AUDIOBOOKS in .env to your audiobook folder (see .env.example)}:/audiobooks:ro
       - ${UNISON_EBOOKS:?set UNISON_EBOOKS in .env to your ebook folder (see .env.example)}:/ebooks:ro
       # Read-only like the other two. With no comics folder this mounts an empty folder that nothing reads.
       - ${UNISON_COMICS:-./data/no-comics}:/comics:ro
+      - ${UNISON_VIDEO_FOLDER:-./data/no-video}:/video:ro
       - ${UNISON_DATA:-./data}:/data
     restart: unless-stopped
     logging:

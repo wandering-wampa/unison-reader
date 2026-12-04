@@ -23,29 +23,165 @@ import com.google.android.material.button.MaterialButton
  * brand's ink. The reading page keeps its own papers (ReadingColors) and borrows the teal band.
  */
 class BookishUi(val context: Context) {
-    private val night = ReadingColors.dark(context)
-    private fun c(light: String, dark: String) = Color.parseColor(if (night) dark else light)
-    val paper = c("#FBF6EA", "#0B2231")
-    val surface = c("#F3EDDE", "#0F2D40")
-    val surfaceHigh = c("#EAE2CF", "#173B4D")
-    val line = c("#E6DECB", "#1E4056")
-    val edge = c("#CFC3A6", "#1E4056")
-    val ink = c("#1E2B33", "#F3EEDF")
-    val heading = c("#062F47", "#F3EEDF")
-    val muted = c("#5F6E78", "#A6B4BE")
-    val accent = c("#064D73", "#00B7BC")
-    val onAccent = c("#FFFFFF", "#062F47")
-    val selected = c("#062F47", "#FFF5DE")
-    val onSelected = c("#FFF5DE", "#062F47")
-    val live = Color.parseColor("#00B7BC")
-    val liveText = c("#0B5F62", "#5FD3D6")
-    val highlight = c("#B3E3E0", "#125657")
+    val style: String = ReadingState(context).uiTheme
+    val isDark: Boolean = ReadingColors.dark(context)
+    private fun c(light: String, dark: String) = Color.parseColor(if (isDark) dark else light)
+
+    private data class Palette(
+        val paper: String, val surface: String, val surfaceHigh: String,
+        val line: String, val edge: String, val ink: String, val heading: String, val muted: String,
+        val accent: String, val onAccent: String, val selected: String, val onSelected: String,
+        val live: String, val liveText: String, val highlight: String, val error: String, val gold: String = accent,
+    )
+
+    private val pal: Palette = when (style) {
+        "stage" -> if (isDark) Palette(
+            paper = "#070709", surface = "#131318", surfaceHigh = "#1E1E26",
+            line = "#23232C", edge = "#2E2E3A", ink = "#F4F4F7", heading = "#FFFFFF", muted = "#9194A6",
+            accent = "#E8B954", onAccent = "#120E04", selected = "#FFFFFF", onSelected = "#070709",
+            live = "#E8B954", liveText = "#F0C86B", highlight = "#3D3216", error = "#F07067", gold = "#E8B954",
+        ) else Palette(
+            paper = "#F5F5F7", surface = "#FFFFFF", surfaceHigh = "#E9EBF0",
+            line = "#E1E3EA", edge = "#D0D4DF", ink = "#141418", heading = "#09090C", muted = "#616575",
+            accent = "#A67412", onAccent = "#FFFFFF", selected = "#101014", onSelected = "#FFFFFF",
+            live = "#A67412", liveText = "#8C600C", highlight = "#F3E4BE", error = "#B83B2E", gold = "#A67412",
+        )
+        "index" -> if (isDark) Palette(
+            paper = "#121110", surface = "#1B1917", surfaceHigh = "#252320",
+            line = "#302D28", edge = "#3E3A33", ink = "#EAE5DC", heading = "#F7F5EF", muted = "#9B9488",
+            accent = "#F05A43", onAccent = "#121110", selected = "#F7F5EF", onSelected = "#121110",
+            live = "#F05A43", liveText = "#F6826F", highlight = "#44221C", error = "#F28070", gold = "#F05A43",
+        ) else Palette(
+            paper = "#F7F5EF", surface = "#FFFFFF", surfaceHigh = "#ECE8DD",
+            line = "#D9D3C5", edge = "#BFB8A8", ink = "#181715", heading = "#0E0D0C", muted = "#6B665D",
+            accent = "#CF3721", onAccent = "#FFFFFF", selected = "#0E0D0C", onSelected = "#F7F5EF",
+            live = "#CF3721", liveText = "#A82A18", highlight = "#F4D1CA", error = "#B52D1A", gold = "#CF3721",
+        )
+        "deck" -> if (isDark) Palette(
+            paper = "#121614", surface = "#1B221F", surfaceHigh = "#252E2A",
+            line = "#2A3430", edge = "#36443E", ink = "#E7E5DE", heading = "#F5F4EE", muted = "#929E97",
+            accent = "#6BC09E", onAccent = "#0B1712", selected = "#D7ECE3", onSelected = "#121614",
+            live = "#6BC09E", liveText = "#84CFAF", highlight = "#1C3F31", error = "#EC8A7A", gold = "#6BC09E",
+        ) else Palette(
+            paper = "#ECEAE4", surface = "#FAF9F6", surfaceHigh = "#E2DFD7",
+            line = "#DDD9CF", edge = "#CAC5B8", ink = "#1E2421", heading = "#111714", muted = "#616A65",
+            accent = "#2A6B53", onAccent = "#FAF9F6", selected = "#1B4435", onSelected = "#FAF9F6",
+            live = "#2A6B53", liveText = "#215542", highlight = "#CBE3D9", error = "#B84331", gold = "#2A6B53",
+        )
+        "kinetic" -> if (isDark) Palette(
+            paper = "#101012", surface = "#19191D", surfaceHigh = "#232329",
+            line = "#3D3D47", edge = "#50505E", ink = "#F2F2ED", heading = "#FFFFFF", muted = "#9A9AA3",
+            accent = "#FF5B29", onAccent = "#101012", selected = "#F2F2ED", onSelected = "#101012",
+            live = "#FF5B29", liveText = "#FF7E55", highlight = "#4A2013", error = "#FF6B57", gold = "#FF5B29",
+        ) else Palette(
+            paper = "#F1F1ED", surface = "#FFFFFF", surfaceHigh = "#E5E5DF",
+            line = "#1A1A1A", edge = "#1A1A1A", ink = "#101010", heading = "#080808", muted = "#595954",
+            accent = "#FF4D1C", onAccent = "#FFFFFF", selected = "#101010", onSelected = "#FFFFFF",
+            live = "#FF4D1C", liveText = "#D6370B", highlight = "#FFD2C4", error = "#C82814", gold = "#FF4D1C",
+        )
+        "atmos" -> if (isDark) Palette(
+            paper = "#090D18", surface = "#141B2D", surfaceHigh = "#1E2842",
+            line = "#293654", edge = "#35466B", ink = "#EFF4FF", heading = "#FFFFFF", muted = "#9EADD0",
+            accent = "#38BDF8", onAccent = "#03131E", selected = "#1D3B5E", onSelected = "#E5F8FF",
+            live = "#5EEAD4", liveText = "#5EEAD4", highlight = "#12344D", error = "#F88078", gold = "#5EEAD4",
+        ) else Palette(
+            paper = "#E9EFF8", surface = "#F7FAFF", surfaceHigh = "#DDE6F5",
+            line = "#CFD9EC", edge = "#B8C7E2", ink = "#131B2E", heading = "#0A1020", muted = "#596682",
+            accent = "#2563EB", onAccent = "#FFFFFF", selected = "#1D4ED8", onSelected = "#FFFFFF",
+            live = "#0284C7", liveText = "#0369A1", highlight = "#CEE4FE", error = "#C4342B", gold = "#0284C7",
+        )
+        "lounge" -> if (isDark) Palette(
+            paper = "#0E0A0C", surface = "#181215", surfaceHigh = "#241B1F",
+            line = "#32252A", edge = "#443239", ink = "#F2EAE7", heading = "#FFF8F5", muted = "#A5949A",
+            accent = "#E04E5F", onAccent = "#FFFFFF", selected = "#E04E5F", onSelected = "#FFFFFF",
+            live = "#DEB478", liveText = "#DEB478", highlight = "#441A21", error = "#F27B85", gold = "#DEB478",
+        ) else Palette(
+            paper = "#F8F4F2", surface = "#FFFFFF", surfaceHigh = "#EFE7E4",
+            line = "#E2D7D3", edge = "#CFC0BA", ink = "#23191C", heading = "#160E11", muted = "#6F5E64",
+            accent = "#A6263A", onAccent = "#FFFFFF", selected = "#23191C", onSelected = "#FFF8F5",
+            live = "#8C6126", liveText = "#8C6126", highlight = "#F3D3D8", error = "#A6263A", gold = "#8C6126",
+        )
+        else -> if (isDark) Palette(
+            paper = "#0B2231", surface = "#0F2D40", surfaceHigh = "#173B4D",
+            line = "#1E4056", edge = "#1E4056", ink = "#F3EEDF", heading = "#F3EEDF", muted = "#A6B4BE",
+            accent = "#00B7BC", onAccent = "#062F47", selected = "#FFF5DE", onSelected = "#062F47",
+            live = "#00B7BC", liveText = "#5FD3D6", highlight = "#125657", error = "#F0A090", gold = "#00B7BC",
+        ) else Palette(
+            paper = "#FBF6EA", surface = "#F3EDDE", surfaceHigh = "#EAE2CF",
+            line = "#E6DECB", edge = "#CFC3A6", ink = "#1E2B33", heading = "#062F47", muted = "#5F6E78",
+            accent = "#064D73", onAccent = "#FFFFFF", selected = "#062F47", onSelected = "#FFF5DE",
+            live = "#00B7BC", liveText = "#0B5F62", highlight = "#B3E3E0", error = "#B4412B", gold = "#064D73",
+        )
+    }
+
+    val paper = Color.parseColor(pal.paper)
+    val surface = Color.parseColor(pal.surface)
+    val surfaceHigh = Color.parseColor(pal.surfaceHigh)
+    val line = Color.parseColor(pal.line)
+    val edge = Color.parseColor(pal.edge)
+    val ink = Color.parseColor(pal.ink)
+    val heading = Color.parseColor(pal.heading)
+    val muted = Color.parseColor(pal.muted)
+    val accent = Color.parseColor(pal.accent)
+    val onAccent = Color.parseColor(pal.onAccent)
+    val selected = Color.parseColor(pal.selected)
+    val onSelected = Color.parseColor(pal.onSelected)
+    val live = Color.parseColor(pal.live)
+    val liveText = Color.parseColor(pal.liveText)
+    val highlight = Color.parseColor(pal.highlight)
+    val gold = Color.parseColor(pal.gold)
     val warn = Color.parseColor("#E0A83A")
-    val error = c("#B4412B", "#F0A090")
+    val error = Color.parseColor(pal.error)
+
+    val cardRadiusDp: Int = when (style) {
+        "index" -> 3
+        "kinetic" -> 5
+        "deck" -> 20
+        "atmos" -> 22
+        "stage" -> 16
+        "lounge" -> 16
+        else -> 14
+    }
+    val posterRadiusDp: Int = when (style) {
+        "index" -> 2
+        "kinetic" -> 4
+        "deck" -> 10
+        "atmos" -> 16
+        "stage" -> 11
+        "lounge" -> 10
+        else -> 12
+    }
+    val buttonRadiusDp: Int = when (style) {
+        "index" -> 3
+        "kinetic" -> 5
+        "deck" -> 12
+        "stage", "atmos", "lounge" -> 24
+        else -> 14
+    }
+    val cardStrokeDp: Int = when (style) {
+        "deck" -> 0
+        "kinetic" -> 2
+        else -> 1
+    }
+
     val serif: Typeface = Typeface.createFromAsset(context.assets, "fonts/Literata-Regular.ttf")
+    val serifBold: Typeface = runCatching { Typeface.createFromAsset(context.assets, "fonts/Literata-SemiBold.ttf") }.getOrDefault(serif)
+    val sansMedium: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    val mono: Typeface = Typeface.MONOSPACE
+    val displayFace: Typeface = when (style) {
+        "stage", "deck", "atmos" -> sansMedium
+        "kinetic" -> Typeface.create("sans-serif", Typeface.BOLD)
+        "index", "lounge" -> serifBold
+        else -> serif
+    }
     fun dp(n: Int) = (n * context.resources.displayMetrics.density).toInt()
-    fun shape(color: Int, radius: Int = 16) = GradientDrawable().apply {
+    fun shape(color: Int, radius: Int = cardRadiusDp) = GradientDrawable().apply {
         setColor(color); cornerRadius = dp(radius).toFloat()
+    }
+    fun cardBg(fill: Int = surface, radius: Int = cardRadiusDp, stroke: Int = cardStrokeDp) = GradientDrawable().apply {
+        setColor(fill)
+        cornerRadius = dp(radius).toFloat()
+        if (stroke > 0) setStroke(dp(stroke), line)
     }
     /** A filled shape that answers a touch with a ripple, for a button whose background is its own colour. */
     fun pressable(color: Int, radius: Int = 16, ripple: Int = ink) =
@@ -67,8 +203,12 @@ class BookishUi(val context: Context) {
     fun labelFigures(gap: Int = 12, group: FigureGroup? = null) = LabelFiguresLayout(context, dp(gap), group)
     fun text(value: String, size: Float = 16f, literary: Boolean = false) = TextView(context).apply {
         text = value; textSize = size; setTextColor(if (literary) heading else ink)
-        typeface = if (literary) serif else Typeface.create("sans-serif", Typeface.NORMAL)
+        typeface = if (literary) displayFace else Typeface.create("sans-serif", Typeface.NORMAL)
         includeFontPadding = false
+    }
+    /** Monospaced technical label (resolutions, timecodes, specs) for Index/Kinetic/Stage themes. */
+    fun monoText(value: String, size: Float = 11f, color: Int = muted) = TextView(context).apply {
+        text = value; textSize = size; setTextColor(color); typeface = mono; includeFontPadding = false
     }
     /** Text made of parts joined by a middle dot, broken only between parts (see [DottedText]). Give it `maxLines` above 1. */
     fun dotted(value: String, size: Float = 16f) = DottedText(context).apply {
@@ -88,7 +228,7 @@ class BookishUi(val context: Context) {
         RowButton(context).apply {
             text = value; isAllCaps = false; textSize = 14f
             minWidth = dp(48); minimumWidth = dp(48); minHeight = dp(48)  // a touch area of at least 48 dp each way; only a label narrower than that (the "All" tab) draws wider
-            insetTop = dp(3); insetBottom = dp(3); cornerRadius = dp(14)
+            insetTop = dp(3); insetBottom = dp(3); cornerRadius = dp(buttonRadiusDp)
             setPadding(dp(16), 0, dp(16), 0)
             backgroundTintList = ColorStateList.valueOf(if (primary) accent else surface)
             if (!primary) edge(this, surface)
@@ -103,7 +243,7 @@ class BookishUi(val context: Context) {
      */
     fun edge(b: MaterialButton, fill: Int) {
         b.backgroundTintList = ColorStateList.valueOf(fill)
-        b.strokeWidth = dp(1)
+        b.strokeWidth = dp(if (style == "kinetic") 2 else if (style == "deck") 0 else 1)
         b.strokeColor = ColorStateList.valueOf(if (fill == surface) edge else fill)
     }
     /** The name shown on a cover with no picture: serif, centred, no word broken inside itself (the size steps down to 9 sp to fit the longest), cut by whole lines. `maxLines` 0 means as many as fit. */
@@ -133,7 +273,14 @@ class BookishUi(val context: Context) {
         // With a [Squeeze] the gaps and the card's own top and bottom padding can give way (never the text, the cover or the button).
         fun gap(parent: LinearLayout, natural: Int, min: Int) { if (squeeze != null) squeeze.space(parent, natural, min) else space(parent, natural) }
         val card = column().apply {
-            background = GradientDrawable().apply { setColor(paper); cornerRadius = dp(14).toFloat(); setStroke(dp(1), line) }
+            background = when (style) {
+                "default" -> GradientDrawable().apply { setColor(paper); cornerRadius = dp(14).toFloat(); setStroke(dp(1), line) }
+                "deck" -> shape(surface, 20)
+                "index" -> GradientDrawable().apply { setColor(paper); cornerRadius = dp(3).toFloat(); setStroke(dp(1), line) }
+                "kinetic" -> GradientDrawable().apply { setColor(surface); cornerRadius = dp(5).toFloat(); setStroke(dp(2), line) }
+                else -> cardBg(surface, cardRadiusDp, cardStrokeDp)
+            }
+            if (style == "deck") elevation = dp(3).toFloat()
             // With a [Squeeze] the top and bottom 12 dp are two gaps that can give way instead of padding.
             setPadding(dp(12), if (squeeze != null) 0 else dp(12), dp(12), if (squeeze != null) 0 else dp(12))
         }
@@ -262,6 +409,10 @@ class BookishIcon(private val name: String, private val tint: Int) : Drawable() 
             "check" -> "M5 12 L10 17 L19 7"
             "home" -> "M4 11 L12 4 L20 11 V20 H14 V14 H10 V20 H4 Z"
             "comics" -> "M3 4h8v7H3zM13 4h8v4h-8zM13 10h8v10h-8zM3 13h8v7H3z"
+            "watch" -> "M7 5 L19 12 L7 19 Z"
+            "movies" -> "M3 5 H21 V19 H3 Z M7 5 V19 M17 5 V19 M3 12 H7 M17 12 H21"
+            "tv" -> "M3 6 H21 V18 H3 Z M8 21 H16 M9 3 L12 6 L15 3"
+            "collections" -> "M12 4 L21 9 L12 14 L3 9 Z M3 13 L12 18 L21 13 M3 17 L12 22 L21 17"
             "library" -> "M5 4 V20 M10 4 V20 M14 6 L19 20 M3 20 H21"
             "previous" -> "M6 5 V19 M19 5 L9 12 L19 19 Z"
             "next" -> "M18 5 V19 M5 5 L15 12 L5 19 Z"

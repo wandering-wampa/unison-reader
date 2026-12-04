@@ -107,6 +107,7 @@ class ServerClient(base: String, private val token: String, private val device: 
     fun position(id: String): Position? = runCatching { position(JSONObject(text("/api/works/$id/position"))) }.getOrNull()?.takeIf { it.updated > 0 }
 
     class UserInfo(val id: Long, val name: String, val role: String)
+    class UserAppearance(val uiTheme: String, val colorMode: String)
     class ShelfEntry(val work: String, val state: String, val added: Long, val finishedAt: Long?, val position: Position?)
     /** A series in which this person has finished a book: how many of how many, and the work that comes next (if any). */
     class SeriesProgress(val name: String, val total: Int, val finished: Int, val current: String?, val next: String?, val lastFinished: Long)
@@ -117,6 +118,18 @@ class ServerClient(base: String, private val token: String, private val device: 
         return o.getString("token") to userInfo(o.getJSONObject("user"))
     }
     fun me(): UserInfo = userInfo(JSONObject(text("/api/me")).getJSONObject("user"))
+    fun appearance(): UserAppearance? = try {
+        val o = JSONObject(text("/api/me/appearance"))
+        UserAppearance(o.optString("uiTheme", "default"), o.optString("colorMode", "system"))
+    } catch (e: ServerRefusal) { if (e.status == 404) null else throw e }
+    fun putAppearance(uiTheme: String? = null, colorMode: String? = null): UserAppearance {
+        val body = JSONObject().apply {
+            if (uiTheme != null) put("uiTheme", uiTheme)
+            if (colorMode != null) put("colorMode", colorMode)
+        }
+        val o = JSONObject(text("/api/me/appearance", "PUT", body.toString()))
+        return UserAppearance(o.optString("uiTheme", "default"), o.optString("colorMode", "system"))
+    }
 
     class Device(val token: String, val device: String, val created: Long, val lastSeen: Long)
     fun devices(): List<Device> { val a = JSONObject(text("/api/me")).getJSONArray("devices"); return List(a.length()) { i -> val d = a.getJSONObject(i); Device(d.getString("token"), d.getString("device"), d.getLong("created"), d.getLong("lastSeen")) } }

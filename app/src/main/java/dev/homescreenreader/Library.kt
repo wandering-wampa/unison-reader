@@ -422,10 +422,22 @@ class ReadingState(context: Context) {
 
     /** The app's own light or dark: "system" (follow the phone), "light" or "dark". The reader's paper is separate. */
     var appTheme: String
-        get() = prefs.getString("appTheme", "system")!!
+        get() = prefs.getString("appTheme", "system")!!.takeIf { it in setOf("system", "light", "dark") } ?: "system"
         set(v) {
             prefs.edit().putString("appTheme", v).apply()
         }
+
+    /** Cross-device visual theme & layout preset ("default", "stage", "index", "deck", "kinetic", "atmos", "lounge"). */
+    var uiTheme: String
+        get() = prefs.getString("uiTheme", "default")!!.takeIf { it in UI_THEMES } ?: "default"
+        set(v) {
+            prefs.edit().putString("uiTheme", v.takeIf { it in UI_THEMES } ?: "default").apply()
+        }
+
+    /** True when uiTheme or appTheme was changed locally and has not yet been confirmed by the server. */
+    var appearanceOwed: Boolean
+        get() = prefs.getBoolean("appearanceOwed", false)
+        set(v) { prefs.edit().putBoolean("appearanceOwed", v).apply() }
 
     var theme: String
         get() = prefs.getString("theme", "system")!!
@@ -556,7 +568,7 @@ class ReadingState(context: Context) {
         e.remove("shelfOwed"); e.remove("marksOwed"); e.remove("continueAnswer"); e.remove("continueFetchedAt"); e.remove("placePushedAt")
         for (id in ids) for (k in listOf("passage", "audio", "follow", "finished", "shelved", "marks", "marksSeeded", "pushed", "serverUpdated", "speed", "speedUnsent", "listened", "readAt", "playedAt", "pushedAt")) e.remove("$id.$k")
         e.putString("shelf", JSONArray(shelf().filter { it !in ids }).toString())
-        e.remove("sessions"); e.remove("readWpm"); e.remove("arrivalsSeen")
+        e.remove("sessions"); e.remove("readWpm"); e.remove("arrivalsSeen"); e.remove("uiTheme"); e.remove("appearanceOwed")
         if (active in ids) e.remove("active")
         // The comics kept here (places, answers, the Continue offer) are this person's too.
         Comics.forget(appContext)
@@ -729,5 +741,18 @@ class ReadingState(context: Context) {
         if (p != null && follow(id)) e.putInt("$id.passage", p)
         // Written in the background: this runs every second while audio plays, and the value is readable at once.
         e.apply()
+    }
+
+    companion object {
+        val UI_THEMES = listOf("default", "stage", "index", "deck", "kinetic", "atmos", "lounge")
+        fun uiThemeLabel(id: String) = when (id) {
+            "stage" -> "Stage"
+            "index" -> "Index"
+            "deck" -> "Deck"
+            "kinetic" -> "Kinetic"
+            "atmos" -> "Atmos"
+            "lounge" -> "Lounge"
+            else -> "Default"
+        }
     }
 }

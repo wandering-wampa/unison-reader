@@ -25,8 +25,8 @@ android {
         applicationId = "dev.homescreenreader"
         minSdk = 35
         targetSdk = 36
-        versionCode = 19
-        versionName = "0.15.2"
+        versionCode = 20
+        versionName = "0.16.0"
         testInstrumentationRunner = "dev.homescreenreader.ReaderInstrumentation"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild { cmake { targets += "reader"; arguments += listOf("-DCMAKE_BUILD_TYPE=Release", "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON") } }
@@ -58,6 +58,8 @@ dependencies {
     implementation("com.google.android.material:material:1.13.0")
     implementation("androidx.appcompat:appcompat:1.7.1")
     implementation("androidx.media3:media3-exoplayer:1.8.0")
+    implementation("androidx.media3:media3-exoplayer-hls:1.8.0")
+    implementation("androidx.media3:media3-ui:1.8.0")
     implementation("androidx.media3:media3-session:1.8.0")
     implementation(project(":core"))
     implementation("androidx.documentfile:documentfile:1.1.0")

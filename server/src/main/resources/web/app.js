@@ -23,12 +23,52 @@ const fmtWhen = t => { const d = Date.now() - t; return d < 60000 ? 'just now' :
 const fmtSpeed = v => (Number.isInteger(v) ? v + '.0' : String(v)) + '×';
 const toast = (text, ms = 3000) => { const t = $('#toast'); t.onclick = null; t.style.cursor = ''; t.textContent = text; t.hidden = false; clearTimeout(toast.timer); toast.timer = setTimeout(() => { t.hidden = true; }, ms); };
 
-// ---------------------------------------------------------------- Theme: system, light or dark
+// ---------------------------------------------------------------- Theme & Style: cross-device per user
 const THEMES = ['system', 'light', 'dark'];
+const UI_STYLES = [
+  { id: 'default', name: 'Default', sub: 'Warm Reading Room & Night Room', dots: ['#FBF6EA', '#064D73'] },
+  { id: 'stage', name: 'Stage', sub: 'Full-bleed cinema hero & landscape rails', dots: ['#070709', '#E8B954'] },
+  { id: 'index', name: 'Index', sub: 'Editorial broadsheet, left sidebar & hairlines', dots: ['#F7F5EF', '#CF3721'] },
+  { id: 'deck', name: 'Deck', sub: 'Scandinavian modular Bento tiles & charts', dots: ['#ECEAE4', '#2A6B53'] },
+  { id: 'kinetic', name: 'Kinetic', sub: 'Broadcast hardware decks & monospace specs', dots: ['#101012', '#FF5B29'] },
+  { id: 'atmos', name: 'Atmos', sub: 'Ambient frosted glass island & carousel', dots: ['#090D18', '#38BDF8'] },
+  { id: 'lounge', name: 'Lounge', sub: 'Screening room split hero & marquee sheet', dots: ['#0E0A0C', '#E04E5F'] },
+];
+const VALID_STYLE_IDS = new Set(UI_STYLES.map(s => s.id));
+let appearanceSynced = false;
+function pushAppearance(patch) {
+  if (!store.token) return;
+  api('/api/me/appearance', { method: 'PUT', body: patch }).catch(() => {});
+}
 const themeIcon = { system: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg>', light: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>', dark: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>' };
-const theme = { get() { return localStorage.getItem('unison.theme') || 'system'; }, set(v) { v === 'system' ? localStorage.removeItem('unison.theme') : localStorage.setItem('unison.theme', v); v === 'system' ? delete document.documentElement.dataset.theme : document.documentElement.dataset.theme = v; this.draw(); },
-  draw() { const b = $('#theme'); if (b) { b.innerHTML = themeIcon[this.get()]; b.title = { system: 'Following the system (click for light)', light: 'Light (click for dark)', dark: 'Dark (click to follow the system)' }[this.get()]; } } };
-$('#theme').onclick = () => theme.set(THEMES[(THEMES.indexOf(theme.get()) + 1) % THEMES.length]);
+const theme = {
+  get() { return localStorage.getItem('unison.theme') || 'system'; },
+  set(v, sync = true) {
+    if (!THEMES.includes(v)) v = 'system';
+    v === 'system' ? localStorage.removeItem('unison.theme') : localStorage.setItem('unison.theme', v);
+    v === 'system' ? delete document.documentElement.dataset.theme : document.documentElement.dataset.theme = v;
+    this.draw();
+    if (sync) pushAppearance({ colorMode: v });
+  },
+  draw() { const b = $('#theme'); if (b) { b.innerHTML = themeIcon[this.get()]; b.title = { system: 'Following the system (click for light)', light: 'Light (click for dark)', dark: 'Dark (click to follow the system)' }[this.get()]; } }
+};
+const uiStyle = {
+  get() { const s = localStorage.getItem('unison.style') || 'default'; return VALID_STYLE_IDS.has(s) ? s : 'default'; },
+  set(v, sync = true) {
+    if (!VALID_STYLE_IDS.has(v)) v = 'default';
+    v === 'default' ? localStorage.removeItem('unison.style') : localStorage.setItem('unison.style', v);
+    v === 'default' ? delete document.documentElement.dataset.style : document.documentElement.dataset.style = v;
+    if (sync) pushAppearance({ uiTheme: v });
+  },
+};
+function applyServerAppearance(app) {
+  if (!app) return false;
+  let changed = false;
+  if (app.uiTheme && VALID_STYLE_IDS.has(app.uiTheme) && app.uiTheme !== uiStyle.get()) { uiStyle.set(app.uiTheme, false); changed = true; }
+  if (app.colorMode && THEMES.includes(app.colorMode) && app.colorMode !== theme.get()) { theme.set(app.colorMode, false); changed = true; }
+  return changed;
+}
+$('#theme').onclick = () => theme.set(THEMES[(THEMES.indexOf(theme.get()) + 1) % THEMES.length], true);
 theme.draw();
 // The sign-in logo follows the chosen theme, and the system's setting when none is chosen.
 const logoSrc = () => { const t = document.documentElement.dataset.theme; return (t ? t === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches) ? '/brand/logo-dark.webp' : '/brand/logo-light.webp'; };
@@ -1139,6 +1179,8 @@ async function statsView() {
 async function accountView() {
   setTab(null);
   const me = await api('/api/me'); store.user = me.user;
+  if (me.appearance) applyServerAppearance(me.appearance);
+  appearanceSynced = true;
   const isAdmin = me.user.role === 'admin';
   const p0 = el('input', { type: 'password', autocomplete: 'current-password' }), p1 = el('input', { type: 'password', autocomplete: 'new-password' }), p2 = el('input', { type: 'password', autocomplete: 'new-password' });
   const pwMsg = el('div', { class: 'muted', style: 'margin-top:10px;font-size:13px' });
@@ -1147,11 +1189,41 @@ async function accountView() {
   const mine = store.token.slice(0, 8);
   const devices = el('div', { class: 'list devices' }, me.devices.sort((a, b) => b.lastSeen - a.lastSeen).map(t => el('div', { class: 'row' }, el('div', { class: 'grow' }, el('div', { class: 't' }, t.device || 'A device', t.token.startsWith(mine) ? el('span', { class: 'good', style: 'font-size:12px;margin-left:8px' }, 'this browser') : null), el('div', { class: 's' }, `Last seen ${fmtWhen(t.lastSeen)} · signed in ${fmtDate(t.created)}`)),
     el('button', { class: 'ghost danger', onclick: async e => { if (!confirm(`Sign out ${t.device || 'this device'}?`)) return; await api('/api/me/tokens/' + t.token.slice(0, 8), { method: 'DELETE' }); if (t.token.startsWith(mine)) { store.token = ''; store.user = null; player.close(); route(); } else { toast('Signed out'); accountView(); } } }, t.token.startsWith(mine) ? 'Sign out here' : 'Sign out'))));
-  const seg = el('div', { class: 'seg' }, THEMES.map(t => el('button', { class: theme.get() === t ? 'on' : '', onclick: e => { theme.set(t); for (const b of seg.children) b.classList.toggle('on', b === e.currentTarget); } }, { system: 'System', light: 'Light', dark: 'Dark' }[t])));
+  const seg = el('div', { class: 'seg' }, THEMES.map(t => el('button', { class: theme.get() === t ? 'on' : '', onclick: e => { theme.set(t, true); for (const b of seg.children) b.classList.toggle('on', b === e.currentTarget); } }, { system: 'System', light: 'Light', dark: 'Dark' }[t])));
+  const styleGrid = el('div', { class: 'style-grid' }, UI_STYLES.map(s => el('button', {
+    type: 'button',
+    class: 'style-card' + (uiStyle.get() === s.id ? ' on' : ''),
+    'aria-pressed': String(uiStyle.get() === s.id),
+    onclick: e => {
+      uiStyle.set(s.id, true);
+      for (const b of styleGrid.children) {
+        const on = b === e.currentTarget;
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-pressed', String(on));
+      }
+      toast(`App style: ${s.name}`);
+    },
+  },
+    el('span', { class: 'style-prev', style: `background:${s.dots[0]}` },
+      el('i', { class: 'bar', style: `background:${s.dots[1]}` }),
+      el('span', { class: 'blocks' }, el('i'), el('i')),
+    ),
+    el('span', { class: 'style-meta' },
+      el('b', {}, s.name),
+      el('span', { class: 'muted' }, s.sub),
+    ),
+  )));
   const cols = [
+    el('div', { class: 'panel wide' },
+      el('h2', {}, 'Appearance'),
+      el('p', { class: 'muted', style: 'margin:0;font-size:14px' }, 'Saved to your account and synced across all your devices. The ebook reader keeps its own reading papers; video playback always uses a pure black stage.'),
+      el('div', { class: 'caption', style: 'margin-top:4px' }, 'COLOR MODE'),
+      seg,
+      el('div', { class: 'caption', style: 'margin-top:8px' }, 'THEME & LAYOUT'),
+      styleGrid,
+    ),
     el('div', { class: 'panel' }, el('h2', {}, 'Password'), el('p', { class: 'muted', style: 'margin:0;font-size:14px' }, `Signed in as ${me.user.name} (${me.user.role}).`), pwForm),
     el('div', { class: 'panel' }, el('h2', {}, 'Signed-in devices'), el('p', { class: 'muted', style: 'margin:0;font-size:14px' }, 'Each device keeps its own key. Signing one out only affects that device.'), devices),
-    el('div', { class: 'panel' }, el('h2', {}, 'Look'), el('p', { class: 'muted', style: 'margin:0;font-size:14px' }, 'The library pages follow the system, or stay light or dark. The reader has its own papers.'), seg),
   ];
   if (isAdmin) cols.push(el('div', { class: 'panel' }, el('h2', {}, 'Household'), el('p', { class: 'muted', style: 'margin:0;font-size:14px' }, 'People, roles, passwords, devices and the server live on the Admin page.'), el('a', { class: 'primary', href: '#/admin', style: 'align-self:flex-start' }, 'Open Admin')));
   show(el('h1', {}, 'Account'), el('div', { class: 'cols' }, cols));
@@ -1529,24 +1601,74 @@ $('#whoMenu').addEventListener('keydown', e => {
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#whoMenu').hidden) closeWhoMenu(true); });
 document.addEventListener('click', e => { if (!$('#whoBox').contains(e.target)) closeWhoMenu(); });
 
+// ---------------------------------------------------------------- Video (Stage 1C)
+let videoLoad = null, videoModule = null;
+const drawVideoSwitch = (inWatch = location.hash.startsWith('#/watch')) => {
+  const on = !!cache.video?.enabled;
+  const sw = $('#modeSwitch'), lNav = $('#nav'), wNav = $('#watchNav');
+  if (sw) {
+    sw.hidden = !on;
+    sw.querySelectorAll('[data-mode]').forEach(a => a.classList.toggle('on', a.dataset.mode === (inWatch ? 'watch' : 'library')));
+  }
+  if (lNav) lNav.hidden = on && inWatch;
+  if (wNav) wNav.hidden = !(on && inWatch);
+  const nowChip = $('#now');
+  if (nowChip && on && inWatch) nowChip.hidden = true;
+  const searchEl = $('#search');
+  if (searchEl) searchEl.placeholder = on && inWatch ? 'Search movies and TV shows' : 'Search titles, authors, series, narrators';
+};
+function videoStatus(force) {
+  if (!force && cache.video) return Promise.resolve(cache.video);
+  if (!videoLoad) videoLoad = api('/api/video').then(r => { cache.video = r; drawVideoSwitch(); return r; }).catch(() => ({ enabled: false })).finally(() => { videoLoad = null; });
+  return videoLoad;
+}
+async function openWatch(parts) {
+  const st = await videoStatus();
+  if (!st?.enabled) { location.replace('#/shelf'); return; }
+  drawVideoSwitch(true);
+  if (!videoModule) videoModule = await import('/video.js?v=6');
+  const setWatchTab = key => {
+    $('#watchNav')?.querySelectorAll('[data-wtab]').forEach(a => a.classList.toggle('on', a.dataset.wtab === key));
+  };
+  await videoModule.renderWatch(parts, {
+    api, show, setWatchTab, sendKeepalive, token: () => store.token, getStyle: () => uiStyle.get(),
+    askConflict: async (title, remoteAt, localAt, by) => {
+      const where = by ? ` on ${by}` : '';
+      return await askBox({ title: `Two places in ${title}`, body: `Another device${where} is at ${remoteAt}. This browser is at ${localAt}.`, ok: 'Go there', cancel: 'Stay here' });
+    },
+  });
+}
+
 // ---------------------------------------------------------------- Routing
 async function route() {
-  if (!store.token) { cache.comics = null; drawComicsTab(); return signIn(); }
+  if (!store.token) { cache.comics = null; cache.video = null; appearanceSynced = false; drawComicsTab(); drawVideoSwitch(false); return signIn(); }
   // Browsers signed in before the cookie existed get one now, so covers and audio keep loading.
   if (!localStorage.getItem('unison.cookie')) { try { await api('/api/me/cookie', { method: 'POST' }); localStorage.setItem('unison.cookie', '1'); } catch {} }
   $('#top').hidden = false;
   drawWho();
-  if (!store.user) api('/api/me').then(m => { store.user = m.user; drawWho(); }).catch(() => {});
+  if (!store.user || !appearanceSynced) {
+    appearanceSynced = true;
+    api('/api/me').then(m => {
+      store.user = m.user;
+      drawWho();
+      if (m.appearance && applyServerAppearance(m.appearance)) route();
+    }).catch(() => { appearanceSynced = false; });
+  }
   closeWhoMenu();
   comicsList().catch(x => console.warn('The comics list could not be loaded; the Comics tab stays as it was', x));
+  videoStatus().catch(() => {});
   const parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
-  document.body.classList.toggle('reading', parts[0] === 'read' || parts[0] === 'comic');
-  if (parts[0] !== 'read' && parts[0] !== 'comic') announceArrivals();
+  const inWatch = parts[0] === 'watch';
+  drawVideoSwitch(inWatch);
+  document.body.classList.toggle('reading', parts[0] === 'read' || parts[0] === 'comic' || (inWatch && parts[1] === 'play'));
+  if (parts[0] !== 'read' && parts[0] !== 'comic' && !inWatch) announceArrivals();
   if (parts[0] !== 'comic' && comicModule) comicModule.closeIfOpen();
+  if (!inWatch && videoModule) videoModule.closeIfOpen();
   if (parts[0] !== 'read' && reader.module) reader.module.closeIfOpen();
   if (pageTeardown) { pageTeardown(); pageTeardown = null; }
   try {
     switch (parts[0]) {
+      case 'watch': return await openWatch(parts);
       case 'ebooks': case 'audiobooks': return await sectionRoute(parts[0], parts.slice(1));
       case 'comics': return parts[1] === 'series' && parts[2] ? await comicSeriesPage(parts[2], parts[3] === 'shelf' || parts[3] === 'finished' ? parts[3] : '') : await comicsView(parts[1] === 'publishers' || parts[1] === 'unread' ? parts[1] : '');
       case 'comic': return await openComic(parts[1], parts[2]);
@@ -1573,6 +1695,6 @@ async function route() {
   } catch (x) { show(el('p', { class: 'err' }, x.message)); }
 }
 window.addEventListener('hashchange', route);
-$('#searchForm').onsubmit = e => { e.preventDefault(); const q = $('#search').value.trim(); location.hash = q ? `#/search/${encodeURIComponent(q)}` : `#/${lastSection}`; };
+$('#searchForm').onsubmit = e => { e.preventDefault(); const q = $('#search').value.trim(); const inWatch = location.hash.startsWith('#/watch'); location.hash = inWatch ? (q ? `#/watch/search/${encodeURIComponent(q)}` : '#/watch') : (q ? `#/search/${encodeURIComponent(q)}` : `#/${lastSection}`); };
 route();
 })();
