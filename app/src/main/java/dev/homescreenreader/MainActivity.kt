@@ -391,6 +391,7 @@ class MainActivity : AppCompatActivity() {
             "comicKept" -> comicScreens.keptScreen()
             "comic" -> comicScreens.comicReader(arg.substringBefore('|'), arg.substringAfter('|', "").toIntOrNull())
             "watchHome" -> videoScreens.watchHomeScreen()
+            "watchRecent" -> videoScreens.recentScreen()
             "watchMovies" -> videoScreens.moviesScreen()
             "watchTv" -> videoScreens.tvScreen()
             "watchCollections" -> videoScreens.collectionsScreen()
@@ -523,7 +524,7 @@ class MainActivity : AppCompatActivity() {
         val inWatch = videoScreens.isWatchRoute(last)
         val section = if (inWatch) {
             when (route) {
-                "watchHome" -> "watchHome"
+                "watchHome", "watchRecent" -> "watchHome"
                 "watchMovies" -> "watchMovies"
                 "watchTv" -> "watchTv"
                 "watchCollections", "watchCollection" -> "watchCollections"
@@ -3700,7 +3701,7 @@ class MainActivity : AppCompatActivity() {
             Option("default", "Default", "Warm Reading Room & Night Room", "#FBF6EA", "#064D73"),
             Option("stage", "Stage", "Full-bleed cinema hero & landscape rails", "#070709", "#E8B954"),
             Option("index", "Index", "Editorial broadsheet, hairlines & contact sheet", "#F7F5EF", "#CF3721"),
-            Option("deck", "Deck", "Scandinavian modular Bento tiles & charts", "#ECEAE4", "#2A6B53"),
+            Option("deck", "Deck", "Soft modular tiles & poster shelves", "#ECEAE4", "#2A6B53"),
             Option("kinetic", "Kinetic", "Broadcast hardware decks & monospace specs", "#101012", "#FF5B29"),
             Option("atmos", "Atmos", "Spatial frosted glass & peek carousel", "#090D18", "#38BDF8"),
             Option("lounge", "Lounge", "Screening room pair & curved marquee sheet", "#0E0A0C", "#E04E5F"),

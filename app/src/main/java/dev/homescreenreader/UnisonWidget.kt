@@ -14,13 +14,17 @@ import android.widget.RemoteViews
 import java.util.concurrent.Executors
 
 /**
- * The home-screen widget (2 cells wide by 3 high, resizable): the playing audiobook's cover, a progress line and back / play / forward. It draws
- * nothing itself; [refresh] rebuilds it from the playback service's state (or, with no service, the saved place), and
- * the service calls that when playing starts or stops, when the book changes, and every few seconds while it plays.
+ * The original audiobook widget and the shared provider for its three alternative layouts.
+ * Playback changes and launcher updates refresh every pinned instance from the same saved place.
  */
-class UnisonWidget : AppWidgetProvider() {
-    override fun onUpdate(context: Context, manager: AppWidgetManager, appWidgetIds: IntArray) = refresh(context)
-    override fun onAppWidgetOptionsChanged(context: Context, manager: AppWidgetManager, appWidgetId: Int, newOptions: android.os.Bundle) = refresh(context)
+open class UnisonWidget : AppWidgetProvider() {
+    override fun onUpdate(context: Context, manager: AppWidgetManager, appWidgetIds: IntArray) = launcherRefresh(context)
+    override fun onAppWidgetOptionsChanged(context: Context, manager: AppWidgetManager, appWidgetId: Int, newOptions: android.os.Bundle) = launcherRefresh(context)
+
+    private fun launcherRefresh(context: Context) {
+        val pending = goAsync()
+        enqueueRefresh(context, false) { pending?.finish() }
+    }
 
     companion object {
         const val ACTION_TOGGLE = "dev.homescreenreader.widget.TOGGLE"
@@ -35,10 +39,17 @@ class UnisonWidget : AppWidgetProvider() {
         private var coverKey = ""
         private var coverBitmap: Bitmap? = null
         /** What the last full build learned about the book it drew: enough to draw the widget again without loading the book. */
-        private class Built(val id: String, val title: String, val duration: Long, val cover: Bitmap?)
+        private class Built(val id: String, val title: String, val duration: Long, val cover: Bitmap?, val chapters: List<Chapter>)
+        private enum class Style(val provider: Class<out UnisonWidget>, val layout: Int) {
+            ORIGINAL(UnisonWidget::class.java, R.layout.widget_unison),
+            PIXEL(PixelPlayerWidget::class.java, R.layout.widget_pixel_player),
+            COVER(CoverTileWidget::class.java, R.layout.widget_cover_tile),
+            STRIP(ListeningStripWidget::class.java, R.layout.widget_listening_strip),
+        }
         @Volatile private var built: Built? = null
         /** The progress (per mille) last sent, so a periodic call that would change nothing sends nothing. */
         @Volatile private var sentProgress = -1
+        private var sentChapter = -1
 
         /** The book the widget stands for: the one the service has loaded, else the active one if it has audio; null when there is nothing to play. */
         fun bookId(context: Context): String? {
@@ -48,62 +59,100 @@ class UnisonWidget : AppWidgetProvider() {
         }
 
         /** Rebuilds the widget. `progressOnly`: the periodic call while playing, which loads no book and sends nothing unless the line has moved. Returns at once. */
-        fun refresh(context: Context, progressOnly: Boolean = false) {
+        fun refresh(context: Context, progressOnly: Boolean = false) = enqueueRefresh(context, progressOnly)
+
+        private fun enqueueRefresh(context: Context, progressOnly: Boolean, finished: () -> Unit = {}) {
             val app = context.applicationContext
-            worker.execute { runCatching { build(app, progressOnly) }.onFailure { android.util.Log.w("UnisonWidget", "refresh failed", it) } }
+            worker.execute {
+                try { build(app, progressOnly) }
+                catch (e: Exception) { android.util.Log.w("UnisonWidget", "refresh failed", e) }
+                finally { finished() }
+            }
         }
 
         private fun build(context: Context, progressOnly: Boolean) {
             val manager = AppWidgetManager.getInstance(context)
-            val ids = manager.getAppWidgetIds(ComponentName(context, UnisonWidget::class.java))
+            val ids = Style.entries.associateWith { manager.getAppWidgetIds(ComponentName(context, it.provider)) }
+                .filterValues { it.isNotEmpty() }
             if (ids.isEmpty()) return
             val state = ReadingState(context)
             val id = bookId(context)
             val known = built?.takeIf { it.id == id && it.duration > 0 }
             if (progressOnly && known != null) {
                 // The saved place, which the service writes every second while it plays: the player itself belongs to the main thread.
-                if (permille(state.audio(known.id), known.duration) != sentProgress) draw(context, manager, ids, state, known)
+                val at = state.audio(known.id)
+                if (permille(at, known.duration) != sentProgress || known.chapters.indexOfLast { it.start <= at } != sentChapter)
+                    draw(context, manager, ids, at, known)
                 return
             }
             val book = id?.let { b -> val db = Library(context); try { db.load(b) } finally { db.close() } }?.takeIf { it.tracks.isNotEmpty() }
-            val record = book?.let { Built(it.id, it.title, it.duration, coverOf(it)) }
+            val record = book?.let { Built(it.id, it.title, it.duration, coverOf(it), it.chapters) }
             built = record
-            draw(context, manager, ids, state, record)
+            draw(context, manager, ids, record?.let { state.audio(it.id) } ?: 0L, record)
         }
 
         private fun permille(at: Long, duration: Long) = if (duration > 0) (at.coerceIn(0, duration) * 1000 / duration).toInt() else 0
 
         /** Sends the widget's views, one set per widget id (each can have its own size), drawn from the record; null is the tile with nothing to play. */
-        private fun draw(context: Context, manager: AppWidgetManager, ids: IntArray, state: ReadingState, book: Built?) {
-            if (book == null) {
-                sentProgress = -1
-                for (id in ids) manager.updateAppWidget(id, sized(context, manager, id, null) { views ->
+        private fun draw(context: Context, manager: AppWidgetManager, ids: Map<Style, IntArray>, at: Long, book: Built?) {
+            val progress = book?.let { permille(at, it.duration) } ?: 0
+            val chapter = book?.chapters?.indexOfLast { it.start <= at } ?: -1
+            val playing = book != null && ((PlaybackService.playingBook() == book.id && PlaybackService.playing()) || PlaybackService.starting(book.id))
+            for ((style, widgetIds) in ids) {
+                fun fill(views: RemoteViews) {
+                    if (book != null) {
+                        fillPlayer(context, style, views, book, progress, chapter, playing)
+                        return
+                    }
                     views.setViewVisibility(R.id.widget_content, View.GONE)
                     views.setViewVisibility(R.id.widget_empty, View.VISIBLE)
                     views.setOnClickPendingIntent(R.id.widget_empty, open(context, null))
-                })
-                return
+                }
+                if (style == Style.ORIGINAL) {
+                    for (id in widgetIds) manager.updateAppWidget(id, sized(context, manager, id, book?.cover, ::fill))
+                } else {
+                    manager.updateAppWidget(widgetIds, RemoteViews(context.packageName, style.layout).also(::fill))
+                }
             }
-            val progress = permille(state.audio(book.id), book.duration)
             sentProgress = progress
-            val playing = (PlaybackService.playingBook() == book.id && PlaybackService.playing()) || PlaybackService.starting(book.id)
-            val cover = book.cover
-            for (id in ids) manager.updateAppWidget(id, sized(context, manager, id, cover) { views ->
-                views.setViewVisibility(R.id.widget_content, View.VISIBLE)
-                views.setViewVisibility(R.id.widget_empty, View.GONE)
-                if (cover != null) { views.setImageViewBitmap(R.id.widget_cover, cover); views.setViewVisibility(R.id.widget_nocover, View.GONE) }
-                else { views.setImageViewBitmap(R.id.widget_cover, null); views.setViewVisibility(R.id.widget_nocover, View.VISIBLE) }
-                views.setContentDescription(R.id.widget_cover, "Open ${book.title}")
-                views.setOnClickPendingIntent(R.id.widget_cover, open(context, book.id))
+            sentChapter = chapter
+        }
+
+        private fun fillPlayer(context: Context, style: Style, views: RemoteViews, book: Built, progress: Int, chapter: Int, playing: Boolean) {
+            views.setViewVisibility(R.id.widget_content, View.VISIBLE)
+            views.setViewVisibility(R.id.widget_empty, View.GONE)
+            if (style == Style.ORIGINAL) {
+                views.setImageViewBitmap(R.id.widget_cover, book.cover)
+                views.setViewVisibility(R.id.widget_nocover, if (book.cover == null) View.VISIBLE else View.GONE)
+            } else if (book.cover != null) {
+                views.setImageViewBitmap(R.id.widget_cover, book.cover)
+            } else {
+                views.setImageViewResource(R.id.widget_cover, R.drawable.widget_missing_art)
+            }
+            val openTarget = if (style == Style.ORIGINAL) R.id.widget_cover else R.id.widget_open
+            views.setContentDescription(openTarget, "Open ${book.title}")
+            views.setOnClickPendingIntent(openTarget, open(context, book.id))
+            val percent = "${progress / 10}%"
+            if (style == Style.COVER) views.setTextViewText(R.id.widget_percent, percent)
+            if (style == Style.PIXEL || style == Style.STRIP) {
+                views.setTextViewText(R.id.widget_title, book.title)
+                val meta = when {
+                    style == Style.STRIP && chapter >= 0 -> "Ch. ${chapter + 1} · $percent complete"
+                    style == Style.PIXEL && chapter >= 0 -> book.chapters[chapter].title.ifBlank { "Chapter ${chapter + 1}" }
+                    else -> "$percent complete"
+                }
+                views.setTextViewText(R.id.widget_chapter, meta)
+            }
+            views.setImageViewResource(R.id.widget_play_icon, if (playing) R.drawable.ic_widget_pause else R.drawable.ic_widget_play)
+            views.setContentDescription(R.id.widget_play, if (playing) "Pause audiobook" else "Play audiobook")
+            views.setOnClickPendingIntent(R.id.widget_play, press(context, ACTION_TOGGLE))
+            if (style != Style.STRIP) {
                 views.setProgressBar(R.id.widget_progress, 1000, progress, false)
-                views.setImageViewResource(R.id.widget_play_icon, if (playing) R.drawable.ic_widget_pause else R.drawable.ic_widget_play)
-                views.setContentDescription(R.id.widget_play, if (playing) "Pause audiobook" else "Play audiobook")
                 views.setContentDescription(R.id.widget_back, "Back 15 seconds")
                 views.setContentDescription(R.id.widget_forward, "Forward 30 seconds")
-                views.setOnClickPendingIntent(R.id.widget_play, press(context, ACTION_TOGGLE))
                 views.setOnClickPendingIntent(R.id.widget_back, press(context, ACTION_BACK))
                 views.setOnClickPendingIntent(R.id.widget_forward, press(context, ACTION_FORWARD))
-            })
+            }
         }
 
         /** The strip's least height: the 3 dp progress line and the 54 dp controls. */
@@ -165,6 +214,10 @@ class UnisonWidget : AppWidgetProvider() {
         }
     }
 }
+
+class PixelPlayerWidget : UnisonWidget()
+class CoverTileWidget : UnisonWidget()
+class ListeningStripWidget : UnisonWidget()
 
 /**
  * The widget's buttons. A widget press can arrive with the app in the background or its process not running, so the

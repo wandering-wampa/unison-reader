@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="220dp" android:minHeight="122dp"
+    android:minResizeWidth="220dp" android:minResizeHeight="122dp"
+    android:targetCellWidth="4" android:targetCellHeight="2"
+    android:resizeMode="horizontal|vertical" android:widgetCategory="home_screen"
+    android:updatePeriodMillis="1800000" android:description="@string/pixel_player_description"
+    android:initialLayout="@layout/widget_initial" android:previewLayout="@layout/widget_pixel_player" />

@@ -29,6 +29,7 @@ class VideoClient(baseUrl: String, val token: String, val deviceId: String) {
         val backdrop: String?,
         val still: String?,
         val showId: String?,
+        val showTitle: String?,
         val watched: Boolean,
         val positionMs: Long,
         val percent: Int,
@@ -536,7 +537,7 @@ class VideoClient(baseUrl: String, val token: String, val deviceId: String) {
                 id = o.optString("id"), kind = o.optString("kind"), title = o.optString("title"),
                 subtitle = o.optString("subtitle"), year = o.optInt("year"), durationMs = o.optLong("durationMs"),
                 badge = o.optString("badge"), poster = optStr(o, "poster"), backdrop = optStr(o, "backdrop"),
-                still = optStr(o, "still"), showId = optStr(o, "showId"),
+                still = optStr(o, "still"), showId = optStr(o, "showId"), showTitle = optStr(o, "showTitle"),
                 watched = o.optBoolean("watched"), positionMs = o.optLong("positionMs"), percent = o.optInt("percent"),
             )
         }

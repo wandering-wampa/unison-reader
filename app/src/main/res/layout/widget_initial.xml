@@ -1,0 +1,5 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/background" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@drawable/widget_panel" android:clipToOutline="true">
+    <include layout="@layout/widget_idle" android:layout_width="match_parent" android:layout_height="match_parent" android:visibility="visible" />
+</FrameLayout>

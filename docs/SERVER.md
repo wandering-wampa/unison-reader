@@ -193,13 +193,13 @@ The same protections apply as for books. A comics folder that can't be read chan
 
 ### Panels
 
-For each page the server can work out where its panels are, so a reader can show one panel at a time. It uses image analysis and no model, and keeps the result in its database. The cover is always shown whole, and so is any page with no clear panels or one the server isn't sure about, because a wrong split is worse than none.
+The server finds panels from the page gutters and saves the rectangles in its database. A server with the Inkwell detector installed automatically takes a second look at pages with no detected panels or unusually small rectangles. Both passes run locally. Covers and pages with no accepted split are shown whole.
 
 When a reader opens an issue, that issue goes to the front of the queue. With `UNISON_COMIC_PANELS=all`, the default, the server also works through the whole library in the background on one low-priority thread. It starts two minutes after the server does and pauses during a library scan.
 
 On a first pass over a large library this takes hours. A full-size page takes about 0.2 to 0.35 seconds of one core, so 60,000 pages is four to five hours, and a library on a network mount may take longer. Results are kept across restarts. To limit the work, set `UNISON_COMIC_PANELS=open`, which finds panels only for issues someone opens, or `off`, which turns the feature off.
 
-Detection is a first version. On clean layouts with white gutters it's usually right. Panels that touch, dark pages with black gutters and advertisement pages are often shown whole or coarser than the page.
+Installing the supported model in the persistent data folder enables the second pass at startup. The server refreshes older panel results automatically. Overlapping panels and dark artwork can still produce imperfect crops. See the [model file and attribution](THIRD_PARTY.md#comic-panel-recognition).
 
 ### Direction and statistics
 

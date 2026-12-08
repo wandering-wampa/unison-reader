@@ -76,6 +76,10 @@ The six comic issues come from the Internet Archive, each from an item whose pag
 
 The uploaders and the item pages mark the comics public domain. The pages don't state a copyright-renewal search. The scans of Koko and Kola are by Mark Bowen.
 
+## Comic panel recognition
+
+The server recognises the separately installed Inkwell YOLOv8 panel detector in its persistent data folder at `models/inkwell-panels-v1.onnx`. The supported file is `best.onnx` from revision `fa7afba52ba7dc7b0840c7702b767972b5e17a9b`. The publisher licenses these detector weights under AGPL-3.0 and credits Ultralytics YOLOv8. [Model card and license](https://huggingface.co/cedarrapidsboy/inkwell-panel-models/tree/fa7afba52ba7dc7b0840c7702b767972b5e17a9b)
+
 ## Video playback
 
 - **hls.js** (`server/src/main/resources/web/hls.min.js`, v1.5.17): Apache-2.0, used by the web client to play HLS streams in browsers without native HLS support.

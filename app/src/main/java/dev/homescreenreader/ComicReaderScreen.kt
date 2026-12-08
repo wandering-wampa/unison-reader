@@ -935,7 +935,7 @@ internal class ComicReaderScreen(private val a: MainActivity, private val store:
     // ---- Panel by panel
 
     /** The preference, remembered per person on this device. */
-    private fun panelsOn() = prefs.getBoolean("panels:" + a.state.lastAccount, false)
+    private fun panelsOn() = prefs.getBoolean("panels:" + a.state.lastAccount, true)
     private fun savePanels(on: Boolean) { prefs.edit().putBoolean("panels:" + a.state.lastAccount, on).apply(); view.panelsOn = on }
 
     /** The switch in the controls: on goes to the first stop of this scene (when it has any), off shows the whole page. */

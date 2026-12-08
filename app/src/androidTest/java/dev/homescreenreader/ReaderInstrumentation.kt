@@ -60,9 +60,11 @@ class ReaderInstrumentation : Instrumentation() {
                 "auto" -> auto()
                 "placeplay" -> placePlay()
                 "widget" -> pinWidget()
+                "widgetStyles" -> preservingReadingPreferences { WidgetStyleChecks(this).run() }
                 "comic" -> comic()
                 "rotation" -> preservingReadingPreferences { RotationChecks(this) { report(it) }.run() }
                 "layout" -> preservingReadingPreferences { LayoutChecks(this, args) { report(it) }.run() }
+                "theater" -> preservingReadingPreferences { TheaterChecks(this) { report(it) }.run() }
                 else -> error("Unknown mode")
             }
             result.putString("stream", "PASS: $mode\n")

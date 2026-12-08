@@ -43,6 +43,18 @@
         <service android:name=".ImportService" android:exported="false" android:foregroundServiceType="dataSync" />
         <!-- The home-screen widget (see UnisonWidget); its buttons arrive at the second receiver, which only this app's pending intents reach. -->
         <receiver android:name=".UnisonWidget" android:exported="true" android:label="@string/launcher_name"><intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter><meta-data android:name="android.appwidget.provider" android:resource="@xml/unison_widget_info" /></receiver>
+        <receiver android:name=".PixelPlayerWidget" android:exported="true" android:label="@string/pixel_player">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/pixel_player_info" />
+        </receiver>
+        <receiver android:name=".CoverTileWidget" android:exported="true" android:label="@string/cover_tile">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/cover_tile_info" />
+        </receiver>
+        <receiver android:name=".ListeningStripWidget" android:exported="true" android:label="@string/listening_strip">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/listening_strip_info" />
+        </receiver>
         <receiver android:name=".WidgetReceiver" android:exported="false" />
         <receiver android:name="androidx.media3.session.MediaButtonReceiver" android:exported="true"><intent-filter><action android:name="android.intent.action.MEDIA_BUTTON" /></intent-filter></receiver>
     </application>

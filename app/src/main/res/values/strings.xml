@@ -4,4 +4,19 @@
     <string name="launcher_name">Unison</string>
     <string name="playback_channel">Playback</string>
     <string name="widget_description">The audiobook you are listening to: its cover, your place, and back, play and forward.</string>
+    <string name="pixel_player">Pixel Player</string>
+    <string name="pixel_player_description">Audiobook title, chapter, progress and playback controls.</string>
+    <string name="cover_tile">Cover Tile</string>
+    <string name="cover_tile_description">Full cover art, percentage and playback controls.</string>
+    <string name="listening_strip">Listening Strip</string>
+    <string name="listening_strip_description">A one-row audiobook player with chapter and progress.</string>
+    <string name="widget_audiobook">Unison · Audiobook</string>
+    <string name="widget_open_library">Open library</string>
+    <string name="widget_sample_title">The Tidal Atlas</string>
+    <string name="widget_sample_chapter">Chapter 6 · The Sound</string>
+    <string name="widget_sample_strip" formatted="false">Ch. 6 · 42% complete</string>
+    <string name="widget_sample_percent">42%</string>
+    <string name="widget_play">Play audiobook</string>
+    <string name="widget_back">Back 15 seconds</string>
+    <string name="widget_forward">Forward 30 seconds</string>
 </resources>

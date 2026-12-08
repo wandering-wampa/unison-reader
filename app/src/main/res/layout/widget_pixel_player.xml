@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android" android:id="@android:id/background" android:layout_width="match_parent" android:layout_height="match_parent" android:background="@drawable/widget_panel" android:clipToOutline="true">
+    <LinearLayout android:id="@+id/widget_content" android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center_vertical" android:orientation="vertical" android:paddingHorizontal="16dp" android:paddingVertical="8dp">
+        <LinearLayout android:id="@+id/widget_open" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:gravity="center_vertical" android:orientation="horizontal" android:baselineAligned="false">
+            <include layout="@layout/widget_book_art" android:layout_width="60dp" android:layout_height="60dp" android:layout_marginEnd="10dp" />
+            <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+                <TextView android:id="@+id/widget_source" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/widget_audiobook" android:textSize="11sp" android:textColor="@color/widget_secondary" android:maxLines="1" android:ellipsize="end" android:includeFontPadding="false" />
+                <TextView android:id="@+id/widget_title" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/widget_sample_title" android:textSize="21sp" android:textColor="@color/widget_ink" android:maxLines="1" android:ellipsize="end" android:includeFontPadding="false" android:fontFamily="sans-serif-medium" />
+                <TextView android:id="@+id/widget_chapter" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/widget_sample_chapter" android:textSize="13sp" android:textColor="@color/widget_secondary" android:maxLines="1" android:ellipsize="end" android:includeFontPadding="false" />
+            </LinearLayout>
+        </LinearLayout>
+        <LinearLayout android:layout_width="match_parent" android:layout_height="48dp" android:gravity="center_vertical" android:orientation="horizontal" android:baselineAligned="false">
+            <ProgressBar android:id="@+id/widget_progress" style="?android:attr/progressBarStyleHorizontal" android:layout_width="0dp" android:layout_height="5dp" android:layout_weight="1" android:layout_marginEnd="6dp" android:progressDrawable="@drawable/widget_book_progress" android:max="1000" android:progress="420" android:minHeight="5dp" android:maxHeight="5dp" android:indeterminate="false" />
+            <include layout="@layout/widget_button_back" android:layout_width="48dp" android:layout_height="48dp" />
+            <include layout="@layout/widget_button_play_key" android:layout_width="52dp" android:layout_height="48dp" />
+            <include layout="@layout/widget_button_forward" android:layout_width="48dp" android:layout_height="48dp" />
+        </LinearLayout>
+    </LinearLayout>
+    <include layout="@layout/widget_idle" android:layout_width="match_parent" android:layout_height="match_parent" />
+</FrameLayout>

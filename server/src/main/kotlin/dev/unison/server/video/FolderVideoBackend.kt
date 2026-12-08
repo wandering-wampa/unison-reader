@@ -133,8 +133,8 @@ class FolderVideoBackend(
     }
 
     override fun recentlyAdded(limit: Int): List<VideoSummary> {
-        val (movies, _, _) = scan()
-        return movies.sortedByDescending { it.file.lastModified() }.take(limit).map { toSummary(it) }
+        val (movies, shows, _) = scan()
+        return (movies + shows.values.flatten()).sortedByDescending { it.file.lastModified() }.take(limit).map(::toSummary)
     }
 
     override fun listCollections(libraryId: String?) = emptyList<VideoCollection>()
@@ -295,7 +295,15 @@ class FolderVideoBackend(
         kind = it.kind,
         libraryId = if (it.kind == "movie") "movies" else "tv",
         title = it.title,
-        subtitle = if (it.year > 0) it.year.toString() else "",
+        subtitle = when {
+            it.kind == "episode" -> "S${it.seasonNum} E${it.episodeNum} · ${it.title}"
+            it.year > 0 -> it.year.toString()
+            else -> ""
+        },
+        showId = it.showId,
+        showTitle = it.showTitle,
+        seasonNum = it.seasonNum,
+        episodeNum = it.episodeNum,
         year = it.year,
         poster = it.posterFile?.let { p -> "/api/video/art/${VideoHelpers.shortHash("art:${p.absolutePath}")}" },
         addedAt = it.file.lastModified(),

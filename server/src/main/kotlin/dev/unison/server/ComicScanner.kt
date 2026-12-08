@@ -16,7 +16,12 @@ class ComicLibrary(val config: Config, val comics: Comics, val archives: ComicAr
             val archives = ComicArchives(cache, bsdtar)
             val covers = ComicCovers(File(config.data, "comic-covers").apply { mkdirs() }, archives)
             val scanner = ComicScanner(config.comics!!, comics, catalog, archives, covers)
-            val panels = ComicPanels(catalog.connection, comics, archives, PanelMode.parse(System.getenv("UNISON_COMIC_PANELS")), scanning = { scanner.scanning })
+            val mode = PanelMode.parse(System.getenv("UNISON_COMIC_PANELS"))
+            val hybrid = if (mode == PanelMode.OFF) null else HybridPanelDetector.open(File(config.data, "models/" + HybridPanelDetector.FILE))
+            val panels = ComicPanels(catalog.connection, comics, archives, mode,
+                detect = if (hybrid != null) hybrid::detect else PanelDetector::detect,
+                version = if (hybrid != null) HybridPanelDetector.VERSION else PanelDetector.VERSION,
+                scanning = { scanner.scanning })
             scanner.panels = panels
             panels.start()
             return ComicLibrary(config, comics, archives, scanner, covers, panels)

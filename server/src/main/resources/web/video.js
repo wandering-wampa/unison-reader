@@ -54,9 +54,18 @@ function artImg(url, w, cls, altText = '') {
   return el('img', { class: cls, src: `${url}${sep}w=${w}`, alt: '', loading: 'lazy' });
 }
 
-function posterCard(item) {
+function posterTitle(item) {
+  return item.kind === 'episode' && item.showTitle ? item.showTitle : item.title;
+}
+
+function posterCaption(item) {
+  if (item.kind === 'episode') return item.subtitle || item.title;
+  return item.year > 0 ? String(item.year) : item.subtitle || '';
+}
+
+function posterCard(item, wide = false) {
   const wrap = el('a', { class: 'v-poster', href: `#/watch/item/${encodeURIComponent(item.id)}` });
-  const frame = el('div', { class: 'v-poster-frame' }, artImg(item.poster || item.backdrop, 360, 'v-poster-img', item.title));
+  const frame = el('div', { class: 'v-poster-frame' }, artImg((wide ? item.still || item.backdrop : item.poster) || item.poster || item.backdrop || item.still, 360, 'v-poster-img', posterTitle(item)));
   if (item.badge) frame.appendChild(el('span', { class: 'v-badge' }, item.badge));
   if (item.watched) frame.appendChild(el('span', { class: 'v-check', title: 'Watched' }, '✓'));
   else if (item.percent > 0 && item.percent < 100) {
@@ -64,8 +73,8 @@ function posterCard(item) {
   }
   wrap.append(
     frame,
-    el('div', { class: 'v-poster-title' }, item.title),
-    el('div', { class: 'v-poster-sub muted' }, item.year > 0 ? String(item.year) : (item.subtitle || '')),
+    el('div', { class: 'v-poster-title' }, posterTitle(item)),
+    el('div', { class: 'v-poster-sub muted' }, posterCaption(item)),
   );
   return wrap;
 }
@@ -106,6 +115,7 @@ export async function renderWatch(parts, ctx) {
   closeIfOpen();
   const sub = parts[1] || '';
   if (sub === 'play' && parts[2]) return await openPlayer(parts[2], ctx);
+  if (sub === 'recent') return await recentView(ctx);
   if (sub === 'movies') return await catalogView('movie', 'Movies', ctx);
   if (sub === 'tv') return await catalogView('show', 'TV Shows', ctx);
   if (sub === 'collections') return await collectionsView(ctx);
@@ -120,332 +130,129 @@ async function homeView(ctx) {
   ctx.setWatchTab('watch');
   ctx.show(el('p', { class: 'muted' }, 'Loading Theater…'));
   const home = await ctx.api('/api/video/home');
-  const style = ctx.getStyle ? ctx.getStyle() : (document.documentElement.dataset.style || 'default');
-  if (style !== 'default') return renderStyledHome(home, style, ctx);
-  const box = el('div', { class: 'v-page' });
+  const box = el('div', { class: 'v-page v-home' });
+  const cards = [home.continueMovie, home.continueTv].filter(Boolean).sort((a, b) => b.updated - a.updated);
+  const recent = home.recentlyAdded || [];
+  const style = document.documentElement.dataset.style || 'default';
 
-  const cards = [home.continueTv, home.continueMovie].filter(Boolean);
+  function section(title, href, label) {
+    const group = el('section', { class: 'v-section' },
+      el('div', { class: 'v-sec-head' }, el('h2', {}, title), href ? el('a', { class: 'good', href }, label) : null));
+    box.appendChild(group);
+    return group;
+  }
+  function shelf(group, items) {
+    if (items.length) group.appendChild(el('div', { class: 'v-rail' }, items.map(item => posterCard(item, style === 'kinetic'))));
+  }
   if (cards.length) {
-    box.appendChild(el('section', { class: 'v-conts' }, cards.map(continueCard)));
-  } else {
-    box.appendChild(el('section', { class: 'v-empty-home' },
-      el('div', { class: 'caption' }, 'THEATER'),
-      el('h2', {}, 'Nothing in progress yet'),
-      el('div', { class: 'v-ccard-actions' },
-        el('a', { class: 'btn primary', href: '#/watch/movies' }, 'Browse Movies'),
-        el('a', { class: 'btn outline', href: '#/watch/tv' }, 'TV Shows'),
-      ),
-    ));
+    const group = section('Continue watching');
+    const [first, second] = cards;
+    const lead = feature(first.artwork, first.title, first.kind === 'tv' ? 'TV series' : 'Movie',
+      [first.subtitle, fmtDur(first.remainingMs) + ' left'].filter(Boolean).join(' · '),
+      '#/watch/play/' + encodeURIComponent(first.id) + '?start=' + first.positionMs, 'Resume', first.percent);
+    lead.querySelector('.v-feature-actions').appendChild(el('a', {
+      class: 'btn outline', href: '#/watch/item/' + encodeURIComponent(first.showId || first.id),
+    }, first.kind === 'tv' ? 'Episodes' : 'Details'));
+    group.appendChild(lead);
+    if (second) group.appendChild(continueCard(second));
   }
-
-  if (home.recentlyAdded?.length) {
-    box.appendChild(el('section', { class: 'v-section' },
-      el('div', { class: 'v-sec-head' },
-        el('span', { class: 'caption' }, 'RECENTLY ADDED'),
-        el('a', { class: 'good', href: '#/watch/movies' }, 'All movies ›'),
-      ),
-      el('div', { class: 'v-rail' }, home.recentlyAdded.map(posterCard)),
-    ));
+  if (recent.length) {
+    const group = section('Recently added', '#/watch/recent', 'See all ›');
+    if (cards.length) shelf(group, recent);
+    else {
+      const [first, ...rest] = recent;
+      group.appendChild(feature(first.still || first.backdrop || first.poster, posterTitle(first),
+        first.kind === 'movie' ? 'Movie' : 'TV series', posterCaption(first),
+        '#/watch/item/' + encodeURIComponent(first.id), 'Details'));
+      shelf(group, rest);
+    }
+  } else if (!cards.length) {
+    box.appendChild(el('section', { class: 'v-empty-home' }, el('h2', {}, 'Nothing in progress yet'),
+      el('div', { class: 'v-ccard-actions' }, el('a', { class: 'btn primary', href: '#/watch/movies' }, 'Browse movies'),
+        el('a', { class: 'btn outline', href: '#/watch/tv' }, 'TV shows'))));
   }
-
-  const w = home.weekly || { watchMs: 0, episodesFinished: 0, moviesFinished: 0 };
-  const statParts = [`This week · ${fmtDur(w.watchMs)} watching`];
-  if (w.episodesFinished) statParts.push(`${w.episodesFinished} ${w.episodesFinished === 1 ? 'episode' : 'episodes'}`);
-  if (w.moviesFinished) statParts.push(`${w.moviesFinished} ${w.moviesFinished === 1 ? 'movie' : 'movies'}`);
-
-  box.append(
-    el('a', { class: 'v-stats-line good', href: '#/watch/stats' }, `${statParts.join(' · ')}  ›`),
-    el('a', { class: 'v-door', href: '#/watch/collections' },
-      el('div', {},
-        el('div', { class: 'caption' }, 'COLLECTIONS'),
-        el('div', { class: 'v-door-main' }, `${home.collectionCount} collections · ${home.movieCount} movies · ${home.showCount} shows`),
-      ),
-      el('span', { class: 'muted' }, '›'),
-    ),
-  );
-
-  for (const rail of (home.rails || [])) {
-    if (!rail.items?.length) continue;
-    box.appendChild(el('section', { class: 'v-section' },
-      el('div', { class: 'v-sec-head' },
-        el('span', { class: 'caption' }, rail.title.toUpperCase()),
-        el('a', { class: 'good', href: `#/watch/collection/${encodeURIComponent(rail.id)}` }, 'Open collection ›'),
-      ),
-      el('div', { class: 'v-rail' }, rail.items.map(posterCard)),
-    ));
+  for (const rail of home.rails || []) {
+    if (rail.items?.length) shelf(section(rail.title, '#/watch/collection/' + encodeURIComponent(rail.id), 'Open ›'), rail.items);
   }
+  box.appendChild(el('div', { class: 'v-home-foot' },
+    el('a', { href: '#/watch/collections' }, el('b', {}, 'Collections'), el('span', {}, home.collectionCount + ' collections ›')),
+    el('a', { href: '#/watch/stats' }, el('b', {}, 'This week'), el('span', {}, fmtDur(home.weekly?.watchMs) + ' watched ›'))));
   ctx.show(box);
 }
 
-function renderStyledHome(home, style, ctx) {
-  const cards = [home.continueTv, home.continueMovie].filter(Boolean);
-  const first = cards[0] || null;
-  const second = cards[1] || null;
-  const w = home.weekly || { watchMs: 0, episodesFinished: 0, moviesFinished: 0 };
-  const weekDur = fmtDur(w.watchMs);
-  const box = el('div', { class: `v-page v-style-${style}` });
-
-  const playHref = c => `#/watch/play/${encodeURIComponent(c.id)}?start=${c.positionMs || 0}`;
-  const detailHref = c => c.kind === 'tv' && c.showId ? `#/watch/item/${encodeURIComponent(c.showId)}` : `#/watch/item/${encodeURIComponent(c.id)}`;
-
-  const railSection = (title, href, linkLabel, items, artOnly = false) => el('section', { class: 'v-section' },
-    el('div', { class: 'v-sec-head' },
-      el('h2', { class: 'v-sec-title' }, title),
-      el('a', { class: 'good', href }, linkLabel),
-    ),
-    el('div', { class: `v-rail ${artOnly ? 'v-rail-art' : ''}` }, items.map(it => {
-      const card = posterCard(it);
-      if (artOnly) card.classList.add('art-only');
-      return card;
-    })),
-  );
-
-  if (style === 'stage') {
-    if (first) {
-      box.appendChild(el('section', { class: 'st-web-hero' },
-        artImg(first.artwork, 1440, 'st-web-hero-bg', first.title),
-        el('div', { class: 'st-web-hero-scrim' }),
-        el('div', { class: 'st-web-hero-row' },
-          el('div', { class: 'st-web-hero-info' },
-            el('div', { class: 'caption st-kicker' }, first.kind === 'tv' ? 'CONTINUE WATCHING · TV' : 'CONTINUE WATCHING · MOVIE'),
-            el('h1', { class: 'st-web-title' }, first.title),
-            el('div', { class: 'st-web-sub' }, [first.subtitle, `${fmtDur(first.remainingMs)} remaining`, `${first.percent}%`].filter(Boolean).join(' · ')),
-            el('div', { class: 'v-track', style: 'max-width:340px' }, el('div', { class: 'v-track-fill', style: `width:${first.percent}%` })),
-            el('div', { class: 'st-web-acts' },
-              el('a', { class: 'btn primary', href: playHref(first) }, '▶ Resume'),
-              el('a', { class: 'btn outline st-ghost-btn', href: detailHref(first) }, first.kind === 'tv' ? 'All Episodes' : 'Details'),
-            ),
-          ),
-          el('div', { class: 'st-web-dock' },
-            second ? el('a', { class: 'st-dock-card', href: playHref(second) },
-              el('div', { class: 'st-dock-art' }, artImg(second.artwork, 480, 'v-thumb-img', second.title), el('div', { class: 'v-bar-wrap' }, el('div', { class: 'v-bar-fill', style: `width:${second.percent}%` }))),
-              el('div', { class: 'st-dock-body' }, el('div', { class: 'caption st-kicker' }, 'UP NEXT'), el('b', {}, second.title), el('span', {}, `${fmtDur(second.remainingMs)} left · ${second.percent}%`)),
-            ) : null,
-            el('a', { class: 'st-dock-stat', href: '#/watch/stats' },
-              el('div', { class: 'caption' }, 'THIS WEEK'),
-              el('b', {}, weekDur),
-              el('span', {}, `${w.episodesFinished} ep · ${w.moviesFinished} movies`),
-            ),
-          ),
-        ),
-      ));
-    }
-    if (home.recentlyAdded?.length) box.appendChild(railSection('Recently Added', '#/watch/movies', `All ${home.movieCount} movies ›`, home.recentlyAdded, true));
-    for (const r of (home.rails || [])) if (r.items?.length) box.appendChild(railSection(r.title, `#/watch/collection/${encodeURIComponent(r.id)}`, 'Open collection ›', r.items, true));
-    ctx.show(box);
-    return;
-  }
-
-  if (style === 'index') {
-    if (first) {
-      box.appendChild(el('section', { class: 'ix-web-feature' },
-        el('a', { class: 'ix-web-still', href: playHref(first) }, artImg(first.artwork, 960, 'v-thumb-img', first.title)),
-        el('div', { class: 'ix-web-dossier' },
-          el('div', { class: 'caption ix-kicker' }, `01 / CONTINUE ${first.kind === 'tv' ? 'TV' : 'MOVIE'} · ${first.percent}%`),
-          el('h1', {}, first.title),
-          el('div', { class: 'muted' }, [first.subtitle, `${fmtDur(first.remainingMs)} left`].filter(Boolean).join(' · ')),
-          el('div', { class: 'v-track' }, el('div', { class: 'v-track-fill', style: `width:${first.percent}%` })),
-          el('div', { class: 'v-ccard-actions', style: 'margin-top:8px' },
-            el('a', { class: 'btn primary', href: playHref(first) }, '▶ RESUME'),
-            el('a', { class: 'btn outline', href: detailHref(first) }, first.kind === 'tv' ? 'EPISODE INDEX' : 'DETAILS'),
-          ),
-          second ? el('a', { class: 'ix-web-second', href: playHref(second) },
-            el('div', {}, el('div', { class: 'caption' }, `02 / ${second.kind === 'tv' ? 'TV' : 'MOVIE'} · ${second.percent}%`), el('b', {}, second.title)),
-            el('span', { class: 'good' }, 'RESUME →'),
-          ) : null,
-        ),
-      ));
-    }
-    box.appendChild(el('a', { class: 'ix-web-ticker', href: '#/watch/stats' },
-      el('div', {}, el('b', {}, weekDur), el('span', { class: 'caption' }, 'THIS WEEK')),
-      el('div', {}, el('b', {}, String(w.episodesFinished).padStart(2, '0')), el('span', { class: 'caption' }, 'EPISODES')),
-      el('div', {}, el('b', {}, String(w.moviesFinished).padStart(2, '0')), el('span', { class: 'caption' }, 'MOVIES')),
-      el('div', {}, el('b', {}, String(home.collectionCount).padStart(2, '0')), el('span', { class: 'caption' }, 'COLLECTIONS')),
-    ));
-    if (home.recentlyAdded?.length) {
-      box.appendChild(el('section', { class: 'v-section' },
-        el('div', { class: 'v-sec-head' }, el('span', { class: 'caption' }, 'RECENTLY ADDED · CONTACT SHEET'), el('a', { class: 'good', href: '#/watch/movies' }, `ALL ${home.movieCount} →`)),
-        el('div', { class: 'v-grid' }, home.recentlyAdded.slice(0, 12).map(posterCard)),
-      ));
-    }
-    for (const r of (home.rails || [])) if (r.items?.length) box.appendChild(railSection(r.title, `#/watch/collection/${encodeURIComponent(r.id)}`, 'OPEN →', r.items, false));
-    ctx.show(box);
-    return;
-  }
-
-  if (style === 'deck') {
-    const mosaic = el('section', { class: 'dk-web-mosaic' });
-    if (first) {
-      mosaic.appendChild(el('article', { class: 'dk-tile dk-span-6 dk-art-tile' },
-        el('a', { class: 'dk-art-box', href: playHref(first) }, artImg(first.artwork, 900, 'v-thumb-img', first.title)),
-        el('div', { class: 'dk-tile-foot' },
-          el('div', {}, el('div', { class: 'caption' }, first.kind === 'tv' ? 'CONTINUE · TV' : 'CONTINUE · MOVIE'), el('h2', {}, first.title), el('div', { class: 'muted' }, [first.subtitle, `${fmtDur(first.remainingMs)} left`].filter(Boolean).join(' · '))),
-          el('a', { class: 'btn primary', href: playHref(first) }, '▶ Resume'),
-        ),
-      ));
-    }
-    if (second) {
-      mosaic.appendChild(el('article', { class: 'dk-tile dk-span-3 dk-art-tile' },
-        el('a', { class: 'dk-art-box sm', href: playHref(second) }, artImg(second.artwork, 520, 'v-thumb-img', second.title), el('div', { class: 'v-bar-wrap' }, el('div', { class: 'v-bar-fill', style: `width:${second.percent}%` }))),
-        el('div', { class: 'dk-tile-body' }, el('div', { class: 'caption' }, `${second.kind === 'tv' ? 'TV' : 'MOVIE'} · ${second.percent}%`), el('h3', {}, second.title), el('div', { class: 'muted' }, `${fmtDur(second.remainingMs)} left`), el('a', { class: 'btn outline', href: playHref(second), style: 'margin-top:10px;text-align:center' }, '▶ Resume')),
-      ));
-    }
-    const bars = [28, 64, 22, 86, 52, 100, 38];
-    mosaic.appendChild(el('a', { class: 'dk-tile dk-span-3 dk-stat-tile', href: '#/watch/stats' },
-      el('div', {}, el('div', { class: 'caption' }, 'WEEKLY WATCH TIME'), el('div', { class: 'dk-big-num' }, weekDur), el('div', { class: 'muted' }, `${w.episodesFinished} ep · ${w.moviesFinished} movies · ${home.collectionCount} lists`)),
-      el('div', { class: 'dk-bars' }, bars.map((h, i) => el('i', { class: i % 2 === 1 ? 'hi' : '', style: `height:${h}%` }))),
-    ));
-    box.appendChild(mosaic);
-    if (home.recentlyAdded?.length) box.appendChild(el('div', { class: 'dk-tile' }, railSection('Recently Added', '#/watch/movies', `All ${home.movieCount} ›`, home.recentlyAdded, false)));
-    for (const r of (home.rails || [])) if (r.items?.length) box.appendChild(el('div', { class: 'dk-tile' }, railSection(r.title, `#/watch/collection/${encodeURIComponent(r.id)}`, 'Open collection ›', r.items, false)));
-    ctx.show(box);
-    return;
-  }
-
-  if (style === 'kinetic') {
-    const left = el('div', { class: 'kn-console-left' },
-      el('div', { class: 'caption' }, 'ACTIVE TRANSPORT DECKS'),
-      ...cards.map((c, idx) => {
-        const filled = Math.round((c.percent || 0) / 10);
-        return el('article', { class: 'kn-tape-web' },
-          el('div', { class: `kn-tape-bar ${idx === 0 ? 'on' : ''}` }),
-          el('a', { class: 'kn-tape-thumb', href: playHref(c) }, artImg(c.artwork, 360, 'v-thumb-img', c.title)),
-          el('div', { class: 'kn-tape-mid' },
-            el('div', { class: 'caption' }, `CH.0${idx + 1} · ${c.kind === 'tv' ? 'TV' : 'MOVIE'} · ${c.percent}%`),
-            el('b', {}, c.title.toUpperCase()),
-            el('div', { class: 'muted kn-mono-sm' }, `${fmtDur(c.remainingMs)} LEFT`),
-            el('div', { class: 'kn-blocks' }, Array.from({ length: 10 }, (_, i) => el('i', { class: i < filled ? 'on' : '' }))),
-          ),
-          el('a', { class: `kn-tape-go ${idx === 0 ? 'on' : ''}`, href: playHref(c), title: `Resume ${c.title}` }, '▶'),
-        );
-      }),
-      el('a', { class: 'kn-telemetry', href: '#/watch/stats' },
-        el('div', {}, el('span', { class: 'caption' }, 'WEEK TIME'), el('b', {}, weekDur)),
-        el('div', {}, el('span', { class: 'caption' }, 'COMPLETED'), el('b', {}, `${w.episodesFinished}E · ${w.moviesFinished}M`)),
-        el('div', {}, el('span', { class: 'caption' }, 'CATALOG'), el('b', {}, `${home.movieCount}M / ${home.showCount}TV`)),
-        el('div', {}, el('span', { class: 'caption' }, 'LISTS'), el('b', {}, String(home.collectionCount))),
-      ),
-    );
-    const right = el('div', { class: 'kn-console-right' });
-    if (home.recentlyAdded?.length) {
-      right.appendChild(el('section', { class: 'v-section' },
-        el('div', { class: 'v-sec-head' }, el('span', { class: 'caption' }, 'RECENTLY ADDED // 16:9 FEED'), el('a', { class: 'good', href: '#/watch/movies' }, `ALL ${home.movieCount} →`)),
-        el('div', { class: 'kn-still-grid' }, home.recentlyAdded.slice(0, 8).map(item =>
-          el('a', { class: 'kn-still-card', href: `#/watch/item/${encodeURIComponent(item.id)}` },
-            el('div', { class: 'kn-still-art' }, artImg(item.backdrop || item.poster, 480, 'v-thumb-img', item.title)),
-            el('div', { class: 'kn-still-meta' }, el('span', { class: 'caption' }, [item.year > 0 ? item.year : '', item.badge].filter(Boolean).join(' · ')), el('b', {}, item.title)),
-          ),
-        )),
-      ));
-    }
-    for (const r of (home.rails || [])) if (r.items?.length) right.appendChild(railSection(`${r.title.toUpperCase()} // PINNED`, `#/watch/collection/${encodeURIComponent(r.id)}`, 'OPEN →', r.items, false));
-    box.appendChild(el('div', { class: 'kn-console' }, left, right));
-    ctx.show(box);
-    return;
-  }
-
-  if (style === 'atmos') {
-    if (first) {
-      box.appendChild(el('section', { class: 'at-web-hero' },
-        artImg(first.artwork, 1440, 'st-web-hero-bg', first.title),
-        el('div', { class: 'at-web-scrim' }),
-        el('div', { class: 'at-web-row' },
-          el('div', { class: 'at-web-glass' },
-            el('div', { class: 'caption' }, first.kind === 'tv' ? 'CONTINUE WATCHING · TV' : 'CONTINUE WATCHING · MOVIE'),
-            el('h1', {}, first.title),
-            el('div', { class: 'at-web-sub' }, [first.subtitle, `${fmtDur(first.remainingMs)} remaining`].filter(Boolean).join(' · ')),
-            el('div', { class: 'v-track' }, el('div', { class: 'v-track-fill', style: `width:${first.percent}%` })),
-            el('div', { class: 'st-web-acts' },
-              el('a', { class: 'btn primary', href: playHref(first) }, '▶ Resume'),
-              el('a', { class: 'btn outline st-ghost-btn', href: detailHref(first) }, first.kind === 'tv' ? 'Episodes' : 'Details'),
-            ),
-          ),
-          cards.length > 1 ? el('div', { class: 'at-web-switcher' },
-            cards.map((c, idx) => el('a', { class: `at-sw-thumb ${idx === 0 ? 'on' : ''}`, href: playHref(c) },
-              artImg(c.artwork, 360, 'v-thumb-img', c.title),
-              el('span', {}, c.title),
-            )),
-          ) : null,
-        ),
-      ));
-    }
-    box.appendChild(el('a', { class: 'v-door at-glass-bar', href: '#/watch/stats' },
-      el('div', {}, el('div', { class: 'caption' }, 'THIS WEEK IN THEATER'), el('div', { class: 'v-door-main' }, `${weekDur} · ${w.episodesFinished} ep · ${w.moviesFinished} movies · ${home.collectionCount} collections`)),
-      el('span', { class: 'good' }, 'Stats ›'),
-    ));
-    if (home.recentlyAdded?.length) box.appendChild(railSection('Recently Added', '#/watch/movies', `All ${home.movieCount} ›`, home.recentlyAdded, false));
-    for (const r of (home.rails || [])) if (r.items?.length) box.appendChild(railSection(r.title, `#/watch/collection/${encodeURIComponent(r.id)}`, 'Open collection ›', r.items, false));
-    ctx.show(box);
-    return;
-  }
-
-  // 6. LOUNGE: 50/50 split screening hero + compact "Also In Progress" & Pinned Collection strip
-  if (first) {
-    box.appendChild(el('section', { class: 'lg-web-hero' },
-      el('a', { class: 'lg-web-art', href: playHref(first) }, artImg(first.artwork, 1100, 'v-thumb-img', first.title), el('div', { class: 'lg-web-vignette' })),
-      el('div', { class: 'lg-web-editorial' },
-        el('div', { class: 'caption lg-gold' }, `NOW SCREENING · ${first.kind === 'tv' ? 'TV' : 'MOVIE'} · ${first.percent}%`),
-        el('h1', {}, first.title),
-        el('div', { class: 'muted' }, [first.subtitle, `${fmtDur(first.remainingMs)} remaining`].filter(Boolean).join(' · ')),
-        el('div', { class: 'v-track' }, el('div', { class: 'v-track-fill', style: `width:${first.percent}%` })),
-        el('div', { class: 'v-ccard-actions', style: 'margin-top:8px' },
-          el('a', { class: 'btn primary', href: playHref(first) }, '▶ Resume'),
-          el('a', { class: 'btn outline', href: detailHref(first) }, first.kind === 'tv' ? 'Episodes' : 'Details'),
-        ),
-      ),
-    ));
-  }
-  const midRow = el('div', { class: 'lg-web-mid' });
-  if (second) {
-    midRow.appendChild(el('article', { class: 'v-door lg-also' },
-      el('div', { style: 'display:flex;align-items:center;gap:14px;min-width:0' },
-        el('a', { class: 'v-ccard-thumb', href: playHref(second) }, artImg(second.artwork, 360, 'v-thumb-img', second.title)),
-        el('div', { style: 'min-width:0' }, el('div', { class: 'caption lg-gold' }, `ALSO IN PROGRESS · ${second.percent}%`), el('h3', { class: 'v-ccard-title' }, second.title), el('div', { class: 'muted' }, `${fmtDur(second.remainingMs)} left`)),
-      ),
-      el('a', { class: 'btn outline', href: playHref(second) }, 'Resume'),
-    ));
-  }
-  midRow.appendChild(el('a', { class: 'v-door lg-stat-card', href: '#/watch/stats' },
-    el('div', {}, el('div', { class: 'caption lg-gold' }, 'THIS WEEK IN THEATER'), el('div', { class: 'v-door-main' }, `${weekDur} · ${w.episodesFinished} episodes · ${w.moviesFinished} movies`), el('div', { class: 'muted', style: 'font-size:12px' }, `${home.collectionCount} collections · ${home.movieCount} movies · ${home.showCount} shows`)),
-    el('span', { class: 'lg-gold' }, '›'),
-  ));
-  box.appendChild(midRow);
-  if (home.recentlyAdded?.length) box.appendChild(railSection('Recently Added', '#/watch/movies', `All ${home.movieCount} movies ›`, home.recentlyAdded, false));
-  for (const r of (home.rails || [])) if (r.items?.length) box.appendChild(railSection(r.title, `#/watch/collection/${encodeURIComponent(r.id)}`, 'Open collection ›', r.items, false));
-  ctx.show(box);
+function feature(art, title, kind, sub, href, label, percent) {
+  return el('article', { class: 'v-feature' },
+    artImg(art, 1200, 'v-feature-art', title),
+    el('div', { class: 'v-feature-body' },
+      el('span', { class: 'caption' }, kind), el('h3', {}, title), sub ? el('p', {}, sub) : null,
+      percent == null ? null : el('div', { class: 'v-track' }, el('div', { class: 'v-track-fill', style: 'width:' + percent + '%' })),
+      el('div', { class: 'v-feature-actions' }, el('a', { class: 'btn primary', href }, label))));
 }
 
-let catalogState = { movie: 'all', show: 'all' };
+async function recentView(ctx) {
+  ctx.setWatchTab('watch');
+  ctx.show(el('p', { class: 'muted' }, 'Loading recently added titles…'));
+  const home = await ctx.api('/api/video/home');
+  ctx.show(el('section', { class: 'v-page' },
+    el('a', { class: 'muted', href: '#/watch' }, '‹ Theater'), el('h1', {}, 'Recently added'),
+    home.recentlyAdded?.length ? el('div', { class: 'v-grid' }, home.recentlyAdded.map(item => posterCard(item))) : el('p', {}, 'Nothing here yet.')));
+}
+
+const catalogState = { movie: { filter: 'all', query: '' }, show: { filter: 'all', query: '' } };
 
 async function catalogView(kind, title, ctx) {
   ctx.setWatchTab(kind === 'movie' ? 'movies' : 'tv');
-  const filter = catalogState[kind] || 'all';
-  ctx.show(el('p', { class: 'muted' }, `Loading ${title}…`));
-  const sort = filter === 'recent' ? 'added' : 'title';
-  const unwatched = filter === 'unwatched' ? '&unwatched=1' : '';
-  const ep = kind === 'movie' ? '/api/video/movies' : '/api/video/shows';
-  const page = await ctx.api(`${ep}?sort=${sort}&limit=180${unwatched}`);
-
-  const chips = el('div', { class: 'v-chips' },
-    [['all', 'All'], ['unwatched', 'Unwatched'], ['recent', 'Recent']].map(([k, label]) =>
-      el('button', {
-        class: `v-chip ${filter === k ? 'on' : ''}`,
-        onclick: () => { catalogState[kind] = k; catalogView(kind, title, ctx); },
-      }, label),
-    ),
-  );
-
-  const box = el('div', { class: 'v-page' },
-    el('div', { class: 'v-head' },
-      el('h1', {}, title),
-      el('div', { class: 'muted' }, `${page.total} ${kind === 'movie' ? 'movies' : 'shows'}`),
-    ),
-    chips,
-    page.items.length ? el('div', { class: 'v-grid' }, page.items.map(posterCard)) : el('p', { class: 'muted' }, 'Nothing here yet.'),
-  );
+  const state = catalogState[kind];
+  const count = el('span', { class: 'muted', 'aria-live': 'polite' });
+  const grid = el('div', { class: 'v-grid' });
+  const status = el('p', { class: 'muted', role: 'status' });
+  const more = el('button', { class: 'btn outline', hidden: true }, 'Show more');
+  const search = el('input', { type: 'search', value: state.query, placeholder: 'Search ' + title.toLowerCase(), 'aria-label': 'Search ' + title.toLowerCase() });
+  const filters = el('select', { class: 'v-select', 'aria-label': 'Filters' },
+    [['all', 'Filters: All'], ['unwatched', 'Unwatched'], ['recent', 'Recent']].map(([value, name]) => el('option', { value, selected: value === state.filter }, name)));
+  const box = el('section', { class: 'v-page v-catalog' },
+    el('div', { class: 'v-sec-head' }, el('h1', {}, title), count),
+    el('div', { class: 'v-catalog-tools' }, search, filters), grid, status, more);
   ctx.show(box);
+  let request = 0;
+  let timer;
+  async function load(offset = 0) {
+    const ticket = ++request;
+    more.hidden = true;
+    status.hidden = false;
+    status.textContent = 'Loading…';
+    const params = new URLSearchParams({ q: state.query, sort: state.filter === 'recent' ? 'added' : 'title',
+      limit: '180', offset: String(offset), unwatched: state.filter === 'unwatched' ? '1' : '0' });
+    try {
+      const page = await ctx.api('/api/video/' + (kind === 'movie' ? 'movies?' : 'shows?') + params);
+      if (!box.isConnected || ticket !== request) return;
+      if (!offset) grid.replaceChildren();
+      grid.append(...page.items.map(item => posterCard(item)));
+      count.textContent = page.total + (kind === 'movie' ? ' movies' : ' shows');
+      const next = page.offset + page.limit;
+      more.hidden = next >= page.total;
+      more.textContent = 'Show more';
+      more.onclick = () => load(next);
+      status.textContent = grid.childElementCount ? '' : 'No matching titles.';
+      status.hidden = !!grid.childElementCount;
+    } catch {
+      if (!box.isConnected || ticket !== request) return;
+      status.textContent = 'Could not load titles.';
+      more.hidden = false;
+      more.textContent = 'Retry';
+      more.onclick = () => load(offset);
+    }
+  }
+  search.addEventListener('input', () => {
+    state.query = search.value;
+    request++;
+    more.hidden = true;
+    clearTimeout(timer);
+    timer = setTimeout(() => { if (box.isConnected) load(); }, 250);
+  });
+  filters.addEventListener('change', () => { clearTimeout(timer); state.filter = filters.value; load(); });
+  await load();
 }
-
 
 async function searchView(q, ctx) {
   ctx.setWatchTab('');
@@ -458,7 +265,7 @@ async function searchView(q, ctx) {
       el('h1', {}, `Search: ${clean}`),
       el('div', { class: 'muted' }, `${items.length} results`),
     ),
-    items.length ? el('div', { class: 'v-grid' }, items.map(posterCard)) : el('p', { class: 'muted' }, 'No matching movies or shows.'),
+    items.length ? el('div', { class: 'v-grid' }, items.map(item => posterCard(item))) : el('p', { class: 'muted' }, 'No matching movies or shows.'),
   ));
 }
 
@@ -512,7 +319,7 @@ async function collectionDetailView(id, ctx) {
       el('div', { class: 'muted' }, `${d.items.length} titles`),
     ),
     el('div', { class: 'v-chips' }, pinBtn),
-    el('div', { class: 'v-grid' }, d.items.map(posterCard)),
+    el('div', { class: 'v-grid' }, d.items.map(item => posterCard(item))),
   ));
 }
 
@@ -562,7 +369,6 @@ async function detailView(id, ctx) {
     d.year > 0 ? String(d.year) : '',
     d.contentRating,
     d.durationMs > 0 ? fmtDur(d.durationMs) : '',
-    d.versions?.[0]?.label || '',
     d.edition,
   ].filter(Boolean);
 
@@ -570,12 +376,13 @@ async function detailView(id, ctx) {
     artImg(d.backdrop || d.still || d.poster, 1280, 'v-hero-bg', d.title),
     el('div', { class: 'v-hero-fade' }),
     el('div', { class: 'v-hero-inner' },
-      d.clearLogo ? artImg(d.clearLogo, 540, 'v-clearlogo', d.title) : el('h1', {}, d.title),
+      d.clearLogo ? el('h1', {}, el('img', { class: 'v-clearlogo', src: d.clearLogo, alt: d.title })) : el('h1', {}, d.title),
       el('div', { class: 'muted v-hero-meta' }, metaParts.join(' · ')),
     ),
   );
 
   const actions = el('div', { class: 'v-detail-actions' });
+  const extras = el('div', { class: 'v-detail-options' });
   if (d.kind === 'movie' || d.kind === 'episode') {
     const started = !d.place?.watched && (d.place?.positionMs || 0) > 10000;
     const rem = Math.max(0, (d.durationMs || 0) - (d.place?.positionMs || 0));
@@ -590,21 +397,25 @@ async function detailView(id, ctx) {
     }, started ? `Resume · ${fmtDur(rem)} left` : 'Play');
     actions.appendChild(playBtn);
 
+    if (d.versions?.length) {
+      const options = el('details', { class: 'v-version-info' }, el('summary', {}, 'Playback details'));
+      if (d.versions.length > 1) {
+        options.appendChild(el('select', { class: 'v-select', 'aria-label': 'Playback version', onchange: e => { selectedVersion = e.target.value; } },
+          d.versions.map(v => el('option', { value: v.id }, [v.label, v.container?.toUpperCase(), v.audioCodec?.toUpperCase()].filter(Boolean).join(' · ')))));
+      } else {
+        const v = d.versions[0];
+        options.appendChild(el('p', { class: 'muted' }, [v.label, v.container?.toUpperCase(), v.audioCodec?.toUpperCase()].filter(Boolean).join(' · ')));
+      }
+      extras.appendChild(options);
+    }
     if (started) {
-      actions.appendChild(el('button', {
+      extras.appendChild(el('button', {
         class: 'btn outline',
         onclick: () => { location.hash = `#/watch/play/${encodeURIComponent(d.id)}?start=0&version=${encodeURIComponent(selectedVersion)}`; },
       }, 'Start over'));
     }
 
-    if ((d.versions?.length || 0) > 1) {
-      const sel = el('select', { class: 'v-select', onchange: e => { selectedVersion = e.target.value; } },
-        d.versions.map(v => el('option', { value: v.id }, `${v.label} (${v.container.toUpperCase()})`)),
-      );
-      actions.appendChild(sel);
-    }
-
-    actions.appendChild(el('button', {
+    extras.appendChild(el('button', {
       class: 'btn outline',
       onclick: async () => {
         await ctx.api(`/api/video/items/${encodeURIComponent(d.id)}/watched`, { method: 'PUT', body: { watched: !d.place?.watched } });
@@ -614,11 +425,12 @@ async function detailView(id, ctx) {
   }
 
   const box = el('div', { class: 'v-page v-detail' },
-    el('a', { class: 'muted', href: d.kind === 'show' ? '#/watch/tv' : '#/watch/movies' }, d.kind === 'show' ? '‹ TV Shows' : '‹ Movies'),
+    el('a', { class: 'muted', href: d.kind !== 'movie' ? '#/watch/tv' : '#/watch/movies' }, d.kind !== 'movie' ? '‹ TV Shows' : '‹ Movies'),
     hero,
     actions,
     d.summary ? el('p', { class: 'v-summary' }, d.summary) : null,
     d.genres?.length ? el('div', { class: 'muted v-genres' }, d.genres.join(' · ')) : null,
+    extras.childElementCount ? extras : null,
   );
 
   if (d.kind === 'show' && d.seasons?.length) {

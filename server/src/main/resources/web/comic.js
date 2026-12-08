@@ -34,7 +34,7 @@ export async function open(ctx) {
   const who = ctx.user || '';
   const modeKey = `unison.comic.panels.${who}`, stopKey = `unison.comic.stop.${who}.${id}`;
   const S = {
-    mode: lsGet(modeKey) === '1', pv: null, scene: { pages: [0], stops: [] }, els: [], pan: null, panTry: 0, panDue: false, panBusy: false, placePage: d.position?.page ?? null, clickT: 0, animT: 0, first: null,
+    mode: lsGet(modeKey) !== '0', pv: null, scene: { pages: [0], stops: [] }, els: [], pan: null, panTry: 0, panDue: false, panBusy: false, placePage: d.position?.page ?? null, clickT: 0, animT: 0, first: null,
     dir: d.direction === 'rtl' ? 'rtl' : 'ltr', fit: lsGet('unison.comic.fit') === 'width' ? 'width' : 'height', spreadPref: lsGet('unison.comic.spread'),
     anchor: 0, pages: [0], painted: -1, token: 0, loads: new Map(), base: d.position?.updated || 0, want: null, saving: false, again: false, asking: false, dismissed: null,
     high: -1, end: false, menu: false, dead: false, nextLabel: '', dlg: null, lastTwo: null,

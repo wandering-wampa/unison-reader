@@ -29,7 +29,7 @@ const UI_STYLES = [
   { id: 'default', name: 'Default', sub: 'Warm Reading Room & Night Room', dots: ['#FBF6EA', '#064D73'] },
   { id: 'stage', name: 'Stage', sub: 'Full-bleed cinema hero & landscape rails', dots: ['#070709', '#E8B954'] },
   { id: 'index', name: 'Index', sub: 'Editorial broadsheet, left sidebar & hairlines', dots: ['#F7F5EF', '#CF3721'] },
-  { id: 'deck', name: 'Deck', sub: 'Scandinavian modular Bento tiles & charts', dots: ['#ECEAE4', '#2A6B53'] },
+  { id: 'deck', name: 'Deck', sub: 'Soft modular tiles & poster shelves', dots: ['#ECEAE4', '#2A6B53'] },
   { id: 'kinetic', name: 'Kinetic', sub: 'Broadcast hardware decks & monospace specs', dots: ['#101012', '#FF5B29'] },
   { id: 'atmos', name: 'Atmos', sub: 'Ambient frosted glass island & carousel', dots: ['#090D18', '#38BDF8'] },
   { id: 'lounge', name: 'Lounge', sub: 'Screening room split hero & marquee sheet', dots: ['#0E0A0C', '#E04E5F'] },
@@ -911,7 +911,7 @@ async function comicSeriesPage(id, folder = "") {
 }
 let comicModule = null;
 async function openComic(id, at) {
-  if (!comicModule) comicModule = await import('/comic.js?v=6');
+  if (!comicModule) comicModule = await import('/comic.js?v=7');
   const user = (store.user || (await api('/api/me').catch(() => ({}))).user)?.name || '';
   await comicModule.open({ el, api, id, at, user, sessions, ago: places.ago, send: sendKeepalive, issueNo, issueText });
 }
@@ -1626,12 +1626,12 @@ async function openWatch(parts) {
   const st = await videoStatus();
   if (!st?.enabled) { location.replace('#/shelf'); return; }
   drawVideoSwitch(true);
-  if (!videoModule) videoModule = await import('/video.js?v=6');
+  if (!videoModule) videoModule = await import('/video.js?v=7');
   const setWatchTab = key => {
     $('#watchNav')?.querySelectorAll('[data-wtab]').forEach(a => a.classList.toggle('on', a.dataset.wtab === key));
   };
   await videoModule.renderWatch(parts, {
-    api, show, setWatchTab, sendKeepalive, token: () => store.token, getStyle: () => uiStyle.get(),
+    api, show, setWatchTab, sendKeepalive, token: () => store.token,
     askConflict: async (title, remoteAt, localAt, by) => {
       const where = by ? ` on ${by}` : '';
       return await askBox({ title: `Two places in ${title}`, body: `Another device${where} is at ${remoteAt}. This browser is at ${localAt}.`, ok: 'Go there', cancel: 'Stay here' });

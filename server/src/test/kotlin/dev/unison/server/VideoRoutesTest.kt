@@ -407,6 +407,13 @@ class VideoRoutesTest {
                 assertEquals(1, movies.size)
                 val id = movies[0].jsonObject["id"]!!.jsonPrimitive.content
                 assertEquals("Big Buck Bunny", movies[0].jsonObject["title"]!!.jsonPrimitive.content)
+                val recent = json.parseToJsonElement(
+                    client.get("/api/video/home") { header(HttpHeaders.Authorization, "Bearer ${w.adminToken}") }.bodyAsText(),
+                ).jsonObject["recentlyAdded"]!!.jsonArray.map { it.jsonObject }
+                assertEquals(2, recent.size)
+                val episode = recent.single { it["kind"]!!.jsonPrimitive.content == "episode" }
+                assertEquals("Demo Show", episode["showTitle"]!!.jsonPrimitive.content)
+                assertEquals("S1 E1 · Pilot", episode["subtitle"]!!.jsonPrimitive.content)
 
                 val play = json.parseToJsonElement(
                     client.post("/api/video/items/$id/play") {
