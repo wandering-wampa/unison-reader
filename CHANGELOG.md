@@ -2,6 +2,12 @@
 
 Versions before 0.11.0 were not published: the first release in this repository is 0.11.0. They are listed for the record.
 
+## 0.17.0 (2026-12-07)
+
+- Theater Home, the movie grid, and title pages have updated layouts across all seven themes on Android and the web. You can browse recently added titles from Home. On Android, the Library/Theater switch now animates between modes.
+- Android adds three audiobook home screen widgets. Choose Pixel Player for playback controls, Cover Tile for the cover art, or Listening Strip for a compact horizontal layout.
+- Comics open in panel mode by default on Android and the web. Covers and pages without a usable split still open as whole pages. Servers with the optional Inkwell model installed automatically take a second look at difficult pages. See the [server guide](docs/SERVER.md).
+
 ## 0.16.0 (2026-12-04)
 
 - **Theater mode (Stage 1)**: added a strictly separated `Library | Theater` mode switcher on Android and Web for browsing and watching movies, TV shows, and collections without mixing video into Library mode or books into Theater mode. Backed by Plex (`UNISON_VIDEO_BACKEND=plex`, `UNISON_PLEX_URL`, `UNISON_PLEX_TOKEN`) or a local video folder, with per-user watch history, pinned collection rails, Theater stats, search, spoiler blur for unwatched episodes, a Media3 cinema player on Android, and an HLS cinema player on Web with audio and subtitle track selection.

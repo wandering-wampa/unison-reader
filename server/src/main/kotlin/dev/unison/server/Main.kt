@@ -143,5 +143,5 @@ fun main() {
 
 object Version {
     // Kept in step with the app's version at each release.
-    const val NAME = "0.16.0"
+    const val NAME = "0.17.0"
 }
