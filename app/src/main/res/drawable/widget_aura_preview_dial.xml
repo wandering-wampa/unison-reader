@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="124dp" android:height="124dp" android:viewportWidth="280" android:viewportHeight="280">
+    <!-- Track ring -->
+    <path android:strokeColor="#30FFFFFF" android:strokeWidth="12" android:pathData="M140,26a114,114 0,1 1,-0.1 0z" />
+    <!-- 42% luminous progress arc -->
+    <path android:strokeColor="#2ED3D6" android:strokeWidth="12" android:strokeLineCap="round" android:pathData="M140,26A114,114 0,0 1,195 240" />
+    <path android:fillColor="#FFFFFF" android:pathData="M195,234.5a5.5,5.5 0,1 0,0.1 0z" />
+    <!-- Circular cover art preview -->
+    <path android:fillColor="#1A3540" android:pathData="M140,48a92,92 0,1 0,0.1 0z" />
+    <path android:fillColor="#FFAA76" android:pathData="M172,78a20,20 0,1 0,0.1 0z" />
+    <path android:strokeColor="#99C9BA" android:strokeWidth="2.2" android:pathData="M62,146c36,24 44,-18 82,0s42,8 70,-4 M62,160c36,24 44,-18 82,0s42,8 70,-4 M68,174c34,22 42,-16 78,0s40,6 64,-4 M82,188c28,16 36,-12 64,0s34,4 50,-4" />
+    <path android:strokeColor="#58FFFFFF" android:strokeWidth="2" android:pathData="M140,48a92,92 0,1 0,0.1 0z" />
+</vector>

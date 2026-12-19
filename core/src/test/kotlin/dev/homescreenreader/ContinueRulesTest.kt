@@ -67,4 +67,25 @@ class ContinueRulesTest {
         val items = ContinueRules.pick(listOf(c("pair", true, true, passage = false, place = true, read = now, listen = now - hour)))
         assertEquals(listOf("listening"), kinds(items))
     }
+
+    @Test fun continueBooksParsesRemoteBookItemsAndSkipsComics() {
+        val json = """
+            {
+              "items": [
+                {"kind":"listening","updated":200,"book":{"work":"w1","title":"Book One","author":"Author A","hasEbook":true,"hasAudio":true,"audioCover":true,"passage":100,"passages":200,"audio":50000,"duration":100000,"percent":50,"readAt":0,"listenAt":200},"comic":null},
+                {"kind":"reading","updated":150,"book":{"work":"w2","title":"Book Two","author":"Author B","hasEbook":true,"hasAudio":false,"audioCover":false,"passage":10,"passages":1000,"audio":0,"duration":0,"percent":1,"readAt":150,"listenAt":0},"comic":null},
+                {"kind":"comic","updated":100,"book":null,"comic":{"issue":"c1"}}
+              ]
+            }
+        """.trimIndent()
+        val books = ServerClient.continueBooks(json)
+        assertEquals(listOf("w1", "w2"), books.map { it.work })
+        assertEquals(true, books[0].audioCover)
+        assertEquals(50000L, books[0].audio)
+        assertEquals(150L, books[1].readAt)
+
+        val picked = ContinueRules.pick(books.map { ContinueRules.Candidate(it.work, it.hasEbook, it.hasAudio, it.passage > 0, it.audio > 0, it.readAt, it.listenAt) })
+        assertEquals(listOf("w2", "w1"), picked.map { it.id })
+        assertEquals(listOf("reading", "listening"), kinds(picked))
+    }
 }

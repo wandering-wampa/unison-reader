@@ -2,6 +2,13 @@
 
 Versions before 0.11.0 were not published: the first release in this repository is 0.11.0. They are listed for the record.
 
+## 0.18.0 (2026-12-19)
+
+- Book pages on the web and Android now offer one-click companion requests directly on single-format books (`Request audiobook` on an ebook-only page, `Request ebook` on an unpaired audiobook page), flipping to `✓ Audiobook requested` / `✓ Ebook requested` when an open wanted request matches (`GET /api/works/{id}` returns `pendingRequest`, skipping works marked audio-only).
+- Book page actions are condensed on both web and Android: unshelved books show `Add to my shelf` as the primary button (switching to `Read` / `Listen` once shelved), while secondary actions (`Want to read`, `Collections`, `Download for offline`, `Remove from my shelf`, `Read/Listen now`, `Edit details`) sit in a `⋯` options menu.
+- Android Home continue cards now show books started on another device from `GET /api/me/continue` even before they are downloaded locally.
+- Android adds five more audiobook home-screen widget styles: Ambient Poster, Aura Dial, Liquid Glass Bar, Cinema Poster and Glow Tile.
+
 ## 0.17.0 (2026-12-07)
 
 - Theater Home, the movie grid, and title pages have updated layouts across all seven themes on Android and the web. You can browse recently added titles from Home. On Android, the Library/Theater switch now animates between modes.

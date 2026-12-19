@@ -1425,17 +1425,25 @@ class MainActivity : AppCompatActivity() {
 
     /** Home: what you are reading or listening to, what you have queued, and what you have finished. */
     private fun renderShelf(content: LinearLayout) {
-        val books = shelfBooks(db.books())
+        val local = db.books()
+        val books = shelfBooks(local)
         val reading = books.reading
         // The continue cards: the book read last, the book listened to last and the comic, newest first (see continueCards).
         refreshContinueIfStale()
-        val cards = continueCards(reading)
-        listeningCardBookId = cards.firstOrNull { it.kind == "listening" || it.kind == "both" }?.book?.id; refreshMiniBar()
+        val cards = continueCards(reading, local)
+        listeningCardBookId = cards.firstOrNull { it.kind == "listening" || it.kind == "both" }?.let { it.book?.id ?: it.remoteBook?.let { r -> Server.bookId(r.work) } }; refreshMiniBar()
         // Three cards share the height there is (see ContinueFit); one or two keep their size.
         val squeeze = if (cards.size == 3) Squeeze(ui) else null
         if (cards.isNotEmpty()) {
             if (squeeze != null) squeeze.space(content, 20, 8) else ui.space(content, 20)
-            cards.forEachIndexed { i, c -> if (i > 0) { if (squeeze != null) squeeze.space(content, 10, 6, share = true) else ui.space(content, 10) }; if (c.comic != null) comicScreens.card(content, c.comic, squeeze) else bookCard(content, c, squeeze) }
+            cards.forEachIndexed { i, c ->
+                if (i > 0) { if (squeeze != null) squeeze.space(content, 10, 6, share = true) else ui.space(content, 10) }
+                when {
+                    c.comic != null -> comicScreens.card(content, c.comic, squeeze)
+                    c.book != null -> bookCard(content, c, squeeze)
+                    c.remoteBook != null -> remoteBookCard(content, c, squeeze)
+                }
+            }
         }
         val afterCards = content.childCount
         if (state.serverUrl.isNotBlank()) {
@@ -1516,20 +1524,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** One continue card of Home: a book (`book`, kind `reading`, `listening` or `both`) or a comic (`comic`, kind `comic`). `readLast` says, for `both`, that the book was read more recently than listened to. */
-    private class HomeCard(val kind: String, val updated: Long, val book: Book? = null, val comic: ServerClient.ComicContinueItem? = null, val readLast: Boolean = true)
+    /** One continue card of Home: a local book (`book`), a remote server book not yet on this device (`remoteBook`), or a comic (`comic`). `readLast` says, for `both`, that the book was read more recently than listened to. */
+    private class HomeCard(val kind: String, val updated: Long, val book: Book? = null, val comic: ServerClient.ComicContinueItem? = null, val readLast: Boolean = true, val remoteBook: ServerClient.BookContinueItem? = null)
 
     /**
-     * The cards Home shows, newest first. The books are picked by [ContinueRules] from the unfinished, begun books on this phone,
-     * each with the later of the time the server last saw it read or listened to (the answer kept from `GET /api/me/continue`)
-     * and the time this phone moved it (`readAt` for the reader's own page turns, `listened` for playing). With no answer ever
-     * kept (an older server) a begun book with no stamp of its own takes the time its place last moved. The comic is the kept offer.
+     * The cards Home shows, newest first. The books are picked by [ContinueRules] from the unfinished, begun books on this phone
+     * together with any remote books offered by `GET /api/me/continue` that are not kept here yet (so a second device sees the
+     * same reading and listening progress right away). Local books take the later of the server's time and this device's own
+     * (`readAt` for page turns, `playedAt` for listening). The comic is the kept offer.
      */
-    private fun continueCards(shelved: List<Book>): List<HomeCard> {
-        TestHooks.current?.homeCards(db.books())?.let { given -> return given.map { HomeCard(it.kind, it.updated, it.book, it.comic) } }
-        val times = state.continueAnswer?.let { runCatching { ServerClient.continueTimes(it) }.getOrNull() }
+    private fun continueCards(shelved: List<Book>, local: List<Book> = db.books()): List<HomeCard> {
+        TestHooks.current?.homeCards(local)?.let { given -> return given.map { HomeCard(it.kind, it.updated, it.book, it.comic) } }
+        val answer = state.continueAnswer
+        val times = answer?.let { runCatching { ServerClient.continueTimes(it) }.getOrNull() }
+        val remoteBooks = answer?.let { runCatching { ServerClient.continueBooks(it) }.getOrNull() }.orEmpty()
         val moved = (serverShelf ?: emptyList()).associate { Server.bookId(it.work) to (it.position?.updated ?: 0L) }
-        val byId = HashMap<String, Book>(); val stamps = HashMap<String, Pair<Long, Long>>()
+        val byId = HashMap<String, Book>(); val remoteById = HashMap<String, ServerClient.BookContinueItem>()
+        val stamps = HashMap<String, Pair<Long, Long>>()
         val candidates = shelved.mapNotNull { b ->
             val hasText = b.passages.isNotEmpty(); val hasAudio = b.tracks.isNotEmpty()
             val placeText = state.passage(b.id) > 0; val placeAudio = state.audio(b.id) > 0
@@ -1543,10 +1554,96 @@ class MainActivity : AppCompatActivity() {
             }
             byId[b.id] = b; stamps[b.id] = read to listen
             ContinueRules.Candidate(b.id, hasText, hasAudio, placeText, placeAudio, read, listen)
+        }.toMutableList()
+        val localById = local.associateBy { it.id }
+        for (rb in remoteBooks) {
+            val id = Server.bookId(rb.work)
+            if (id in byId || id in remoteById) continue
+            if (state.finished(id) > 0) continue
+            if (id in localById && !state.onShelf(id) && state.shelfOwed(id)) continue
+            remoteById[id] = rb; stamps[id] = rb.readAt to rb.listenAt
+            candidates.add(ContinueRules.Candidate(id, rb.hasEbook, rb.hasAudio, rb.passage > 0, rb.audio > 0, rb.readAt, rb.listenAt))
         }
-        val cards = ContinueRules.pick(candidates).map { HomeCard(it.kind, it.updated, byId[it.id], readLast = (stamps[it.id]?.let { (r, l) -> r >= l } ?: true)) }.toMutableList()
+        val cards = ContinueRules.pick(candidates).map {
+            val localBook = byId[it.id]
+            HomeCard(it.kind, it.updated, localBook, readLast = (stamps[it.id]?.let { (r, l) -> r >= l } ?: true), remoteBook = if (localBook == null) remoteById[it.id] else null)
+        }.toMutableList()
         comicScreens.continueOffer()?.let { cards.add(HomeCard("comic", it.updated, comic = it)) }
         return cards.sortedByDescending { it.updated }
+    }
+
+    /** Cover for a remote Continue book: cached from the server the first time it is shown. */
+    private fun remoteContinueCover(item: ServerClient.BookContinueItem, listening: Boolean): CoverSlot {
+        val slot = CoverSlot(ui, 76, 114, Gravity.TOP, fitHeight = true).apply { contentDescription = "Cover of ${item.title}" }
+        val audio = listening && item.audioCover
+        val path = if (audio) "/api/works/${item.work}/cover?kind=audio" else "/api/works/${item.work}/cover"
+        val file = File(cacheDir, if (audio) "covers/${item.work}-audio.jpg" else "covers/${item.work}.jpg")
+        if (file.isFile) slot.showFile(file)
+        else {
+            slot.showPlaceholder(ui.coverTitle(item.title, 12f, 8, 10, 4))
+            Server.client(state)?.let { client ->
+                coverPool.execute {
+                    if (!slot.isAttachedToWindow && slot.parent == null) return@execute
+                    runCatching { if (!file.isFile) client.download(path, file) }
+                    if (file.isFile) runOnUiThread { if (!gone() && (slot.isAttachedToWindow || slot.parent != null)) slot.showFile(file) }
+                }
+            }
+        }
+        return slot
+    }
+
+    /** Brings a remote Continue book onto this device in streaming mode (no audio download) and opens it straight into the reader or player. */
+    private fun openRemoteContinue(item: ServerClient.BookContinueItem, listen: Boolean, busy: (Boolean) -> Unit) {
+        val id = Server.bookId(item.work)
+        val existing = db.load(id)
+        if (existing != null) {
+            if (!state.onShelf(existing.id)) state.addToShelf(existing.id)
+            withCurrentPlace(existing, busy) { if (listen) { state.active = existing.id; playerScreen(existing) } else showReader(existing) }
+            return
+        }
+        if (placeAsked || !fetching.add(item.work)) return
+        placeAsked = true; busy(true)
+        kotlin.concurrent.thread {
+            val result = runCatching {
+                val client = Server.client(state) ?: error("Not connected to a server")
+                val work = serverWorks?.firstOrNull { it.id == item.work } ?: client.detail(item.work).work
+                Server.add(this, work, download = false).also { state.addToShelf(it.id) }
+            }
+            runOnUiThread {
+                placeAsked = false; fetching.remove(item.work); busy(false)
+                if (gone()) return@runOnUiThread
+                result.onSuccess { book ->
+                    if (listen) { state.active = book.id; playerScreen(book) } else showReader(book)
+                }.onFailure { note("Could not open ${item.title}: ${it.message}") }
+            }
+        }
+    }
+
+    /** A remote book's continue card (not yet kept on this device): tapping its button streams it from the server and opens right at the synced place. */
+    private fun remoteBookCard(content: LinearLayout, c: HomeCard, squeeze: Squeeze? = null) {
+        val r = c.remoteBook!!
+        val label = when (c.kind) { "reading" -> "READING"; "listening" -> "LISTENING"; else -> "READING AND LISTENING" }
+        val byText = Figures.percent(r.passage, r.passages)
+        val byAudio = Figures.percent(r.audio, r.duration)
+        val percent = when (c.kind) { "reading" -> byText; "listening" -> byAudio; else -> if (r.passages > 0 && r.passage > 0) byText else byAudio }
+        val cover = remoteContinueCover(r, c.kind == "listening").apply { elevation = dp(3).toFloat(); isClickable = true; contentDescription = "Open ${r.title}"; setOnClickListener { openWork(r.work) } }
+        val figures: View = if (c.kind == "reading") ui.text("$percent%", 12f).apply { setTextColor(ui.muted) }
+            else ui.dotted(listOfNotNull("$percent%", if (r.duration > 0) clockish((r.duration - r.audio).coerceAtLeast(0)) + " left" else null).joinToString("  ·  "), 12f).apply { setTextColor(ui.muted); maxLines = 2 }
+        fun button(text: String, primary: Boolean, description: String, listen: Boolean): MaterialButton {
+            lateinit var go: MaterialButton
+            go = ui.cardButton(text, primary, description) { openRemoteContinue(r, listen) { go.text = if (it) "Opening…" else text } }
+            return go
+        }
+        val both = c.kind == "both"
+        val read = { button(if (both) "Read" else "Continue reading", c.kind == "reading" || c.readLast, if (both) "Read ${r.title}" else "Continue reading ${r.title}", false) }
+        if (both) {
+            val pair = ui.buttonRow(equal = true, minHeight = 48, gap = 12)
+            pair.addView(read()); pair.addView(button("Listen", !c.readLast, "Listen to ${r.title}", true))
+            content.addView(ui.continueCard(cover, label, r.title, r.author, percent, figures, null, pair, squeeze), LinearLayout.LayoutParams(-1, -2))
+        } else {
+            val go = if (c.kind == "reading") read() else button("Continue listening", true, "Continue listening ${r.title}", true)
+            content.addView(ui.continueCard(cover, label, r.title, r.author, percent, figures, go, null, squeeze), LinearLayout.LayoutParams(-1, -2))
+        }
     }
 
     /** A book's card: Reading, Listening, or both with a Read and a Listen button across the card. */

@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@android:id/background"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_aura_preview_bg"
+    android:clipToOutline="true">
+
+    <ImageView
+        android:id="@+id/widget_backdrop"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:importantForAccessibility="no"
+        android:scaleType="centerCrop" />
+
+    <ImageView
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@drawable/widget_ambient_rim"
+        android:importantForAccessibility="no" />
+
+    <FrameLayout
+        android:id="@+id/widget_content"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:padding="9dp">
+
+        <FrameLayout
+            android:id="@+id/widget_open"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:paddingTop="12dp"
+            android:paddingBottom="24dp">
+            <ImageView
+                android:id="@+id/widget_cover"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:importantForAccessibility="no"
+                android:scaleType="fitCenter"
+                android:src="@drawable/widget_aura_preview_dial" />
+        </FrameLayout>
+
+        <TextView
+            android:id="@+id/widget_percent"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|start"
+            android:background="@drawable/widget_glass_badge"
+            android:fontFamily="sans-serif-medium"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:paddingHorizontal="7dp"
+            android:paddingVertical="2.5dp"
+            android:text="@string/widget_sample_percent"
+            android:textColor="#F4FFFFFF"
+            android:textSize="10dp"
+            tools:ignore="SpUsage" />
+
+        <TextView
+            android:id="@+id/widget_time_left"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|end"
+            android:fontFamily="sans-serif-medium"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:paddingHorizontal="3dp"
+            android:paddingVertical="2.5dp"
+            android:text="@string/widget_sample_compact_left"
+            android:textColor="#CCFFFFFF"
+            android:textSize="10dp"
+            tools:ignore="SpUsage" />
+
+        <TextView
+            android:id="@+id/widget_title"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|start"
+            android:layout_marginStart="3dp"
+            android:layout_marginEnd="46dp"
+            android:layout_marginBottom="4dp"
+            android:ellipsize="end"
+            android:fontFamily="sans-serif-medium"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:text="@string/widget_sample_title"
+            android:textColor="#F2FFFFFF"
+            android:textSize="11.5sp" />
+
+        <FrameLayout
+            android:id="@+id/widget_play"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:layout_gravity="bottom|end"
+            android:contentDescription="@string/widget_play">
+            <ImageView
+                android:id="@+id/widget_play_icon"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:layout_gravity="center"
+                android:background="@drawable/widget_aura_play"
+                android:backgroundTint="#2ED3D6"
+                android:importantForAccessibility="no"
+                android:padding="9dp"
+                android:src="@drawable/ic_widget_play_mono"
+                android:tint="#062430"
+                tools:ignore="UseAppTint" />
+        </FrameLayout>
+    </FrameLayout>
+
+    <include
+        layout="@layout/widget_idle_dark"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+</FrameLayout>

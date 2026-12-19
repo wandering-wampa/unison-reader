@@ -244,6 +244,13 @@ class ServerClient(base: String, private val token: String, private val device: 
     class ComicIssueDetail(val issue: ComicIssueRow, val summary: String, val writers: String, val error: String, val series: String, val seriesName: String, val direction: String, val previous: String?, val next: String?, val position: ComicPlace)
     /** What Home may offer: `page` from 0, `updated` the server time of the place. */
     data class ComicContinueItem(val issue: String, val series: String, val seriesName: String, val numberLabel: String, val title: String, val writers: String, val page: Int, val pages: Int, val updated: Long)
+    /** A book Home may offer from `GET /api/me/continue`, even when not kept on this device yet. */
+    data class BookContinueItem(
+        val work: String, val title: String, val author: String,
+        val hasEbook: Boolean, val hasAudio: Boolean, val audioCover: Boolean,
+        val passage: Int, val passages: Int, val audio: Long, val duration: Long,
+        val percent: Int, val readAt: Long, val listenAt: Long,
+    )
     /**
      * One comic on My shelf, as `GET /api/me/comics/shelf` gives it (see ComicShelf.kt on the server): `kind` is "series", "issue" or "issues" (a folder of two or more shelved issues of a series, with `members`), `id` that series' or issue's id,
      * `state` "queued", "reading" or "finished", `cover` the issue whose cover to draw; a series has `issues` (readable), `read`, `next` and `nextIndex` (from 1, 0 when
@@ -385,6 +392,21 @@ class ServerClient(base: String, private val token: String, private val device: 
             // `times` names every begun book; an older answer has only the books of its items.
             val a = o.optJSONArray("times") ?: org.json.JSONArray().also { r -> o.optJSONArray("items")?.let { items -> for (i in 0 until items.length()) items.getJSONObject(i).optJSONObject("book")?.let { r.put(it) } } }
             (0 until a.length()).associate { i -> a.getJSONObject(i).let { b -> b.getString("work") to (b.optLong("readAt") to b.optLong("listenAt")) } }
+        }
+        /** From the answer of GET /api/me/continue: the book items the server offers for Home, including works not yet on this device. */
+        fun continueBooks(json: String): List<BookContinueItem> {
+            val a = JSONObject(json).optJSONArray("items") ?: return emptyList()
+            val out = ArrayList<BookContinueItem>()
+            for (i in 0 until a.length()) {
+                val b = a.getJSONObject(i).optJSONObject("book") ?: continue
+                out.add(BookContinueItem(
+                    b.getString("work"), b.optString("title"), b.optString("author"),
+                    b.optBoolean("hasEbook"), b.optBoolean("hasAudio"), b.optBoolean("audioCover"),
+                    b.optInt("passage"), b.optInt("passages"), b.optLong("audio"), b.optLong("duration"),
+                    b.optInt("percent"), b.optLong("readAt"), b.optLong("listenAt"),
+                ))
+            }
+            return out
         }
         fun comicLibrary(json: String): ComicLibrary = JSONObject(json).let { o -> o.getJSONArray("series").let { a -> ComicLibrary(o.optBoolean("enabled"), List(a.length()) { comicSeriesRow(a.getJSONObject(it)) }) } }
         fun comicSeriesDetail(json: String): ComicSeriesDetail = JSONObject(json).let { o -> o.getJSONArray("issues").let { a -> ComicSeriesDetail(comicSeriesRow(o.getJSONObject("series")), List(a.length()) { comicIssueRow(a.getJSONObject(it)) }) } }

@@ -10,10 +10,24 @@
     <string name="cover_tile_description">Full cover art, percentage and playback controls.</string>
     <string name="listening_strip">Listening Strip</string>
     <string name="listening_strip_description">A one-row audiobook player with chapter and progress.</string>
+    <string name="ambient_poster">Ambient Poster</string>
+    <string name="ambient_poster_description">Full-bleed blurred cover backdrop with frosted glass playback controls.</string>
+    <string name="aura_dial">Aura Dial</string>
+    <string name="aura_dial_description">Compact circular cover medallion framed by a glowing radial progress ring.</string>
+    <string name="liquid_glass_bar">Liquid Glass Bar</string>
+    <string name="liquid_glass_bar_description">Slim blurred-cover one-row dock with glowing progress line and quick controls.</string>
+    <string name="cinema_poster">Cinema Poster</string>
+    <string name="cinema_poster_description">Edge-to-edge tall cover poster with floating glass badges and playback dock.</string>
+    <string name="glow_tile">Glow Tile</string>
+    <string name="glow_tile_description">Full-bleed square cover tile with frosted play button and glowing progress edge.</string>
     <string name="widget_audiobook">Unison · Audiobook</string>
     <string name="widget_open_library">Open library</string>
     <string name="widget_sample_title">The Tidal Atlas</string>
+    <string name="widget_sample_author">M. HARBOUR</string>
     <string name="widget_sample_chapter">Chapter 6 · The Sound</string>
+    <string name="widget_sample_time_left">2h 14m left</string>
+    <string name="widget_sample_compact_left">2h 14m</string>
+    <string name="widget_sample_bar_meta" formatted="false">Ch. 6 · 42% · 2h 14m left</string>
     <string name="widget_sample_strip" formatted="false">Ch. 6 · 42% complete</string>
     <string name="widget_sample_percent">42%</string>
     <string name="widget_play">Play audiobook</string>

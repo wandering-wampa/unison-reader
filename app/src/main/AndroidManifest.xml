@@ -55,6 +55,26 @@
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/listening_strip_info" />
         </receiver>
+        <receiver android:name=".AmbientPosterWidget" android:exported="true" android:label="@string/ambient_poster">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/ambient_poster_info" />
+        </receiver>
+        <receiver android:name=".AuraDialWidget" android:exported="true" android:label="@string/aura_dial">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/aura_dial_info" />
+        </receiver>
+        <receiver android:name=".LiquidGlassBarWidget" android:exported="true" android:label="@string/liquid_glass_bar">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/liquid_glass_bar_info" />
+        </receiver>
+        <receiver android:name=".CinemaPosterWidget" android:exported="true" android:label="@string/cinema_poster">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/cinema_poster_info" />
+        </receiver>
+        <receiver android:name=".GlowTileWidget" android:exported="true" android:label="@string/glow_tile">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/glow_tile_info" />
+        </receiver>
         <receiver android:name=".WidgetReceiver" android:exported="false" />
         <receiver android:name="androidx.media3.session.MediaButtonReceiver" android:exported="true"><intent-filter><action android:name="android.intent.action.MEDIA_BUTTON" /></intent-filter></receiver>
     </application>
