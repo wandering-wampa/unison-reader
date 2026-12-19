@@ -44,9 +44,11 @@ class ServerClient(base: String, private val token: String, private val device: 
         val coverVersion: Long = 0,
         /** The server has the audiobook's own picture (`/cover?kind=audio`). */
         val audioCover: Boolean = false,
+        /** Marked audio-only by an admin (no ebook to pair with). */
+        val audioOnly: Boolean = false,
     )
     class TrackInfo(val index: Int, val name: String, val duration: Long)
-    class Detail(val work: Work, val tracks: List<TrackInfo>, val chapters: List<Chapter>, val sentencesAligned: Int, val position: Position?)
+    class Detail(val work: Work, val tracks: List<TrackInfo>, val chapters: List<Chapter>, val sentencesAligned: Int, val position: Position?, val pendingRequest: Wanted? = null)
     /** `by`: the name of the device that saved it, empty when the server does not say. */
     class Position(val passage: Int, val audio: Long, val updated: Long, val by: String = "")
 
@@ -88,7 +90,7 @@ class ServerClient(base: String, private val token: String, private val device: 
         val o = JSONObject(text("/api/works/$id"))
         val tracks = o.getJSONArray("tracks").let { a -> List(a.length()) { i -> val t = a.getJSONObject(i); TrackInfo(t.getInt("index"), t.getString("name"), t.getLong("duration")) } }
         val chapters = o.getJSONArray("chapters").let { a -> List(a.length()) { i -> val c = a.getJSONObject(i); Chapter(c.getString("title"), c.getLong("start")) } }
-        return Detail(work(o.getJSONObject("work"), o.getString("shelf")), tracks, chapters, o.optInt("sentencesAligned"), o.optJSONObject("position")?.let(::position))
+        return Detail(work(o.getJSONObject("work"), o.getString("shelf")), tracks, chapters, o.optInt("sentencesAligned"), o.optJSONObject("position")?.let(::position), o.optJSONObject("pendingRequest")?.let(::wanted))
     }
 
     /** The server's parse of the ebook: its sentences and table of contents, which its alignment indexes. */
@@ -346,7 +348,7 @@ class ServerClient(base: String, private val token: String, private val device: 
         subtitle = w.optString("subtitle", ""), description = w.optString("description", ""), publishedYear = w.optString("publishedYear", ""),
         publisher = w.optString("publisher", ""), rating = w.optDouble("rating", 0.0), genres = strings(w.optJSONArray("genres")),
         series = w.optJSONArray("series")?.let { a -> List(a.length()) { i -> val s = a.getJSONObject(i); SeriesRef(s.getString("name"), if (s.isNull("sequence")) null else s.getDouble("sequence")) } } ?: emptyList(),
-        authors = strings(w.optJSONArray("authors")), narrators = strings(w.optJSONArray("narrators")), coverVersion = w.optLong("coverVersion"), audioCover = w.optBoolean("audioCover"),
+        authors = strings(w.optJSONArray("authors")), narrators = strings(w.optJSONArray("narrators")), coverVersion = w.optLong("coverVersion"), audioCover = w.optBoolean("audioCover"), audioOnly = w.optBoolean("audioOnly"),
     )
 
     private fun position(o: JSONObject) = Position(o.getInt("passage"), o.getLong("audio"), o.optLong("updated"), o.optString("by"))

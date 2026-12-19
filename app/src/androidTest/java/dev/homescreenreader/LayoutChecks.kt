@@ -57,6 +57,7 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
     private var client: ServerClient? = null
     private var book: Book? = null
     private var offPhone: ServerClient.Work? = null
+    private var offPhoneSingle: ServerClient.Work? = null
     private var authorName: String? = null
     private var seriesName: String? = null
     private var genreName: String? = null
@@ -344,16 +345,28 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
             hook.wanted = false
             go("work:${w.id}", 25)
         },
-        // The same page after "Want to read" is set: the label becomes "✓ Want to read" once the page is drawn (as it does when the server's list arrives or the button is pressed), which a fixed-size button did not re-measure for.
+        // The same page after "Want to read" is set: updates the lists line and menu state.
         Screen("work-want-to-read") {
             val w = needServer().let { offPhone ?: throw Skip("every work on the server is on this phone") }
             section("eBooks", "All")
             hook.wanted = false
             go("work:${w.id}", 25)
-            waitFor("the book page showed no Want to read button", 10) { hook.wantRefresh != null }
+            waitFor("the book page did not register wantRefresh", 10) { hook.wantRefresh != null }
             Thread.sleep(800)
             hook.wanted = true; main { hook.wantRefresh?.invoke() }
             Thread.sleep(500)
+        },
+        Screen("work-options", dialog = true) {
+            val w = needServer().let { offPhone ?: throw Skip("every work on the server is on this phone") }
+            section("eBooks", "All")
+            go("work:${w.id}", 25)
+            clickWhere("the Book options icon", 10) { it is ImageButton && it.contentDescription?.toString() == "Book options" }
+            awaitStray("Book options menu")
+        },
+        Screen("work-single-format") {
+            val w = needServer().let { offPhoneSingle ?: throw Skip("no single-format work off-phone on this server") }
+            section(if (w.hasEbook) "eBooks" else "Audiobooks", "All")
+            go("work:${w.id}", 25)
         },
         Screen("book-on-phone") { go("book:${(book ?: throw Skip("this install has no active book")).id}") },
         Screen("reader-controls-hidden") { reader(false) },
@@ -560,6 +573,7 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
                 w.genres.forEach { addData(it) }; w.series.forEach { addData(it.name, it.label) }; w.authors.forEach { addData(it) }; w.narrators.forEach { addData(it) }
             }
             offPhone = works.firstOrNull { Server.bookId(it.id) !in local }
+            offPhoneSingle = works.firstOrNull { Server.bookId(it.id) !in local && ((it.hasEbook && !it.hasAudio) || (it.hasAudio && !it.hasEbook && !it.audioOnly)) }
             offPhone?.let { w -> runCatching { cl.detail(w.id) }.getOrNull()?.let { d -> d.chapters.forEach { addData(it.title) }; d.tracks.forEach { addData(it.name) } } }
         }.onFailure { notes.add("the server's work list could not be fetched (${it.message}): library text is known only from this phone") }
         runCatching { val a = cl.authors("ebook"); authorName = a.firstOrNull()?.name; a.forEach { addData(it.name) } }

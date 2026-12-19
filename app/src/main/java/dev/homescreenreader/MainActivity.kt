@@ -1932,11 +1932,12 @@ class MainActivity : AppCompatActivity() {
         for (e in books.take(60)) entryRow(grid, e)
     }
 
-    internal fun pageHeader(body: LinearLayout, caption: String, back: () -> Unit) {
+    internal fun pageHeader(body: LinearLayout, caption: String, trailing: View? = null, back: () -> Unit) {
         backTarget = back
         val bar = ui.topRow()
         bar.addView(ui.icon("back", "Back") { goBack(back) })
         bar.addView(ui.caption(caption), LinearLayout.LayoutParams(0, -2, 1f))
+        if (trailing != null) bar.addView(trailing)
         body.addView(bar); ui.space(body, 18)
     }
 
@@ -2086,9 +2087,54 @@ class MainActivity : AppCompatActivity() {
         worksSeen[work.id] = work; arrive("work:${work.id}")
         current = null
         val localBook = db.load(Server.bookId(work.id))
+        val onShelf = localBook != null && state.onShelf(localBook.id)
         val workFmt = pickFormat(work.hasEbook, work.hasAudio)
+        val missingKind = when {
+            work.hasEbook && !work.hasAudio -> "audiobook"
+            work.hasAudio && !work.hasEbook && !work.audioOnly -> "ebook"
+            else -> null
+        }
+        var pendingReq: ServerClient.Wanted? = null
         val body = screen("")
-        pageHeader(body, "ON YOUR SERVER") { library() }
+        val listsLine = ui.text("", 13f).apply { gravity = Gravity.CENTER; setTextColor(ui.muted); visibility = View.GONE }
+        fun wanted() = TestHooks.current?.wanted() == true || serverLists?.firstOrNull { it.kind == "want" }?.works?.contains(work.id) == true
+        fun updateListsLine() {
+            val names = buildList {
+                if (!onShelf && wanted()) add("Want to read")
+                serverLists?.filter { it.kind == "list" && work.id in it.works }?.forEach { add(it.name) }
+            }
+            if (names.isEmpty()) listsLine.visibility = View.GONE
+            else { listsLine.text = "In ${names.joinToString(", ")}"; listsLine.visibility = View.VISIBLE }
+        }
+        val hasMenu = localBook != null || work.hasAudio || Server.client(state) != null
+        fun workOptions() {
+            val items = mutableListOf<Pair<String, () -> Unit>>()
+            if (localBook != null) {
+                if (onShelf) {
+                    items += "Remove from my shelf" to { shelfRemove(localBook.id); workDetail(work) }
+                } else {
+                    if (localBook.passages.isNotEmpty()) items += "Read now" to { showReader(localBook) }
+                    if (localBook.tracks.isNotEmpty()) items += "Listen now" to { state.active = localBook.id; details(localBook); playerScreen(localBook) }
+                }
+                items += "Book details" to { details(localBook) }
+            } else if (work.hasAudio) {
+                items += "Download for offline" to { addServerWork(work, true, toShelf = true) }
+            }
+            if (Server.client(state) != null) {
+                if (!onShelf) {
+                    items += (if (wanted()) "✓ Want to read" else "Want to read") to {
+                        val on = !wanted()
+                        onServer({ it.collect("want", work.id, on); it.collections() }) {
+                            serverLists = it; updateListsLine()
+                            note(if (on) "${work.title} is on Want to read" else "${work.title} is off Want to read")
+                        }
+                    }
+                }
+                items += "Collections" to { collectionsSheet(work.id, work.title) }
+            }
+            if (items.isNotEmpty()) choose(items.map { it.first }) { i -> items[i].second() }
+        }
+        pageHeader(body, "ON YOUR SERVER", trailing = if (hasMenu) ui.icon("more", "Book options") { workOptions() } else null) { library() }
         // From 600 dp wide the cover stands left and the title, facts and buttons right; narrower, the cover sits above them as it always did.
         val head = ui.sideBySide(600, gap = 28, centerStacked = true, stackGap = 22); val info = ui.column()
         head.addView(serverCover(work, 146, 218).apply { elevation = dp(5).toFloat() }, ViewGroup.MarginLayoutParams(dp(146), dp(218)))
@@ -2120,21 +2166,49 @@ class MainActivity : AppCompatActivity() {
         )
         if (facts.isNotEmpty()) info.addView(ui.dotted(facts.joinToString("  ·  "), 13f).apply { gravity = Gravity.CENTER; setTextColor(ui.muted) })
         ui.space(info, 8)
-        info.addView(ui.text(Entry(localBook, work).line, 13f).apply { gravity = Gravity.CENTER; setTextColor(if (work.shelf == "ready") ui.liveText else ui.muted) })
+        val statusLine = ui.text(Entry(localBook, work).line, 13f).apply { gravity = Gravity.CENTER; setTextColor(if (work.shelf == "ready") ui.liveText else ui.muted) }
+        info.addView(statusLine)
+        ui.space(info, 4)
+        info.addView(listsLine)
         ui.space(info, 20)
         val actions = ui.buttonRow(equal = true, minHeight = 54)
-        if (localBook != null) {
-            if (localBook.passages.isNotEmpty()) actions.addView(ui.button("Read", true) { showReader(localBook) }, LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginEnd = dp(8) })
-            if (localBook.tracks.isNotEmpty()) actions.addView(ui.button("Listen", false) { state.active = localBook.id; details(localBook); playerScreen(localBook) }, LinearLayout.LayoutParams(0, dp(54), 1f))
-            info.addView(actions); ui.space(info, 10)
-            info.addView(ui.button(if (state.onShelf(localBook.id)) "Remove from my shelf" else "Add to my shelf", false) { if (state.onShelf(localBook.id)) shelfRemove(localBook.id) else shelfAdd(localBook.id); workDetail(work) }, LinearLayout.LayoutParams(-1, dp(54)))
-            ui.space(info, 6)
-            info.addView(ui.button("Book details", false) { details(localBook) }, LinearLayout.LayoutParams(-1, dp(54)))
+        fun reqLabel(kind: String, requested: Boolean) = when {
+            requested && kind == "audiobook" -> "✓ Audiobook requested"
+            requested -> "✓ Ebook requested"
+            kind == "audiobook" -> "Request audiobook"
+            else -> "Request ebook"
+        }
+        var reqButton: TextView? = null
+        if (Server.client(state) != null && missingKind != null) {
+            reqButton = ui.button(reqLabel(missingKind, false), false) {
+                val b = reqButton ?: return@button
+                if (pendingReq != null) { wantedScreen(); return@button }
+                b.isEnabled = false
+                onServer({ it.ask(work.title, work.authors.firstOrNull().orEmpty().ifBlank { work.author }, missingKind, "") }, failed = { b.isEnabled = true }) { q ->
+                    b.isEnabled = true
+                    if (q.status == "wanted") {
+                        pendingReq = q
+                        b.text = reqLabel(missingKind, true)
+                        statusLine.text = if (missingKind == "audiobook") "Ebook only · audiobook requested" else "Audiobook only · ebook requested"
+                    }
+                    note(if (q.status == "arrived") "The library already has ${q.title}" else "${if (missingKind == "audiobook") "Audiobook" else "Ebook"} requested")
+                }
+            }
+        }
+        if (localBook != null && onShelf) {
+            if (localBook.passages.isNotEmpty()) actions.addView(ui.button("Read", true) { showReader(localBook) })
+            if (localBook.tracks.isNotEmpty()) actions.addView(ui.button("Listen", localBook.passages.isEmpty()) { state.active = localBook.id; details(localBook); playerScreen(localBook) })
+            if (reqButton != null) actions.addView(reqButton)
+            info.addView(actions)
+        } else if (localBook != null) {
+            actions.addView(ui.button("Add to my shelf", true) { shelfAdd(localBook.id); workDetail(work) })
+            if (reqButton != null) actions.addView(reqButton)
+            info.addView(actions)
         } else if (work.hasAudio || (work.hasEbook && work.ebookFormat == "epub")) {
             // Both halves synced, or one half alone: an ebook to read, an audiobook to listen to.
             val readable = work.hasEbook && work.ebookFormat == "epub"
-            actions.addView(ui.button("Add to my shelf", true) { addServerWork(work, false, toShelf = true) }, LinearLayout.LayoutParams(0, dp(54), 1f).apply { if (work.hasAudio) marginEnd = dp(8) })
-            if (work.hasAudio) actions.addView(ui.button("Download", false) { addServerWork(work, true, toShelf = true) }, LinearLayout.LayoutParams(0, dp(54), 1f))
+            actions.addView(ui.button("Add to my shelf", true) { addServerWork(work, false, toShelf = true) })
+            if (reqButton != null) actions.addView(reqButton)
             info.addView(actions)
             ui.space(info, 6)
             info.addView(ui.text(when {
@@ -2142,30 +2216,30 @@ class MainActivity : AppCompatActivity() {
                 work.shelf == "preparing" && work.status.startsWith("Failed: only") -> "Your server found too little of this book's text in the audiobook, so the text cannot follow the narration. The audiobook may be a different book or edition, or the book is not in English. You can still ${if (readable) "read it and listen to it" else "listen to it"}."
                 work.shelf == "preparing" && Server.isFailed(work.status) -> "Your server could not finish matching this book. You can still ${if (readable) "read it and listen to it" else "listen to it"}."
                 work.shelf == "preparing" -> "Your server is still matching the text to the audio. You can read and listen now; the text follows the narration for what is matched so far, and the rest arrives by itself."
-                !readable -> "The audiobook alone: your server has no ebook this app can read for it. Add streams the audio; Download keeps it on this device."
-                else -> "Add streams the audio from your server; Download keeps it on this device."
+                !readable -> "The audiobook alone: your server has no ebook this app can read for it. Add streams the audio; Download for offline is in ⋯."
+                else -> "Add streams the audio from your server; Download for offline is in ⋯."
             }, 12f).apply { gravity = Gravity.CENTER; setTextColor(ui.muted) })
         } else {
             info.addView(ui.text("This ebook is ${work.ebookFormat.ifBlank { "in a format" }.let { if (it == "in a format") it else "a ${it.uppercase()} file" }} this app cannot open: it reads EPUB.", 13f).apply { gravity = Gravity.CENTER; setTextColor(ui.muted) })
+            if (reqButton != null) { ui.space(info, 10); actions.addView(reqButton); info.addView(actions) }
         }
         if (Server.client(state) != null) {
-            // Want to read is for a book not picked up yet; collections take any book.
-            ui.space(info, 10)
-            val more = ui.buttonRow(equal = true, minHeight = 54)
-            var wantButton: TextView? = null
-            fun wanted() = TestHooks.current?.wanted() == true || serverLists?.firstOrNull { it.kind == "want" }?.works?.contains(work.id) == true
-            fun label() { wantButton?.text = if (wanted()) "✓ Want to read" else "Want to read" }
-            if (localBook == null || !state.onShelf(localBook.id)) {
-                wantButton = ui.button("Want to read", false) {
-                    val on = !wanted()
-                    onServer({ it.collect("want", work.id, on); it.collections() }) { serverLists = it; label(); note(if (on) "${work.title} is on Want to read" else "${work.title} is off Want to read") }
-                }
-                more.addView(wantButton, LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginEnd = dp(8) })
-            }
-            more.addView(ui.button("Collections", false) { collectionsSheet(work.id, work.title) }, LinearLayout.LayoutParams(0, dp(54), 1f))
-            info.addView(more); label(); TestHooks.current?.wantRefresh { label() }
+            updateListsLine()
+            TestHooks.current?.wantRefresh { updateListsLine() }
             // Quietly: a book's page opened without a connection says nothing about it.
-            onServer({ it.collections() }, quiet = true) { serverLists = it; label() }
+            onServer({ it.collections() }, quiet = true) { serverLists = it; if (routeNow() == "work:${work.id}") updateListsLine() }
+            if (missingKind != null) {
+                onServer({ it.detail(work.id) }, quiet = true) { d ->
+                    if (routeNow() != "work:${work.id}") return@onServer
+                    if (d.work.audioOnly || (d.work.hasAudio && d.work.hasEbook)) {
+                        reqButton?.visibility = View.GONE
+                    } else if (d.pendingRequest != null) {
+                        pendingReq = d.pendingRequest
+                        reqButton?.text = reqLabel(missingKind, true)
+                        statusLine.text = if (missingKind == "audiobook") "Ebook only · audiobook requested" else "Audiobook only · ebook requested"
+                    }
+                }
+            }
         }
         if (work.genres.isNotEmpty()) {
             ui.space(body, 16)
@@ -2294,9 +2368,41 @@ class MainActivity : AppCompatActivity() {
         info.addView(ui.text(b.author, 15f).apply { gravity = Gravity.CENTER; setTextColor(ui.muted) })
         if (b.narrator.isNotBlank()) { ui.space(info, 8); info.addView(ui.text("Read by ${b.narrator}", 12f).apply { gravity = Gravity.CENTER; setTextColor(ui.muted) }) }
         ui.space(info, 24)
-        val actions = ui.row()
-        if (b.passages.isNotEmpty()) actions.addView(ui.button("Read", true) { showReader(b) }, LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginEnd = dp(6) })
-        if (b.tracks.isNotEmpty()) actions.addView(ui.button("Listen", b.passages.isEmpty()) { playerScreen(b) }, LinearLayout.LayoutParams(0, dp(54), 1f))
+        val actions = ui.buttonRow(equal = true, minHeight = 54)
+        if (b.passages.isNotEmpty()) actions.addView(ui.button("Read", true) { showReader(b) })
+        if (b.tracks.isNotEmpty()) actions.addView(ui.button("Listen", b.passages.isEmpty()) { playerScreen(b) })
+        val serverWorkId = state.serverWork(b.id)
+        val cachedWork = serverWorkId?.let { id -> serverWorks?.firstOrNull { it.id == id } }
+        val missingKind = if (serverWorkId != null && Server.client(state) != null) when {
+            b.passages.isNotEmpty() && b.tracks.isEmpty() && cachedWork?.hasAudio != true -> "audiobook"
+            b.tracks.isNotEmpty() && b.passages.isEmpty() && cachedWork?.hasEbook != true && cachedWork?.audioOnly != true -> "ebook"
+            else -> null
+        } else null
+        if (serverWorkId != null && missingKind != null) {
+            var pendingReq: ServerClient.Wanted? = null
+            fun reqLabel(requested: Boolean) = when {
+                requested && missingKind == "audiobook" -> "✓ Audiobook requested"
+                requested -> "✓ Ebook requested"
+                missingKind == "audiobook" -> "Request audiobook"
+                else -> "Request ebook"
+            }
+            lateinit var reqBtn: TextView
+            reqBtn = ui.button(reqLabel(false), false) {
+                if (pendingReq != null) { wantedScreen(); return@button }
+                reqBtn.isEnabled = false
+                onServer({ it.ask(b.title, b.author, missingKind, "") }, failed = { reqBtn.isEnabled = true }) { q ->
+                    reqBtn.isEnabled = true
+                    if (q.status == "wanted") { pendingReq = q; reqBtn.text = reqLabel(true) }
+                    note(if (q.status == "arrived") "The library already has ${q.title}" else "${if (missingKind == "audiobook") "Audiobook" else "Ebook"} requested")
+                }
+            }
+            actions.addView(reqBtn)
+            onServer({ it.detail(serverWorkId) }, quiet = true) { d ->
+                if (routeNow() != "book:${b.id}") return@onServer
+                if (d.work.audioOnly || (d.work.hasAudio && d.work.hasEbook)) reqBtn.visibility = View.GONE
+                else if (d.pendingRequest != null) { pendingReq = d.pendingRequest; reqBtn.text = reqLabel(true) }
+            }
+        }
         info.addView(actions); ui.space(body, 24); ui.rule(body); ui.space(body, 12)
         body.addView(settingRow(if (state.onShelf(b.id)) "On my shelf" else "Not on my shelf", if (state.onShelf(b.id)) "Since ${java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM).format(java.util.Date(state.shelvedAt(b.id)))} · tap to remove" else "Tap to add it to what you are reading next", "book") { if (state.onShelf(b.id)) shelfRemove(b.id) else shelfAdd(b.id); details(b) })
         // An audiobook alone has no pages: its progress is the Audiobook row below.

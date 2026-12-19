@@ -163,4 +163,28 @@ class BookIdentityTest {
         assertFalse(BookIdentity.matches(work, "Dune (Illustrated)", listOf("Frank Herbert")))
         assertTrue(BookIdentity.matches(Work("book", "Book", "James S.A. Corey"), "Book", listOf("Corey, James S. A.")))
     }
+
+    @Test fun `pendingFor matches open companion requests for single-format works`() = library { catalog, lists ->
+        catalog.upsertWork("eb", "Bloodlines", "Chris Wraight", "bloodlines", "chriswraight")
+        catalog.setEbook("eb", "/ebooks/bloodlines.epub", "epub", 1, null, 1)
+        val ebWork = catalog.work("eb")!!
+        assertNull(lists.pendingFor(ebWork))
+        // An ebook-only request does not count as pending for an ebook-only work's missing audiobook.
+        val wrongKind = lists.addRequest(null, "Reader", "Bloodlines", "Chris Wraight", "", "ebook", "web")!!
+        assertNull(lists.pendingFor(ebWork))
+        lists.deleteRequest(wrongKind.id)
+        val audioReq = lists.addRequest(null, "Reader", "Bloodlines", "Chris Wraight", "", "audiobook", "web")!!
+        assertEquals(audioReq.id, lists.pendingFor(ebWork)?.id)
+        lists.setRequestStatus(audioReq.id, "declined")
+        assertNull(lists.pendingFor(ebWork))
+
+        // Audiobook-only work matches ebook or both requests unless marked audio-only.
+        catalog.upsertWork("ab", "Harbour Lights", "Jane Doe", "harbourlights", "janedoe")
+        catalog.setAudio("ab", "/audio/harbour", 1L, "", emptyList(), emptyList(), null)
+        val abWork = catalog.work("ab")!!
+        val ebReq = lists.addRequest(null, "Reader", "Harbour Lights", "Jane Doe", "", "ebook", "web")!!
+        assertEquals(ebReq.id, lists.pendingFor(abWork)?.id)
+        catalog.setAudioOnly("harbourlights", "janedoe", true)
+        assertNull(lists.pendingFor(catalog.work("ab")!!))
+    }
 }

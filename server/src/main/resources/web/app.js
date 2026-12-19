@@ -916,11 +916,45 @@ async function openComic(id, at) {
   await comicModule.open({ el, api, id, at, user, sessions, ago: places.ago, send: sendKeepalive, issueNo, issueText });
 }
 
+function bookMoreMenu(name, items) {
+  if (!items.length) return null;
+  const btn = el('button', { type: 'button', class: 'ghost icon more', 'aria-haspopup': 'menu', 'aria-expanded': 'false', 'aria-label': `More options for ${name}`, title: 'More options', html: '<span aria-hidden="true">⋯</span>' });
+  const wrap = el('div', { class: 'bmenu-wrap' }, btn);
+  btn.onclick = () => {
+    if (cardMenu?.btn === btn) return closeCardMenu(true);
+    closeCardMenu();
+    const nodes = items.map(it => it.href
+      ? el('a', { role: 'menuitem', class: 'ghost' + (it.on ? ' on' : ''), href: it.href, onclick: () => closeCardMenu() }, it.label)
+      : el('button', { type: 'button', role: 'menuitem', class: 'ghost' + (it.on ? ' on' : ''), onclick: async () => { closeCardMenu(); try { await it.run(); } catch (x) { toast(x.message); } } }, it.label));
+    const menu = el('div', { class: 'rmenu bmenu', role: 'menu' }, nodes);
+    menu.addEventListener('keydown', k => {
+      const bs = [...menu.querySelectorAll('[role="menuitem"]')], i = bs.indexOf(document.activeElement);
+      if (k.key === 'ArrowDown') { k.preventDefault(); bs[(i + 1) % bs.length].focus(); } else if (k.key === 'ArrowUp') { k.preventDefault(); bs[(i + bs.length - 1) % bs.length].focus(); } else if (k.key === 'Tab') closeCardMenu();
+    });
+    wrap.append(menu); btn.setAttribute('aria-expanded', 'true'); cardMenu = { menu, btn, wrap };
+    if (menu.getBoundingClientRect().right > window.innerWidth - 8) menu.classList.add('fromright');
+    nodes[0]?.focus();
+  };
+  return wrap;
+}
+
 async function bookPage(id) {
   const [d, mine, lists] = await Promise.all([detail(id, true), shelf(), collections()]);
   const w = d.work; const entry = mine.find(e => e.work === id);
   const wanted = !!lists.find(c => c.kind === 'want')?.works.includes(id); const inLists = lists.filter(c => c.kind === 'list' && c.works.includes(id));
   const want = async on => { try { await api(`/api/me/collections/want/works/${id}`, { method: on ? 'PUT' : 'DELETE' }); cache.lists = null; toast(on ? 'On Want to read' : 'Off Want to read'); bookPage(id); } catch (x) { toast(x.message); } };
+  const missingKind = w.hasEbook && !w.hasAudio ? 'audiobook' : (w.hasAudio && !w.hasEbook && !w.audioOnly ? 'ebook' : null);
+  const pendingReq = missingKind ? (d.pendingRequest || null) : null;
+  const requestCompanion = async btn => {
+    if (!missingKind || pendingReq) return;
+    btn.disabled = true;
+    try {
+      const made = await api('/api/requests', { method: 'POST', body: { title: w.title, author: w.authors?.[0] || w.author || '', kind: missingKind, note: '' } });
+      cache.details.delete(id);
+      toast(made.status === 'arrived' ? 'The library already has it' : `${missingKind === 'audiobook' ? 'Audiobook' : 'Ebook'} requested`);
+      bookPage(id);
+    } catch (x) { btn.disabled = false; toast(x.message); }
+  };
   await loadBookChapters(d);
   const marks = await api(`/api/me/marks/${id}`).catch(() => []);
   const pos = d.position; const pct = progressOf(w, pos);
@@ -931,7 +965,7 @@ async function bookPage(id) {
   if (w.series?.length) meta.push(el('div', { class: 'meta' }, 'Series: ', ...w.series.flatMap((s, i) => [i ? ', ' : '', el('a', { href: secHref(sectionFor(w), 'series', s.name) }, s.name + (s.sequence ? ` #${+s.sequence}` : ''))])));
   meta.push(el('div', { class: 'meta' }, [w.hasAudio ? fmtClock(w.duration) + ' of audio' : null, w.passages ? w.passages.toLocaleString() + ' sentences' : null, w.publishedYear || null, w.rating ? '★ ' + w.rating.toFixed(1) : null].filter(Boolean).join('  ·  ')));
   const failed = syncFailed(w), syncing = d.shelf === 'preparing' && !failed;
-  meta.push(el('div', { class: 'meta' }, w.audioOnly ? el('span', { class: 'good' }, el('span', { class: 'dot' }), 'Audio only · ready to listen') : d.shelf === 'ready' ? el('span', { class: 'good' }, el('span', { class: 'dot' }), `Synced · ${d.sentencesAligned.toLocaleString()} sentences matched`) : d.shelf === 'preparing' ? el('span', {}, el('span', { class: 'dot warn' }), syncLine(w), !failed && w.syncedPercent > 0 ? ` · ${d.units.filter(u => u.done).length} of ${d.units.length} chapters measured` : '') : el('span', {}, el('span', { class: 'dot off' }), w.hasAudio && w.hasEbook ? 'Not synced yet' : w.hasAudio ? 'Audiobook only · pair it with an ebook below' : 'Ebook only · an audiobook would pair')));
+  meta.push(el('div', { class: 'meta' }, w.audioOnly ? el('span', { class: 'good' }, el('span', { class: 'dot' }), 'Audio only · ready to listen') : d.shelf === 'ready' ? el('span', { class: 'good' }, el('span', { class: 'dot' }), `Synced · ${d.sentencesAligned.toLocaleString()} sentences matched`) : d.shelf === 'preparing' ? el('span', {}, el('span', { class: 'dot warn' }), syncLine(w), !failed && w.syncedPercent > 0 ? ` · ${d.units.filter(u => u.done).length} of ${d.units.length} chapters measured` : '') : el('span', {}, el('span', { class: 'dot off' }), w.hasAudio && w.hasEbook ? 'Not synced yet' : w.hasAudio ? (pendingReq ? 'Audiobook only · ebook requested' : store.user?.role === 'admin' ? 'Audiobook only · pair it with an ebook below' : 'Audiobook only · an ebook would pair') : (pendingReq ? 'Ebook only · audiobook requested' : 'Ebook only · an audiobook would pair'))));
   if (w.genres?.length) meta.push(el('div', { class: 'meta' }, ...w.genres.flatMap((g, i) => [i ? ' · ' : '', el('a', { href: secHref(sectionFor(w), 'genre', g) }, g)])));
   if (wanted || inLists.length) meta.push(el('div', { class: 'meta' }, 'In ', ...[...(wanted ? [lists.find(c => c.kind === 'want')] : []), ...inLists].flatMap((c, i) => [i ? ', ' : '', el('a', { href: listHref(c) }, c.name)])));
   if (store.user?.role === 'admin' && w.edited?.length) meta.push(el('div', { class: 'meta' }, `Details edited in Unison: ${w.edited.map(f => ({ publishedYear: 'year', description: 'about' })[f] || f).join(', ')}`));
@@ -961,6 +995,24 @@ async function bookPage(id) {
     pairBox = el('div', { class: 'box' }, el('span', { class: 'caption' }, 'Pair with an ebook'), el('p', { class: 'muted', style: 'margin:0 0 10px;font-size:14px' }, 'The scanner could not find this audiobook’s ebook by title and author. Pick it here and the server will pair them and sync.'), el('div', { class: 'inline' }, q), results);
     search();
   }
+  const menuItems = [];
+  if (!entry) {
+    menuItems.push({ label: wanted ? '✓ Want to read' : 'Want to read', on: wanted, run: () => want(!wanted) });
+    menuItems.push({ label: inLists.length ? `Collections · ${inLists.length}` : 'Collections', run: () => collectionsBox(w, lists, () => bookPage(id)) });
+    if (w.hasEbook) menuItems.push({ label: pos?.passage > 0 ? 'Continue reading' : 'Read now', href: `#/read/${id}` });
+    if (w.hasAudio) menuItems.push({ label: pos?.audio > 0 ? 'Continue listening' : 'Listen now', href: `#/listen/${id}/play` });
+  } else {
+    if (entry.state !== 'finished') menuItems.push({ label: 'Mark as finished', run: () => shelve('finished', Date.now()) });
+    else menuItems.push({ label: 'Mark as unfinished', run: () => shelve('reading') });
+    menuItems.push({ label: 'Remove from my shelf', run: unshelve });
+    menuItems.push({ label: inLists.length ? `Collections · ${inLists.length}` : 'Collections', run: () => collectionsBox(w, lists, () => bookPage(id)) });
+  }
+  if (store.user?.role === 'admin') menuItems.push({ label: 'Edit details', href: `#/book/${id}/edit` });
+  const reqBtn = missingKind
+    ? (pendingReq
+      ? el('a', { class: 'ghost on req-done', href: '#/wanted', title: 'View on the wanted list' }, missingKind === 'audiobook' ? '✓ Audiobook requested' : '✓ Ebook requested')
+      : el('button', { type: 'button', class: 'outline', onclick: e => requestCompanion(e.currentTarget) }, svg(missingKind === 'audiobook' ? 'phones' : 'book'), missingKind === 'audiobook' ? 'Request audiobook' : 'Request ebook'))
+    : null;
   show(
     el('div', { class: 'hero' }, coverOf(w),
       el('div', {},
@@ -969,13 +1021,11 @@ async function bookPage(id) {
         ...meta,
         pos && (pos.passage > 0 || pos.audio > 0) ? el('div', { class: 'progress' }, el('div', { class: 'l' }, el('span', {}, [here ? chapterName(here) : null, pos.audio ? fmtClock(pos.audio) : null].filter(Boolean).join(' · ') || 'Where you are'), el('span', {}, `${pct}% through your story`)), el('div', { class: 'bar' }, el('i', { style: `width:${pct}%` }))) : null,
         el('div', { class: 'actions' },
-          w.hasEbook ? el('a', { class: 'primary', href: `#/read/${id}` }, svg('book'), pos?.passage > 0 ? 'Continue reading' : 'Read') : null,
-          w.hasAudio ? el('a', { class: entry || !w.hasEbook ? 'primary' : 'outline', href: `#/listen/${id}/play` }, svg('phones'), pos?.audio > 0 ? 'Continue listening' : 'Listen') : null,
-          entry && entry.state !== 'finished' ? el('button', { class: 'ghost', onclick: unshelve }, 'Remove from my shelf') : entry ? el('button', { class: 'ghost', onclick: () => shelve('reading') }, 'Mark as unfinished') : el('button', { class: 'ghost', onclick: () => shelve('reading') }, 'Add to my shelf'),
-          entry && entry.state !== 'finished' ? el('button', { class: 'ghost', onclick: () => shelve('finished', Date.now()) }, 'Mark as finished') : null,
-          !entry ? el('button', { class: 'ghost' + (wanted ? ' on' : ''), 'aria-pressed': String(wanted), onclick: () => want(!wanted) }, wanted ? '✓ Want to read' : 'Want to read') : null,
-          el('button', { class: 'ghost', onclick: () => collectionsBox(w, lists, () => bookPage(id)) }, inLists.length ? `Collections · ${inLists.length}` : 'Collections'),
-          store.user?.role === 'admin' ? el('a', { class: 'ghost', href: `#/book/${id}/edit` }, 'Edit details') : null))),
+          !entry ? el('button', { type: 'button', class: 'primary', onclick: () => shelve('reading') }, 'Add to my shelf') : null,
+          entry && w.hasEbook ? el('a', { class: 'primary', href: `#/read/${id}` }, svg('book'), pos?.passage > 0 ? 'Continue reading' : 'Read') : null,
+          entry && w.hasAudio ? el('a', { class: w.hasEbook ? 'outline' : 'primary', href: `#/listen/${id}/play` }, svg('phones'), pos?.audio > 0 ? 'Continue listening' : 'Listen') : null,
+          reqBtn,
+          bookMoreMenu(w.title, menuItems)))),
     w.description ? el('div', { class: 'desc' }, el('div', { class: 'caption' }, 'About'), el('p', { style: 'margin-top:8px' }, w.description.replace(/<[^>]+>/g, ''))) : null,
     chapters.length > 1 ? el('div', { class: 'desc', style: 'max-width:640px;font-family:var(--sans);font-size:15px' }, el('div', { class: 'caption' }, `${chapters.length} chapters`),
       el('div', { class: 'list' }, chapters.map((c, i) => el('div', { class: 'row' + (here && here.index === i ? ' on' : ''), role: 'button', tabindex: '0', onclick: () => { location.hash = `#/listen/${id}`; player.open(id, { play: true, at: c.start }); } }, el('span', { class: 'n' }, i + 1), el('div', { class: 'grow' }, chapterName(c)), el('span', { class: 's' }, fmtClock(c.start)))))) : null,
@@ -1654,7 +1704,7 @@ async function route() {
       if (m.appearance && applyServerAppearance(m.appearance)) route();
     }).catch(() => { appearanceSynced = false; });
   }
-  closeWhoMenu();
+  closeWhoMenu(); closeCardMenu();
   comicsList().catch(x => console.warn('The comics list could not be loaded; the Comics tab stays as it was', x));
   videoStatus().catch(() => {});
   const parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);

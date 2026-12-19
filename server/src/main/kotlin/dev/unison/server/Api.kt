@@ -43,7 +43,7 @@ import kotlinx.serialization.json.Json
 import org.slf4j.event.Level
 
 @Serializable class Health(val version: String, val works: Int, val ready: Int, val preparing: Int, val missing: Int, val syncing: List<SyncService.Live>, val libraryNotes: List<String> = emptyList(), val libraryEmpty: List<String> = emptyList())
-@Serializable class WorkDetail(val work: Work, val shelf: String, val tracks: List<TrackInfo>, val chapters: List<ChapterInfo>, val units: List<UnitInfo>, val sentencesAligned: Int, val position: Position?, val speed: Speed? = null)
+@Serializable class WorkDetail(val work: Work, val shelf: String, val tracks: List<TrackInfo>, val chapters: List<ChapterInfo>, val units: List<UnitInfo>, val sentencesAligned: Int, val position: Position?, val speed: Speed? = null, val pendingRequest: BookRequest? = null)
 @Serializable class WorkRow(val work: Work, val shelf: String)
 @Serializable class WorkMarks(val work: String, val title: String, val author: String, val passages: Int, val marks: List<Mark>)
 @Serializable class AnchorInfo(val passage: Int, val start: Long, val end: Long, val confidence: Double)
@@ -399,7 +399,7 @@ fun Application.unisonModule(config: Config, catalog: Catalog, scanner: Scanner,
                 route("/works/{id}") {
                     get {
                         val w = work(call, catalog)
-                        call.respond(WorkDetail(w, w.shelf, catalog.tracks(w.id), catalog.chapters(w.id), catalog.units(w.id), catalog.anchorCount(w.id), catalog.latestPosition(call.user.id, w.id), catalog.speed(call.user.id, w.id)))
+                        call.respond(WorkDetail(w, w.shelf, catalog.tracks(w.id), catalog.chapters(w.id), catalog.units(w.id), catalog.anchorCount(w.id), catalog.latestPosition(call.user.id, w.id), catalog.speed(call.user.id, w.id), lists.pendingFor(w, call.user.id)))
                     }
                     // The metadata overlay: an admin's corrections kept in Unison's catalogue, over what Calibre and the audiobook folders say.
                     get("/meta") { requireAdmin(call); val w = work(call, catalog); call.respond(MetaView(w, catalog.sourceWork(w.id)!!)) }

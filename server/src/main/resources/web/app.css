@@ -101,6 +101,8 @@ main { flex: 1; width: min(1180px, 100%); margin: 0 auto; padding: 36px 48px 72p
 .primary:hover { filter: brightness(1.06); }
 .primary:disabled { opacity: .6; cursor: default; }
 .outline { background: transparent; color: var(--accent); border: 1px solid var(--accent); border-radius: 999px; padding: 11px 20px; font-weight: 600; display: inline-flex; align-items: center; gap: 10px; }
+.outline:hover:not(:disabled) { background: rgba(0, 183, 188, .1); }
+.outline:disabled { opacity: .6; cursor: default; }
 .round { width: 52px; height: 52px; border-radius: 50%; border: 0; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; }
 .round.big { width: 84px; height: 84px; box-shadow: 0 12px 28px rgba(6, 77, 115, .3); }
 .round.soft { background: var(--paper); color: var(--text); border: 1px solid var(--line); font-size: 13px; font-weight: 600; }
@@ -195,7 +197,13 @@ button.link { background: none; border: 0; padding: 0; color: var(--accent); fon
 .bar i { display: block; height: 100%; background: var(--accent); }
 .bar.done i { background: var(--teal); }
 .bar.warn i { background: #E0A83A; }
-.actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+.actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 16px; }
+.actions .req-done { padding: 11px 18px; display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
+.bmenu-wrap { position: relative; display: inline-flex; }
+.bmenu-wrap .ghost.icon.more { width: 44px; height: 44px; font-size: 20px; line-height: 1; }
+.bmenu-wrap .rmenu.bmenu { left: 0; right: auto; top: calc(100% + 8px); min-width: 200px; max-width: none; width: max-content; padding: 8px; gap: 4px; z-index: 25; }
+.bmenu-wrap .rmenu.bmenu.fromright { left: auto; right: 0; }
+.bmenu-wrap .rmenu.bmenu .ghost { display: block; text-align: left; border-radius: 10px; width: 100%; white-space: nowrap; }
 .meta { margin-top: 8px; color: var(--muted); font-size: 14px; }
 .meta a { color: var(--accent); }
 .two { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 40px; align-items: start; }

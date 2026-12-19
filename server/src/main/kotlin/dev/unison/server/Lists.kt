@@ -171,6 +171,20 @@ class Lists(private val db: Connection) {
     }
     fun deleteRequest(id: Long) { exec("DELETE FROM requests WHERE id = ?", id); requestsChanged() }
 
+    /** An open wanted request asking for the missing companion format of this single-format work, or null. */
+    fun pendingFor(work: Work, asker: Long = -1): BookRequest? {
+        val missing = when {
+            work.hasEbook && !work.hasAudio -> "audiobook"
+            work.hasAudio && !work.hasEbook && !work.audioOnly -> "ebook"
+            else -> return null
+        }
+        return query("SELECT * FROM requests WHERE status = 'wanted' ORDER BY created DESC, id DESC") { request(it, asker) }
+            .firstOrNull { r ->
+                (r.kind == missing || r.kind == "both") &&
+                    BookIdentity.matches(work, r.title, listOf(r.author))
+            }
+    }
+
     /**
      * After a scan: a wanted book the library now has, in the form asked for, has arrived. Matched by the
      * scanner's own title and author keys (the author is skipped when the request names none and one title answers).
