@@ -27,13 +27,17 @@ import kotlinx.serialization.Serializable
     val months: List<MonthStat>, val days: List<DayStat>, val books: List<BookStat>, val finished: List<FinishedBook>, val history: List<DayStat>,
 )
 
-/** The per-book lists group by this: a comic session (`comic:<series>:<issue>`) counts toward its series (`comic:<series>`), anything else is its own work. */
+/** The per-book lists group by this: a comic (`comic:<series>:<issue>`) or podcast (`podcast:<show>:<ep>`) session counts toward its series/show; anything else is its own work. */
 fun bookKey(work: String): String {
-    if (!work.startsWith("comic:")) return work
+    if (!work.startsWith("comic:") && !work.startsWith("podcast:")) return work
     val parts = work.split(':')
-    return if (parts.size >= 3 && parts[1].isNotEmpty()) "comic:${parts[1]}" else work
+    return if (parts.size >= 3 && parts[1].isNotEmpty()) "${parts[0]}:${parts[1]}" else work
 }
-private fun missingTitle(key: String) = if (key.startsWith("comic:")) "A comic no longer on the server" else "A book no longer on the server"
+private fun missingTitle(key: String) = when {
+    key.startsWith("comic:") -> "A comic no longer on the server"
+    key.startsWith("podcast:") -> "A podcast no longer on the server"
+    else -> "A book no longer on the server"
+}
 
 /**
  * Listening and reading sessions, as the app reports them, and the numbers made from them. A session
@@ -52,6 +56,9 @@ class Stats(private val db: Connection, val defaultZone: ZoneId = ZoneId.systemD
             db.createStatement().use { s ->
                 s.execute("CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, user INTEGER NOT NULL, work TEXT NOT NULL, kind TEXT NOT NULL, device TEXT NOT NULL DEFAULT '', started INTEGER NOT NULL, ended INTEGER NOT NULL, sentences INTEGER NOT NULL DEFAULT 0, pages INTEGER NOT NULL DEFAULT 0)")
                 s.execute("CREATE INDEX IF NOT EXISTS sessions_user_time ON sessions (user, started)")
+                // Deduplicate any historical concurrent-retry duplicates before enforcing uniqueness.
+                s.execute("DELETE FROM sessions WHERE id NOT IN (SELECT MIN(id) FROM sessions GROUP BY user, work, kind, started)")
+                s.execute("CREATE UNIQUE INDEX IF NOT EXISTS sessions_dedup ON sessions (user, work, kind, started)")
             }
         }
     }
@@ -67,28 +74,45 @@ class Stats(private val db: Connection, val defaultZone: ZoneId = ZoneId.systemD
         return Triple(rows.firstOrNull { it.first == "listen" }?.second ?: 0L, rows.firstOrNull { it.first == "read" }?.second ?: 0L, rows.maxOfOrNull { it.third } ?: 0L)
     }
 
-    /** When each book was last read and last listened to, by work: (read, listen), 0 for a kind never recorded. Comic sessions are left out. */
+    /** When each book was last read and last listened to, by work: (read, listen), 0 for a kind never recorded. Comic and podcast sessions are left out. */
     fun latestSessions(user: Long): Map<String, Pair<Long, Long>> {
-        val rows = query("SELECT work, kind, MAX(ended) FROM sessions WHERE user = ? AND work NOT LIKE 'comic:%' GROUP BY work, kind", user) { Triple(it.getString(1), it.getString(2), it.getLong(3)) }
+        val rows = query("SELECT work, kind, MAX(ended) FROM sessions WHERE user = ? AND work NOT LIKE 'comic:%' AND work NOT LIKE 'podcast:%' GROUP BY work, kind", user) { Triple(it.getString(1), it.getString(2), it.getLong(3)) }
         return rows.groupBy { it.first }.mapValues { (_, r) -> (r.firstOrNull { it.second == "read" }?.third ?: 0L) to (r.firstOrNull { it.second == "listen" }?.third ?: 0L) }
     }
 
     fun clear(user: Long): Int = exec("DELETE FROM sessions WHERE user = ?", user)
 
-    /** Stores a batch; returns how many were kept. */
-    fun record(user: Long, device: String, sessions: List<SessionIn>): Int {
+    /** Stores a batch atomically; duplicate retries are ignored by the unique constraint. Returns how many were kept. */
+    fun record(user: Long, device: String, sessions: List<SessionIn>): Int = synchronized(db) {
         var kept = 0
-        for (s in sessions) {
-            if (s.kind != "listen" && s.kind != "read") continue
-            if (s.ended - s.started < 3000) continue
-            // Nobody listens for more than a day at a stretch, and a session cannot end in the future (a little slack for clocks).
-            if (s.ended - s.started > MAX_SESSION_MS || s.ended > clock() + CLOCK_SLACK_MS) continue
-            // The same session sent twice (a retry) is stored once.
-            if (query("SELECT 1 FROM sessions WHERE user = ? AND work = ? AND kind = ? AND started = ?", user, s.work, s.kind, s.started) { 1 }.isNotEmpty()) continue
-            exec("INSERT INTO sessions (user, work, kind, device, started, ended, sentences, pages) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", user, s.work, s.kind, device.take(60), s.started, s.ended, s.sentences, s.pages)
-            kept++
+        val prevAuto = db.autoCommit
+        db.autoCommit = false
+        try {
+            db.prepareStatement("INSERT OR IGNORE INTO sessions (user, work, kind, device, started, ended, sentences, pages) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").use { p ->
+                for (s in sessions) {
+                    if (s.kind != "listen" && s.kind != "read") continue
+                    if (s.ended - s.started < 3000) continue
+                    // Nobody listens for more than a day at a stretch, and a session cannot end in the future (a little slack for clocks).
+                    if (s.ended - s.started > MAX_SESSION_MS || s.ended > clock() + CLOCK_SLACK_MS) continue
+                    p.setLong(1, user)
+                    p.setString(2, s.work)
+                    p.setString(3, s.kind)
+                    p.setString(4, device.take(60))
+                    p.setLong(5, s.started)
+                    p.setLong(6, s.ended)
+                    p.setInt(7, s.sentences)
+                    p.setInt(8, s.pages)
+                    kept += p.executeUpdate()
+                }
+            }
+            db.commit()
+        } catch (e: Exception) {
+            db.rollback()
+            throw e
+        } finally {
+            db.autoCommit = prevAuto
         }
-        return kept
+        kept
     }
 
     private class Row(val work: String, val kind: String, val started: Long, val ended: Long, val sentences: Int, val pages: Int) {

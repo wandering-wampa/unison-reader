@@ -28,8 +28,11 @@ import org.slf4j.LoggerFactory
  */
 object SyncVerdict {
     fun poorlyMatched(anchors: Int, passages: Int) = passages > 0 && anchors * 5 < passages
-    fun status(anchors: Int, passages: Int) =
-        if (poorlyMatched(anchors, passages)) "Failed: only ${100 * anchors / passages}% of the text was found in the audio" else "Synced"
+    fun status(anchors: Int, passages: Int) = when {
+        passages <= 0 -> "Failed: no text passages to align"
+        poorlyMatched(anchors, passages) -> "Failed: only ${100 * anchors / passages}% of the text was found in the audio"
+        else -> "Synced"
+    }
 }
 
 /**
@@ -45,7 +48,19 @@ class SyncService(private val config: Config, private val catalog: Catalog, priv
 
     @Serializable class Live(val work: String, val title: String, val unitsDone: Int, val units: Int, val current: List<String>, val startedAt: Long)
 
-    internal class Job(val work: Work, val book: Book, val text: BookText, val total: Int, val startedAt: Long) {
+    init {
+        scanner.onResetSync = ::cancel
+    }
+
+    internal class Job(
+        val work: Work,
+        val book: Book,
+        val text: BookText,
+        val total: Int,
+        val startedAt: Long,
+        val ebookStamp: Long = 0L,
+        val audioStamp: Long = 0L,
+    ) {
         val cancel = AtomicBoolean(false)
         val remaining = AtomicInteger(0)
         val done = AtomicInteger(0)
@@ -97,10 +112,17 @@ class SyncService(private val config: Config, private val catalog: Catalog, priv
         val book = scanner.bookFor(work) ?: return false
         if (book.passages.isEmpty() || book.tracks.isEmpty()) return false
         val plan = SyncPlan.units(book)
-        catalog.planUnits(id, plan, SyncPlan.VERSION)
+        val stamps = catalog.stamps(id)
+        val ebookStamp = stamps?.first ?: 0L
+        val audioStamp = stamps?.second ?: 0L
+        catalog.planUnits(id, plan, SyncPlan.VERSION, ebookStamp, audioStamp)
         val pending = catalog.units(id).filter { !it.done }
-        if (pending.isEmpty()) { catalog.setStatus(id, SyncVerdict.status(catalog.anchorCount(id), work.passages)); return true }
-        val job = Job(work, book, BookText(book), plan.size, System.currentTimeMillis())
+        if (pending.isEmpty()) {
+            val units = catalog.units(id)
+            if (units.isNotEmpty() && work.passages > 0) catalog.setStatus(id, SyncVerdict.status(catalog.anchorCount(id), work.passages))
+            return true
+        }
+        val job = Job(work, book, BookText(book), plan.size, System.currentTimeMillis(), ebookStamp, audioStamp)
         job.remaining.set(pending.size)
         job.done.set(plan.size - pending.size)
         jobs[id] = job
@@ -141,8 +163,15 @@ class SyncService(private val config: Config, private val catalog: Catalog, priv
         try {
             val result = alignUnit(job, unit)
             if (result != null) {
-                catalog.unitDone(id, unit.key, result.anchors, System.currentTimeMillis() - started)
-                job.done.incrementAndGet()
+                val accepted = catalog.unitDone(
+                    id,
+                    unit.key,
+                    result.anchors,
+                    System.currentTimeMillis() - started,
+                    expectedEbookStamp = job.ebookStamp.takeIf { it != 0L },
+                    expectedAudioStamp = job.audioStamp.takeIf { it != 0L },
+                )
+                if (accepted) job.done.incrementAndGet()
                 val audioMs = unit.endMs - unit.startMs
                 log.info("${job.work.title} · ${unit.title}: ${result.anchors.size} sentences from ${audioMs / 1000}s of audio in ${(System.currentTimeMillis() - started) / 1000}s (${audioMs / max(1, System.currentTimeMillis() - started)}× realtime), spoken=${result.spokenWords} hits=${result.anchorHits} chain=${result.chainLength} skipped=${result.skipped}")
             }
@@ -152,7 +181,7 @@ class SyncService(private val config: Config, private val catalog: Catalog, priv
             catalog.setStatus(id, "Failed: ${e.message ?: e.javaClass.simpleName}")
         } finally {
             job.current -= unit.title
-            if (!job.failed.get() && !job.cancel.get()) catalog.setStatus(id, "Syncing · ${job.done.get()} of ${job.total} parts")
+            if (!job.failed.get() && !job.cancel.get() && catalog.units(id).isNotEmpty()) catalog.setStatus(id, "Syncing · ${job.done.get()} of ${job.total} parts")
             finish(job)
         }
     }
@@ -173,10 +202,16 @@ class SyncService(private val config: Config, private val catalog: Catalog, priv
             } else false
         }
         if (again) return
+        val currentWork = catalog.workIncludingMissing(id)
+        val passages = currentWork?.passages ?: 0
         val units = catalog.units(id)
         val status = when {
-            job.failed.get() -> catalog.work(id)?.status ?: "Failed"
-            units.all { it.done } -> SyncVerdict.status(catalog.anchorCount(id), catalog.work(id)?.passages ?: job.work.passages)
+            job.failed.get() -> currentWork?.status ?: "Failed"
+            units.isEmpty() || passages <= 0 -> {
+                val existing = currentWork?.status.orEmpty()
+                if (existing.isNotBlank() && !existing.startsWith("Syncing")) existing else ""
+            }
+            units.all { it.done } -> SyncVerdict.status(catalog.anchorCount(id), passages)
             job.cancel.get() -> "Paused"
             else -> "Partly synced"
         }

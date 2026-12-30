@@ -279,7 +279,15 @@ object ComicKeep {
                     if (entry.isDirectory) continue
                     // The last entry of a download that asked for panels: the server's panels answer. An older server sends none.
                     if (entry.name == "panels.json") {
-                        val bytes = zip.readNBytes(PANELS_LIMIT + 1)
+                        val bytes = java.io.ByteArrayOutputStream().use { out ->
+                            val chunk = ByteArray(8192)
+                            while (out.size() <= PANELS_LIMIT) {
+                                val n = zip.read(chunk, 0, minOf(chunk.size, PANELS_LIMIT + 1 - out.size()))
+                                if (n < 0) break
+                                out.write(chunk, 0, n)
+                            }
+                            out.toByteArray()
+                        }
                         if (bytes.size <= PANELS_LIMIT) panelsText = bytes.toString(Charsets.UTF_8)
                         continue
                     }

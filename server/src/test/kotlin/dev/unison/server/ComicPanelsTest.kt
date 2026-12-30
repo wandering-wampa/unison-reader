@@ -253,15 +253,16 @@ class ComicPanelsTest {
         e.store.putIssue(ComicIssue(i.id, i.series, i.grp, i.number, i.numberLabel, i.title, i.summary, i.writers, i.year, i.month, i.path, i.stamp, "rar5", i.pages, i.pageNames, i.status, i.error, null, i.direction, i.added, i.updated))
         val dir = e.cache.dir(i.id).apply { mkdirs() }
         for (n in 0 until 2) File(dir, n.toString()).writeBytes(page('A', n))
-        File(dir, ".done").writeText("")
+        val srcFile = File(i.path)
+        File(dir, ".done").writeText("${srcFile.lastModified()}:${srcFile.length()}")
         val p = e.service(); drain(p)
         assertEquals(listOf("A1"), e.fake.calls.toList())
         assertTrue(e.cache.isCached(i.id))
     }
 
     @Test fun `the cache drops an issue only when nobody else has used it since`() = env { e ->
-        fun fold(id: String) { val d = e.cache.dir(id).apply { mkdirs() }; File(d, "0").writeBytes(ByteArray(3)); File(d, ".done").writeText("") }
         val file = File(e.root, "x.bin").apply { writeBytes(ByteArray(4)) }
+        fun fold(id: String) { val d = e.cache.dir(id).apply { mkdirs() }; File(d, "0").writeBytes(ByteArray(3)); File(d, ".done").writeText("${file.lastModified()}:${file.length()}") }
         fold("one")
         assertEquals(0, e.cache.uses("one"))
         e.cache.ensure("one", file, "rar5", listOf("0"))

@@ -2,7 +2,7 @@
 
 [![Tests](https://github.com/wandering-wampa/unison-reader/actions/workflows/test.yml/badge.svg)](https://github.com/wandering-wampa/unison-reader/actions/workflows/test.yml)
 
-An Android app, a server and a web client for one household's library. At its core it reads an ebook and plays its audiobook as the same book: the server works out when each sentence of the ebook is spoken in the audiobook, so the reader highlights the sentence being narrated, turns pages with it, and lets you stop listening and read on from that sentence. The server also serves an optional comics library with a panel-by-panel reader, and an optional Theater mode for browsing and watching movies and TV shows from Plex or a local video folder.
+An Android app, a server and a web client for one household's library. At its core it reads an ebook and plays its audiobook as the same book: the server works out when each sentence of the ebook is spoken in the audiobook, so the reader highlights the sentence being narrated, turns pages with it, and lets you stop listening and read on from that sentence. The server also serves optional comics and podcasts libraries, and an optional Theater mode for browsing and watching movies and TV shows from Plex or a local video folder.
 
 I built it for my own household's library and it's shared as it is. The [Status](#status) section lists what's missing for anyone else.
 
@@ -16,7 +16,7 @@ I built it for my own household's library and it's shared as it is. The [Status]
 
 ## Pairing, syncing and reading
 
-You point the server at two folders: a folder of ebooks (a Calibre library, or just EPUB files) and a folder of audiobooks. It reads them and never writes to either. A third folder of comics (`.cbz`, `.cbr`, `.zip` and `.rar` files) and a video backend (Plex or a local folder of movies and TV shows) are optional and read-only as well. The server matches each audiobook to its ebook by title, author and series. The ones it can't match show up in a list, and an admin pairs them by hand.
+You point the server at two folders: a folder of ebooks (a Calibre library, or just EPUB files) and a folder of audiobooks. It reads them and never writes to either. Optional folders of comics (`.cbz`, `.cbr`, `.zip` and `.rar` files) and podcasts (`Show/` or `Show/Season N/` audio folders), and an optional video backend (Plex or a local folder of movies and TV shows), are read-only as well. The server matches each audiobook to its ebook by title, author and series. The ones it can't match show up in a list, and an admin pairs them by hand.
 
 For each pair, the server runs the audio through NVIDIA's QuartzNet 15x5, a small English speech-recognition model, and lines what it hears up against the book's text. That gives a start and end time for nearly every sentence. The model runs on the server's own processor, with no graphics card, and no audio or text leaves the machine. It knows only the English alphabet, so narration follow is for books in English. A thirty-hour audiobook takes about twenty minutes on a six-core laptop processor. A sentence it can't place is left unmatched. Nothing is guessed from page position or elapsed time. [How the alignment works](docs/ALIGNMENT.md) has the method and the measurements.
 
@@ -35,8 +35,8 @@ Your place lives on the server, one per person. Read on the phone, then open the
 
 ## The pieces
 
-- The Android app reads EPUBs in the publisher's layout, plays audiobooks, follows narration and keeps books on the phone for offline use. Home shows up to three continue cards (reading, listening and comics), including books started on another device even before they are downloaded locally. My shelf holds everything you're partway through, and what you've finished folds away at the bottom. Every screen adapts from narrow phones to 10-inch tablets and landscape, keeping your page, typed text and playback across rotations. In a car it shows up in Android Auto with your shelf, recent books and series, and it answers "play … on Unison". Eight audiobook home-screen widget styles are included (Pixel Player, Cover Tile, Listening Strip, Ambient Poster, Aura Dial, Liquid Glass Bar, Cinema Poster and Glow Tile).
-- The web client is the same library, reader, player, comics reader and Theater mode in a desktop browser. Books can be browsed as ebooks or as audiobooks, by author, series, narrator or genre. The server serves it; there's nothing extra to install.
+- The Android app reads EPUBs in the publisher's layout, plays audiobooks and podcasts, follows narration and keeps books on the phone for offline use. Home shows up to three continue cards (reading, listening and comics), including books started on another device even before they are downloaded locally. My shelf holds everything you're partway through, and what you've finished folds away at the bottom. Large lists jump by letter, Settings is searchable, and every screen adapts from narrow phones to 10-inch tablets and landscape, keeping your page, typed text and playback across rotations. In a car it shows up in Android Auto with your shelf, recent books and series, and it answers "play … on Unison". Eight audiobook home-screen widget styles are included (Pixel Player, Cover Tile, Listening Strip, Ambient Poster, Aura Dial, Liquid Glass Bar, Cinema Poster and Glow Tile).
+- The web client is the same library, reader, player, podcasts view, comics reader and Theater mode in a desktop browser. Books can be browsed as ebooks or as audiobooks, by author, series, narrator or genre, with letter jumping and keyboard navigation across shelves, grids and players. The server serves it; there's nothing extra to install.
 - The server is a Kotlin service with a SQLite database, run in Docker. Each person signs in and gets their own shelf, places, bookmarks, highlights, collections, watch history and theme preference. Seven visual and layout themes (`Default`, `Stage`, `Index`, `Deck`, `Kinetic`, `Atmos` and `Lounge`) with light, dark and system colour modes sync across Android and the web. An admin adds people, fixes pairings and corrects a wrong title or cover without touching the files.
 
 Comics are optional. Give the server a comics folder and the app and the web client each get a Comics section with a reader: zoom, one or two pages at a time, left to right or right to left, and panel-by-panel mode by default on pages where the server found clear panels. Servers with the optional Inkwell model installed automatically take a second pass on difficult pages. The phone can keep issues to read without a connection. A series or a single issue goes on My shelf beside the books, and issues of the same series collect into one folder there.
@@ -90,6 +90,7 @@ It's in daily use here. For anyone else it's early. Before you spend an evening 
 - Audiobooks in `Author/Title/` folders, which is how Audiobookshelf lays them out. M4B, MP3 and the other common formats work. Narration follow needs the book to be in English.
 - A machine that runs Docker with the Compose plugin, with your media folders mounted read-only. Calibre and Audiobookshelf don't need to be running.
 - Optionally, comics in a folder, as `Series/issue` files or `Publisher/Series/issue` files, mounted read-only like the others and set as `UNISON_COMICS` in `.env`.
+- Optionally, podcasts in a folder, as `Show/` or `Show/Season N/` audio files, mounted read-only and set as `UNISON_PODCASTS` in `.env`.
 - Optionally, video for Theater mode: either a Plex server (`UNISON_VIDEO_BACKEND=plex`, `UNISON_PLEX_URL`, `UNISON_PLEX_TOKEN`) or a local read-only folder (`UNISON_VIDEO_BACKEND=folder`, `UNISON_VIDEO_FOLDER`).
 - An Android 15 or later phone for the app, or just a desktop browser.
 
@@ -102,7 +103,7 @@ It's in daily use here. For anyone else it's early. Before you spend an evening 
    curl -fsSL https://raw.githubusercontent.com/wandering-wampa/unison-reader/main/server/deploy/.env.example -o .env
    ```
 
-2. In `.env`, set `UNISON_AUDIOBOOKS` and `UNISON_EBOOKS` to your two folders. On Windows write them with forward slashes, such as `C:/Books/audiobooks`. Uncomment `UNISON_COMICS` or the `UNISON_VIDEO_*` lines if you want Comics or Theater mode enabled.
+2. In `.env`, set `UNISON_AUDIOBOOKS` and `UNISON_EBOOKS` to your two folders. On Windows write them with forward slashes, such as `C:/Books/audiobooks`. Uncomment `UNISON_COMICS`, `UNISON_PODCASTS`, or the `UNISON_VIDEO_*` lines if you want Comics, Podcasts, or Theater mode enabled.
 3. In that folder, run `docker compose up -d`. The first run pulls the image, about 340 MB.
 4. Open `http://<host>:8095` in a browser. A new server has no password: the page shows what it found in the two folders and asks you to choose the admin password. If you open it from outside your own network it also asks for a key, which is the contents of `data/token` beside `compose.yaml`, so a stranger can't get there first. The key stops working once the setup is done.
 

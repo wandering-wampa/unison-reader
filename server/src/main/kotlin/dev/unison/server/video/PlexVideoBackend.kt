@@ -56,6 +56,7 @@ class PlexVideoBackend(
 
     private val sessions = ConcurrentHashMap<String, ActiveSession>()
     private val bifCache = ConcurrentHashMap<String, Pair<Long, List<Pair<Long, ByteArray>>>>()
+    private val artCacheLock = Any()
     @Volatile private var closed = false
 
     private val reaper = Thread({
@@ -782,12 +783,14 @@ class PlexVideoBackend(
 
     override fun fetchArtwork(artRef: String, width: Int): VideoArtworkPayload? {
         val rawPath = decodeArtRef(artRef) ?: return null
-        val w = width.coerceIn(120, 1920)
+        val w = bucketArtWidth(width)
         val h = (w * 3) / 2
         val key = VideoHelpers.shortHash("$rawPath@$w")
         val cached = File(artCacheDir, "$key.jpg")
         val etag = "\"$key\""
         if (cached.isFile && cached.length() > 0) {
+            val now = clock()
+            if (now - cached.lastModified() > 60_000L) runCatching { cached.setLastModified(now) }
             return VideoArtworkPayload("image/jpeg", cached.readBytes(), etag)
         }
         val params = mapOf(
@@ -800,8 +803,34 @@ class PlexVideoBackend(
         val resp = http.send(plexReq("/photo/:/transcode", params, acceptJson = false), HttpResponse.BodyHandlers.ofByteArray())
         if (resp.statusCode() != 200 || resp.body().isEmpty()) return null
         val ct = resp.headers().firstValue("Content-Type").orElse("image/jpeg")
-        runCatching { cached.writeBytes(resp.body()) }
+        runCatching {
+            cached.writeBytes(resp.body())
+            evictArtCache()
+        }
         return VideoArtworkPayload(ct, resp.body(), etag)
+    }
+
+    private fun bucketArtWidth(width: Int): Int = ART_WIDTHS.firstOrNull { it >= width } ?: ART_WIDTHS.last()
+
+    private fun evictArtCache() = synchronized(artCacheLock) {
+        val files = artCacheDir.listFiles { f -> f.isFile } ?: return
+        var count = files.size
+        var totalBytes = files.sumOf { it.length() }
+        if (count <= MAX_ART_FILES && totalBytes <= MAX_ART_BYTES) return
+        for (f in files.sortedBy { it.lastModified() }) {
+            if (count <= MAX_ART_FILES && totalBytes <= MAX_ART_BYTES) break
+            val len = f.length()
+            if (f.delete()) {
+                count--
+                totalBytes -= len
+            }
+        }
+    }
+
+    companion object {
+        private val ART_WIDTHS = intArrayOf(240, 480, 720, 1280, 1920)
+        private const val MAX_ART_FILES = 2000
+        private const val MAX_ART_BYTES = 500L * 1024 * 1024
     }
 
     override fun trickplayManifest(partId: String): VideoTrickplayManifest? {

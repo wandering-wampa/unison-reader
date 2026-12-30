@@ -12,7 +12,7 @@
 # build\demo-server\credentials.txt. It also serves six public-domain comic issues from the Internet Archive (about
 # 230 MB, checked against pinned hashes, kept in build\demo-downloads\comics) laid out in build\demo-comics, unless
 # -Comics names another folder.
-param([int]$Port = 8099, [switch]$Fresh, [switch]$NoBuild, [switch]$Demo, [string]$Comics = '')
+param([int]$Port = 8099, [switch]$Fresh, [switch]$NoBuild, [switch]$Demo, [string]$Comics = '', [string]$Podcasts = '')
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Enter-Android.ps1" | Out-Null
 $root = Join-Path $PSScriptRoot $(if ($Demo) { 'build\demo-server' } else { 'build\local-server' })
@@ -56,4 +56,5 @@ $env:PORT = "$Port"
 # The panels preview page (/dev/panels) exists on this local server only.
 $env:UNISON_DEV_PREVIEW = '1'
 if ($Comics) { $env:UNISON_COMICS = (Resolve-Path $Comics).Path } else { Remove-Item Env:UNISON_COMICS -ErrorAction SilentlyContinue }
+if ($Podcasts) { $env:UNISON_PODCASTS = (Resolve-Path $Podcasts).Path } else { Remove-Item Env:UNISON_PODCASTS -ErrorAction SilentlyContinue }
 & (Join-Path $PSScriptRoot 'server\build\install\server\bin\server.bat')

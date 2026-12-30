@@ -21,7 +21,18 @@ class ReaderInstrumentation : Instrumentation() {
     /** The newest MainActivity instance created in this process, for modes that must follow a recreation (`rotation`). */
     @Volatile internal var liveMain: MainActivity? = null
 
+    @Volatile internal var isolatedPlayer: VideoClient? = null
+
     override fun callActivityOnCreate(activity: Activity, icicle: Bundle?) {
+        if (BuildConfig.TV_BUILD && mode in setOf("libraryTv","movieProbe","movie720","captionProbe","movieLong","movieFocus","episodeFocus","tvColdStart", "tvBrowseFocus", "stickRoutes", "stickRelay", "stickHls")) {
+            activity.setTurnScreenOn(true)
+        }
+        if (activity is VideoPlayerActivity && mode in setOf("movieProbe","movie720","captionProbe","movieLong","movieFocus","episodeFocus")) {
+            activity.probeQuality = if (mode=="movie720") "720p" else "original"
+        }
+        if (activity is VideoPlayerActivity && mode in setOf("stickRelay","stickHls")) {
+            activity.testPlaybackClient = checkNotNull(isolatedPlayer)
+        }
         if (activity is MainActivity) liveMain = activity
         super.callActivityOnCreate(activity, icicle)
     }
@@ -64,6 +75,23 @@ class ReaderInstrumentation : Instrumentation() {
                 "comic" -> comic()
                 "rotation" -> preservingReadingPreferences { RotationChecks(this) { report(it) }.run() }
                 "layout" -> preservingReadingPreferences { LayoutChecks(this, args) { report(it) }.run() }
+                "viewingPreferences" -> UnifiedChecks(this) { report(it) }.run(preferencesOnly = true)
+                "phoneSyncCheck" -> PhoneChecks(this) { report(it) }.run(syncOnly=true)
+                "phoneExtended" -> PhoneChecks(this) { report(it) }.run(extended=true)
+                "phoneAccount" -> PhoneChecks(this) { report(it) }.phoneAccount()
+                "phoneReadOnly" -> PhoneChecks(this) { report(it) }.run()
+                "syncRoundTrip" -> SyncRoundTrip(this) { report(it) }.run()
+                "phoneSeed","stickRelay","phoneReturn","stickHls" -> DeviceHandoff(this) { report(it) }.run(mode)
+                "tvBrowseFocus" -> StickRoutes(this) { report(it) }.run(focusOnly=true)
+                "stickRoutes" -> StickRoutes(this) { report(it) }.run()
+                "unified" -> PhoneChecks(this) { report(it) }.unified()
+                "readerMedia" -> PhoneChecks(this) { report(it) }.readerMedia()
+                "webArtwork" -> ProductionChecks(this) { report(it) }.artwork()
+                "libraryTv" -> ProductionChecks(this) { report(it) }.library()
+                "movieProbe","movie720","captionProbe","movieLong","movieFocus","episodeFocus" -> ProductionChecks(this) { report(it) }.movie(mode)
+                "tvColdStart" -> TvColdStart(this) { report(it) }.run(args?.getString("wakeDisplay") == "true")
+                "playerLayout" -> UnifiedChecks(this) { report(it) }.playerLayout()
+                "unifiedFixture" -> UnifiedChecks(this) { report(it) }.run()
                 "theater" -> preservingReadingPreferences { TheaterChecks(this) { report(it) }.run() }
                 else -> error("Unknown mode")
             }

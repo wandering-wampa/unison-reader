@@ -178,6 +178,8 @@ class ServerClient(base: String, private val token: String, private val device: 
     fun requests(): List<Wanted> { val a = JSONObject(text("/api/requests")).getJSONArray("requests"); return List(a.length()) { wanted(a.getJSONObject(it)) } }
     fun ask(title: String, author: String, kind: String, note: String): Wanted = wanted(JSONObject(text("/api/requests", "POST", JSONObject().put("title", title).put("author", author).put("kind", kind).put("note", note).toString())))
     fun removeRequest(id: Long) { text("/api/requests/$id", "DELETE") }
+    /** Asks the server to scan the libraries now (admin only). */
+    fun scan() { text("/api/scan", "POST", "{}") }
 
     /** A book a catalogue outside the house knows, with what the library already has of it (`work`, in which forms) and whether it is already wanted. */
     class Found(
@@ -225,7 +227,7 @@ class ServerClient(base: String, private val token: String, private val device: 
             c.doOutput = true; c.setRequestProperty("Content-Type", "application/json")
             c.outputStream.use { it.write(JSONObject().put("passage", passage).put("audio", audio).toString().toByteArray()) }
             val code = c.responseCode
-            val answer = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.readText().orEmpty()
+            val answer = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
             if (code !in 200..299 && code != 409) throw ServerRefusal.of(code, "the position", answer)
             return Saved(code != 409, position(JSONObject(answer)))
         } finally { c.disconnect() }
@@ -266,6 +268,64 @@ class ServerClient(base: String, private val token: String, private val device: 
     /** A comic place saved, or refused (409) because another device saved after `base`; either way the place the server answered with. */
     class ComicSaved(val saved: Boolean, val place: ComicPlace)
 
+    // ---- Podcasts (optional library; null/disabled when UNISON_PODCASTS is unset on the server)
+    data class PodcastNextBrief(val id: String, val title: String, val season: String, val position: Long, val duration: Long, val finished: Boolean)
+    data class PodcastShowRow(
+        val id: String, val title: String, val author: String, val description: String, val genres: List<String>,
+        val episodeCount: Int, val playedCount: Int, val inProgressCount: Int, val seasonCount: Int,
+        val hasCover: Boolean, val sortOrder: String, val totalDuration: Long, val lastPlayedAt: Long, val nextEpisode: PodcastNextBrief?,
+    )
+    data class PodcastLibrary(val enabled: Boolean, val shows: List<PodcastShowRow>)
+    data class PodcastEpisodeRow(
+        val id: String, val showId: String, val season: String, val seasonNum: Int, val episodeNumber: Double?,
+        val title: String, val description: String, val published: String, val duration: Long, val size: Long,
+        val sortIndex: Int, val position: Long, val finished: Boolean, val updated: Long,
+    )
+    data class PodcastShowDetail(val show: PodcastShowRow, val seasons: List<String>, val episodes: List<PodcastEpisodeRow>)
+    data class PodcastPlace(val position: Long, val finished: Boolean, val updated: Long, val by: String = "")
+    /** A podcast place saved, or refused (409) because another device saved after `base`; either way, the place the server answered with. */
+    class PodcastSaved(val saved: Boolean, val place: PodcastPlace)
+    data class PodcastEpisodeDetail(
+        val episode: PodcastEpisodeRow, val showTitle: String, val showAuthor: String, val hasCover: Boolean,
+        val previous: String?, val next: String?, val place: PodcastPlace,
+    )
+    data class PodcastContinueItem(
+        val showId: String, val showTitle: String, val showAuthor: String,
+        val episodeId: String, val episodeTitle: String, val season: String,
+        val position: Long, val duration: Long, val percent: Int, val upNext: Boolean,
+        val hasCover: Boolean, val updated: Long,
+    )
+
+    fun podcastsJson(): String? = try { text("/api/podcasts") } catch (e: ServerRefusal) { if (e.status == 404) null else throw e }
+    fun podcastShowJson(id: String): String = text("/api/podcasts/shows/$id")
+    fun podcastContinueJson(): String? = try { text("/api/podcasts/continue") } catch (e: ServerRefusal) { if (e.status == 404) null else throw e }
+    fun podcastEpisode(id: String): PodcastEpisodeDetail = podcastEpisodeDetail(JSONObject(text("/api/podcasts/episodes/$id")))
+    fun podcastAudioUrl(episodeId: String): String = "$base/api/podcasts/episodes/$episodeId/audio"
+    fun podcastCoverPath(showId: String): String = "/api/podcasts/shows/$showId/cover"
+    fun putPodcastPosition(episodeId: String, position: Long, finished: Boolean? = null, base: Long? = null): PodcastPlace {
+        val body = JSONObject().put("position", position).apply { if (finished != null) put("finished", finished) }
+        val path = "/api/podcasts/episodes/$episodeId/position" + (base?.let { "?base=$it" } ?: "")
+        return podcastPlace(JSONObject(text(path, "PUT", body.toString())))
+    }
+    /** Saves a podcast episode place unless another device saved after `base`; handles 409 conflicts explicitly. */
+    fun savePodcastPosition(episodeId: String, position: Long, finished: Boolean? = null, base: Long? = null): PodcastSaved {
+        val body = JSONObject().put("position", position).apply { if (finished != null) put("finished", finished) }
+        val path = "/api/podcasts/episodes/$episodeId/position" + PositionQuery.baseQuery(base)
+        val c = open(path, "PUT")
+        try {
+            c.doOutput = true; c.setRequestProperty("Content-Type", "application/json")
+            c.outputStream.use { it.write(body.toString().toByteArray()) }
+            val code = c.responseCode
+            val answer = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            if (code !in 200..299 && code != 409) throw ServerRefusal.of(code, "the podcast position", answer)
+            return PodcastSaved(code != 409, podcastPlace(JSONObject(answer)))
+        } finally { c.disconnect() }
+    }
+    fun setPodcastPlayed(episodeId: String, played: Boolean): PodcastPlace =
+        podcastPlace(JSONObject(text("/api/podcasts/episodes/$episodeId/played", if (played) "PUT" else "DELETE")))
+    fun setPodcastSort(showId: String, sortOrder: String): PodcastShowRow =
+        podcastShowRow(JSONObject(text("/api/podcasts/shows/$showId/sort", "PUT", JSONObject().put("sortOrder", sortOrder).toString())))
+
     /** The raw answer of `GET /api/comics`, or null when the server has no such route (an older server: no comics). */
     fun comicsJson(): String? = try { text("/api/comics") } catch (e: ServerRefusal) { if (e.status == 404) null else throw e }
     fun comicSeriesJson(id: String): String = text("/api/comics/series/$id")
@@ -283,7 +343,7 @@ class ServerClient(base: String, private val token: String, private val device: 
             c.doOutput = true; c.setRequestProperty("Content-Type", "application/json")
             c.outputStream.use { it.write(JSONObject().put("page", page).toString().toByteArray()) }
             val code = c.responseCode
-            val answer = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.readText().orEmpty()
+            val answer = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
             if (code !in 200..299 && code != 409) throw ServerRefusal.of(code, "the place", answer)
             return ComicSaved(code != 409, comicPlace(JSONObject(answer)))
         } finally { c.disconnect() }
@@ -366,7 +426,7 @@ class ServerClient(base: String, private val token: String, private val device: 
             if (body != null) { c.doOutput = true; c.setRequestProperty("Content-Type", "application/json"); c.outputStream.use { it.write(body.toByteArray()) } }
             val code = c.responseCode
             val stream = if (code in 200..299) c.inputStream else c.errorStream
-            val answer = stream?.bufferedReader()?.readText().orEmpty()
+            val answer = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
             if (code !in 200..299) throw ServerRefusal.of(code, path, answer)
             return answer
         } finally { c.disconnect() }
@@ -426,6 +486,54 @@ class ServerClient(base: String, private val token: String, private val device: 
         fun comicIssueDetail(o: JSONObject) = ComicIssueDetail(
             comicIssueRow(o.getJSONObject("issue")), o.optString("summary"), o.optString("writers"), o.optString("error"), o.optString("series"), o.optString("seriesName"), o.optString("direction", "ltr"),
             if (o.isNull("previous")) null else o.optString("previous"), if (o.isNull("next")) null else o.optString("next"), comicPlace(o.getJSONObject("position")),
+        )
+        fun continuePodcast(json: String): PodcastContinueItem? = JSONObject(json).optJSONObject("podcast")?.let(::podcastContinueItem)
+        fun podcastContinue(json: String): PodcastContinueItem? = JSONObject(json).optJSONObject("item")?.let(::podcastContinueItem)
+        fun podcastLibrary(json: String): PodcastLibrary = JSONObject(json).let { o ->
+            val a = o.optJSONArray("shows")
+            PodcastLibrary(o.optBoolean("enabled"), if (a == null) emptyList() else List(a.length()) { podcastShowRow(a.getJSONObject(it)) })
+        }
+        fun podcastShowDetail(json: String): PodcastShowDetail = JSONObject(json).let { o ->
+            val sArr = o.optJSONArray("seasons")
+            val eArr = o.optJSONArray("episodes")
+            PodcastShowDetail(
+                podcastShowRow(o.getJSONObject("show")),
+                if (sArr == null) emptyList() else List(sArr.length()) { sArr.optString(it) }.filter { it.isNotBlank() },
+                if (eArr == null) emptyList() else List(eArr.length()) { podcastEpisodeRow(eArr.getJSONObject(it)) },
+            )
+        }
+        fun podcastShowRow(o: JSONObject): PodcastShowRow {
+            val gArr = o.optJSONArray("genres")
+            val genres = if (gArr == null) emptyList() else List(gArr.length()) { gArr.optString(it) }.filter { it.isNotBlank() }
+            val next = o.optJSONObject("nextEpisode")?.let { n ->
+                PodcastNextBrief(n.getString("id"), n.optString("title"), n.optString("season"), n.optLong("position"), n.optLong("duration"), n.optBoolean("finished"))
+            }
+            return PodcastShowRow(
+                o.getString("id"), o.optString("title"), o.optString("author"), o.optString("description"), genres,
+                o.optInt("episodeCount"), o.optInt("playedCount"), o.optInt("inProgressCount"), o.optInt("seasonCount"),
+                o.optBoolean("hasCover"), o.optString("sortOrder", "asc"), o.optLong("totalDuration"), o.optLong("lastPlayedAt"), next,
+            )
+        }
+        fun podcastEpisodeRow(o: JSONObject) = PodcastEpisodeRow(
+            o.getString("id"), o.optString("showId"), o.optString("season"), o.optInt("seasonNum"),
+            if (o.isNull("episodeNumber")) null else o.optDouble("episodeNumber"),
+            o.optString("title"), o.optString("description"), o.optString("published"),
+            o.optLong("duration"), o.optLong("size"), o.optInt("sortIndex"),
+            o.optLong("position"), o.optBoolean("finished"), o.optLong("updated"),
+        )
+        fun podcastPlace(o: JSONObject) = PodcastPlace(o.optLong("position"), o.optBoolean("finished"), o.optLong("updated"), o.optString("by"))
+        fun podcastEpisodeDetail(o: JSONObject) = PodcastEpisodeDetail(
+            podcastEpisodeRow(o.getJSONObject("episode")),
+            o.optString("showTitle"), o.optString("showAuthor"), o.optBoolean("hasCover"),
+            if (o.isNull("previous")) null else o.optString("previous").takeIf { it.isNotBlank() },
+            if (o.isNull("next")) null else o.optString("next").takeIf { it.isNotBlank() },
+            podcastPlace(o.getJSONObject("place")),
+        )
+        fun podcastContinueItem(o: JSONObject) = PodcastContinueItem(
+            o.getString("showId"), o.optString("showTitle"), o.optString("showAuthor"),
+            o.getString("episodeId"), o.optString("episodeTitle"), o.optString("season"),
+            o.optLong("position"), o.optLong("duration"), o.optInt("percent"), o.optBoolean("upNext"),
+            o.optBoolean("hasCover"), o.optLong("updated"),
         )
         /** "unison.example.org" → "https://unison.example.org"; trailing slashes go. */
         fun normalize(url: String): String {

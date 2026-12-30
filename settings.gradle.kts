@@ -7,3 +7,5 @@ dependencyResolutionManagement {
 }
 rootProject.name = "UnisonReader"
 include(":app", ":core", ":server")
+
+if (providers.gradleProperty("theaterHost").isPresent) include(":theater")

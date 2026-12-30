@@ -78,14 +78,16 @@ class Meta(
 @Serializable data class Speed(val speed: Float, val updated: Long = 0)
 
 /** The server's own SQLite database: works, their files, sync state, anchors and positions. */
-class Catalog(file: File) {
+class Catalog(file: File, private val clock: () -> Long = System::currentTimeMillis) {
     private val db: Connection = DriverManager.getConnection("jdbc:sqlite:${file.path}")
+    private val backupLock = Any()
     /** The same connection, for the account tables that live beside the catalog. */
     val connection: Connection get() = db
 
     init {
         db.createStatement().use { s ->
             s.execute("PRAGMA journal_mode=WAL")
+            s.execute("PRAGMA busy_timeout=5000")
             s.execute("PRAGMA foreign_keys=ON")
             s.execute(
                 """CREATE TABLE IF NOT EXISTS works (
@@ -107,16 +109,22 @@ class Catalog(file: File) {
             // An audiobook the admin decided has no ebook to pair with: it stops counting as half a book.
             s.execute("CREATE TABLE IF NOT EXISTS audio_only (title_key TEXT NOT NULL, author_key TEXT NOT NULL, decided INTEGER NOT NULL, PRIMARY KEY (title_key, author_key))")
             // Richer metadata: each column is added to a catalog made without it (the statement fails harmlessly when it is there).
-            for (column in listOf("subtitle TEXT NOT NULL DEFAULT ''", "description TEXT NOT NULL DEFAULT ''", "published_year TEXT NOT NULL DEFAULT ''", "publisher TEXT NOT NULL DEFAULT ''", "language TEXT NOT NULL DEFAULT ''", "rating REAL NOT NULL DEFAULT 0", "genres TEXT NOT NULL DEFAULT ''", "meta_source INTEGER NOT NULL DEFAULT 0", "series_source INTEGER NOT NULL DEFAULT 0", "missing_since INTEGER", "cover_checked INTEGER NOT NULL DEFAULT 0", "audio_cover_path TEXT"))
+            for (column in listOf("subtitle TEXT NOT NULL DEFAULT ''", "description TEXT NOT NULL DEFAULT ''", "published_year TEXT NOT NULL DEFAULT ''", "publisher TEXT NOT NULL DEFAULT ''", "language TEXT NOT NULL DEFAULT ''", "rating REAL NOT NULL DEFAULT 0", "genres TEXT NOT NULL DEFAULT ''", "meta_source INTEGER NOT NULL DEFAULT 0", "series_source INTEGER NOT NULL DEFAULT 0", "missing_since INTEGER", "cover_checked INTEGER NOT NULL DEFAULT 0", "audio_cover_path TEXT", "aligned_ebook_stamp INTEGER NOT NULL DEFAULT 0", "aligned_audio_stamp INTEGER NOT NULL DEFAULT 0"))
                 runCatching { s.execute("ALTER TABLE works ADD COLUMN $column") }
             // A library an admin accepted as empty on purpose (cleared when it lists something again).
             s.execute("CREATE TABLE IF NOT EXISTS accepted_empty (library TEXT PRIMARY KEY)")
+            s.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             s.execute("CREATE TABLE IF NOT EXISTS work_series (work TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE, series TEXT NOT NULL, sequence REAL, PRIMARY KEY (work, series))")
             s.execute("CREATE INDEX IF NOT EXISTS work_series_name ON work_series (series)")
             s.execute("CREATE TABLE IF NOT EXISTS work_people (work TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE, role TEXT NOT NULL, idx INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (work, role, idx))")
-            // Positions became per user; what was recorded before accounts belongs to the built-in admin (user 1).
+            // Positions became per user; migrate legacy positions once so a later reset of user 1 stays cleared across reopens.
             s.execute("CREATE TABLE IF NOT EXISTS positions_v2 (user INTEGER NOT NULL, work TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE, device TEXT NOT NULL, passage INTEGER NOT NULL, audio INTEGER NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY (user, work, device))")
-            s.execute("INSERT OR IGNORE INTO positions_v2 (user, work, device, passage, audio, updated) SELECT 1, work, device, passage, audio, updated FROM positions")
+            val migrated = s.executeQuery("SELECT value FROM meta WHERE key = 'positions_v2_migrated'").use { it.next() && it.getString(1) == "1" }
+            if (!migrated) {
+                s.execute("INSERT OR IGNORE INTO positions_v2 (user, work, device, passage, audio, updated) SELECT 1, work, device, passage, audio, updated FROM positions")
+                s.execute("DELETE FROM positions")
+                s.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('positions_v2_migrated', '1')")
+            }
             // The signed-in device's name beside each position, so a client can say where a book was moved.
             runCatching { s.execute("ALTER TABLE positions_v2 ADD COLUMN name TEXT NOT NULL DEFAULT ''") }
             s.execute("CREATE INDEX IF NOT EXISTS work_people_name ON work_people (role, name)")
@@ -143,8 +151,9 @@ class Catalog(file: File) {
     }
 
     fun <T> transaction(block: () -> T): T = synchronized(db) {
+        if (!db.autoCommit) return@synchronized block()
         db.autoCommit = false
-        try { block().also { db.commit() } } catch (e: Exception) { db.rollback(); throw e } finally { db.autoCommit = true }
+        try { block().also { db.commit() } } catch (e: Throwable) { runCatching { db.rollback() }; throw e } finally { db.autoCommit = true }
     }
 
     private fun work(r: ResultSet) = Work(
@@ -222,8 +231,8 @@ class Catalog(file: File) {
     fun markMissing(id: String, now: Long) { exec("UPDATE works SET missing_since = ? WHERE id = ? AND missing_since IS NULL", now, id) }
     fun acceptedEmpty(library: String): Boolean = query("SELECT 1 FROM accepted_empty WHERE library = ?", library) { 1 }.isNotEmpty()
     fun setAcceptedEmpty(library: String, on: Boolean) { if (on) exec("INSERT OR IGNORE INTO accepted_empty (library) VALUES (?)", library) else exec("DELETE FROM accepted_empty WHERE library = ?", library) }
-    /** How many works, hidden ones included, have an ebook (or an audiobook) on record. */
-    fun countWithEbook(): Int = query("SELECT COUNT(*) FROM works WHERE ebook_path IS NOT NULL") { it.getInt(1) }.first()
+    /** How many visible works have an ebook on record. */
+    fun countWithEbook(): Int = query("SELECT COUNT(*) FROM works WHERE ebook_path IS NOT NULL AND missing_since IS NULL") { it.getInt(1) }.first()
     /** How many works are visible (not hidden as missing). */
     fun countPresent(): Int = query("SELECT COUNT(*) FROM works WHERE missing_since IS NULL") { it.getInt(1) }.first()
     /**
@@ -237,7 +246,7 @@ class Catalog(file: File) {
             "COALESCE(SUM(CASE WHEN ebook_path IS NOT NULL AND audio_dir IS NOT NULL AND status <> 'Synced' THEN 1 ELSE 0 END), 0) " +
             "FROM works w WHERE missing_since IS NULL"
     ) { r -> val total = r.getInt(1); val ready = r.getInt(2); val preparing = r.getInt(3); listOf(total, ready, preparing, total - ready - preparing) }.first()
-    fun countWithAudio(): Int = query("SELECT COUNT(*) FROM works WHERE audio_dir IS NOT NULL") { it.getInt(1) }.first()
+    fun countWithAudio(): Int = query("SELECT COUNT(*) FROM works WHERE audio_dir IS NOT NULL AND missing_since IS NULL") { it.getInt(1) }.first()
 
     /**
      * Lays an admin's corrections over a work. `changes`: field to its new value, lists joined by [SEP] and series
@@ -423,6 +432,8 @@ class Catalog(file: File) {
     fun setCover(id: String, path: String) { exec("UPDATE works SET cover_path = ?, updated = ? WHERE id = ?", path, System.currentTimeMillis(), id) }
     fun stamps(id: String): Pair<Long, Long>? = query("SELECT ebook_stamp, audio_stamp FROM works WHERE id = ?", id) { it.getLong(1) to it.getLong(2) }.firstOrNull()
     fun alignmentVersion(id: String): Int = query("SELECT alignment_version FROM works WHERE id = ?", id) { it.getInt(1) }.firstOrNull() ?: 0
+    fun alignedEbookStamp(id: String): Long = query("SELECT aligned_ebook_stamp FROM works WHERE id = ?", id) { it.getLong(1) }.firstOrNull() ?: 0L
+    fun alignedAudioStamp(id: String): Long = query("SELECT aligned_audio_stamp FROM works WHERE id = ?", id) { it.getLong(1) }.firstOrNull() ?: 0L
     fun byKeys(titleKey: String, authorKey: String): String? = query("SELECT id FROM works WHERE title_key = ? AND author_key = ?", titleKey, authorKey) { it.getString(1) }.firstOrNull()
     fun byTitleKey(titleKey: String): List<String> = query("SELECT id FROM works WHERE title_key = ?", titleKey) { it.getString(1) }
 
@@ -439,7 +450,11 @@ class Catalog(file: File) {
 
     fun setAudio(id: String, dir: String?, stamp: Long, narrator: String, tracks: List<Track>, chapters: List<Chapter>, cover: String?) {
         transaction {
-            exec("UPDATE works SET audio_dir = ?, audio_stamp = ?, narrator = CASE WHEN ? <> '' THEN ? ELSE narrator END, duration = ?, cover_path = COALESCE(cover_path, ?), updated = ? WHERE id = ?", dir, stamp, narrator, narrator, tracks.sumOf { it.duration }, cover, System.currentTimeMillis(), id)
+            if (dir == null) {
+                exec("UPDATE works SET audio_dir = NULL, audio_stamp = 0, duration = 0, audio_cover_path = NULL, cover_checked = 0, updated = ? WHERE id = ?", System.currentTimeMillis(), id)
+            } else {
+                exec("UPDATE works SET audio_dir = ?, audio_stamp = ?, narrator = CASE WHEN ? <> '' THEN ? ELSE narrator END, duration = ?, cover_path = COALESCE(cover_path, ?), updated = ? WHERE id = ?", dir, stamp, narrator, narrator, tracks.sumOf { it.duration }, cover, System.currentTimeMillis(), id)
+            }
             exec("DELETE FROM tracks WHERE work = ?", id)
             exec("DELETE FROM chapters WHERE work = ?", id)
             tracks.forEachIndexed { i, t -> exec("INSERT INTO tracks (work, idx, name, path, duration) VALUES (?, ?, ?, ?, ?)", id, i, t.name, t.uri, t.duration) }
@@ -453,40 +468,69 @@ class Catalog(file: File) {
         UnitInfo(it.getString(1), it.getInt(2), it.getString(3), it.getLong(4), it.getLong(5), it.getInt(6) != 0, it.getLong(7), it.getInt(8))
     }
 
-    /** Replaces the unit plan, keeping the done state of units whose key (time span) is unchanged. */
-    fun planUnits(id: String, plan: List<dev.homescreenreader.SyncPlan.SyncUnit>, version: Int) {
+    /** Replaces the unit plan, keeping done units only when algorithm version, ebook stamp, and audio stamp all match. */
+    fun planUnits(
+        id: String,
+        plan: List<dev.homescreenreader.SyncPlan.SyncUnit>,
+        version: Int,
+        ebookStamp: Long = stamps(id)?.first ?: 0L,
+        audioStamp: Long = stamps(id)?.second ?: 0L,
+    ) {
         transaction {
-            if (alignmentVersion(id) != version) {
+            if (alignmentVersion(id) != version || alignedEbookStamp(id) != ebookStamp || alignedAudioStamp(id) != audioStamp) {
                 exec("DELETE FROM units WHERE work = ?", id)
                 exec("DELETE FROM anchors WHERE work = ?", id)
-                exec("UPDATE works SET alignment_version = ? WHERE id = ?", version, id)
+                exec("UPDATE works SET alignment_version = ?, aligned_ebook_stamp = ?, aligned_audio_stamp = ? WHERE id = ?", version, ebookStamp, audioStamp, id)
             }
             val keep = query("SELECT key FROM units WHERE work = ? AND done = 1", id) { it.getString(1) }.toSet()
             exec("DELETE FROM units WHERE work = ? AND done = 0", id)
             for (u in plan) if (u.key !in keep) exec("INSERT OR IGNORE INTO units (work, key, idx, title, start_ms, end_ms, core_ms) VALUES (?, ?, ?, ?, ?, ?, ?)", id, u.key, u.index, u.title, u.startMs, u.endMs, u.coreMs)
-            exec("DELETE FROM units WHERE work = ? AND key NOT IN (${plan.joinToString(",") { "'" + it.key + "'" }})", id)
+            if (plan.isEmpty()) exec("DELETE FROM units WHERE work = ?", id)
+            else exec("DELETE FROM units WHERE work = ? AND key NOT IN (${plan.joinToString(",") { "?" }})", id, *plan.map { it.key }.toTypedArray())
         }
     }
 
-    fun unitDone(id: String, key: String, anchors: List<Anchor>, elapsedMs: Long) {
-        transaction {
-            for (a in anchors) exec("INSERT OR REPLACE INTO anchors (work, passage, start, end, confidence) VALUES (?, ?, ?, ?, ?)", id, a.passage, a.start, a.end, a.confidence)
-            exec("UPDATE units SET done = 1, elapsed_ms = ?, sentences = ? WHERE work = ? AND key = ?", elapsedMs, anchors.size, id, key)
-        }
+    fun unitDone(
+        id: String,
+        key: String,
+        anchors: List<Anchor>,
+        elapsedMs: Long,
+        expectedEbookStamp: Long? = null,
+        expectedAudioStamp: Long? = null,
+    ): Boolean = transaction {
+        val row = query("SELECT ebook_stamp, aligned_ebook_stamp, audio_stamp, aligned_audio_stamp FROM works WHERE id = ?", id) {
+            listOf(it.getLong(1), it.getLong(2), it.getLong(3), it.getLong(4))
+        }.firstOrNull() ?: return@transaction false
+        val ebookStamp = row[0]
+        val alignedEbook = row[1]
+        val audioStamp = row[2]
+        val alignedAudio = row[3]
+        if (ebookStamp != 0L && alignedEbook != ebookStamp) return@transaction false
+        if (expectedEbookStamp != null && alignedEbook != expectedEbookStamp) return@transaction false
+        if (audioStamp != 0L && alignedAudio != 0L && alignedAudio != audioStamp) return@transaction false
+        if (expectedAudioStamp != null && alignedAudio != expectedAudioStamp) return@transaction false
+        val updated = exec("UPDATE units SET done = 1, elapsed_ms = ?, sentences = ? WHERE work = ? AND key = ?", elapsedMs, anchors.size, id, key)
+        if (updated == 0) return@transaction false
+        for (a in anchors) exec("INSERT OR REPLACE INTO anchors (work, passage, start, end, confidence) VALUES (?, ?, ?, ?, ?)", id, a.passage, a.start, a.end, a.confidence)
+        true
     }
 
     fun anchors(id: String): List<Anchor> = query("SELECT passage, start, end, confidence FROM anchors WHERE work = ? ORDER BY passage", id) { Anchor(it.getInt(1), it.getLong(2), it.getLong(3), it.getDouble(4)) }
     fun anchorCount(id: String): Int = query("SELECT COUNT(*) FROM anchors WHERE work = ?", id) { it.getInt(1) }.first()
 
     fun setStatus(id: String, status: String) { exec("UPDATE works SET status = ?, updated = ? WHERE id = ?", status, System.currentTimeMillis(), id) }
-    fun resetSync(id: String) { transaction { exec("DELETE FROM units WHERE work = ?", id); exec("DELETE FROM anchors WHERE work = ?", id); exec("UPDATE works SET status = '' WHERE id = ?", id) } }
+    fun resetSync(id: String) { transaction { exec("DELETE FROM units WHERE work = ?", id); exec("DELETE FROM anchors WHERE work = ?", id); exec("UPDATE works SET status = '', aligned_ebook_stamp = 0, aligned_audio_stamp = 0 WHERE id = ?", id) } }
 
     fun position(user: Long, id: String, device: String): Position? = query("SELECT passage, audio, updated, name FROM positions_v2 WHERE user = ? AND work = ? AND device = ?", user, id, device) { Position(it.getInt(1), it.getLong(2), it.getLong(3), it.getString(4)) }.firstOrNull()
     /** Where the person last was in the book, on whichever device moved it last. */
     fun latestPosition(user: Long, id: String): Position? = query("SELECT passage, audio, updated, name FROM positions_v2 WHERE user = ? AND work = ? ORDER BY updated DESC LIMIT 1", user, id) { Position(it.getInt(1), it.getLong(2), it.getLong(3), it.getString(4)) }.firstOrNull()
     /** The newest place saved by any of the person's other devices. */
     fun latestElsewhere(user: Long, id: String, device: String): Position? = query("SELECT passage, audio, updated, name FROM positions_v2 WHERE user = ? AND work = ? AND device <> ? ORDER BY updated DESC LIMIT 1", user, id, device) { Position(it.getInt(1), it.getLong(2), it.getLong(3), it.getString(4)) }.firstOrNull()
-    fun clearPositions(user: Long): Int = exec("DELETE FROM positions_v2 WHERE user = ?", user) + exec("DELETE FROM speeds WHERE user = ?", user)
+    fun clearPositions(user: Long): Int = transaction {
+        val cleared = exec("DELETE FROM positions_v2 WHERE user = ?", user) + exec("DELETE FROM speeds WHERE user = ?", user)
+        if (user == 1L) exec("DELETE FROM positions")
+        cleared
+    }
     fun speed(user: Long, id: String): Speed? = query("SELECT speed, updated FROM speeds WHERE user = ? AND work = ?", user, id) { Speed(it.getDouble(1).toFloat(), it.getLong(2)) }.firstOrNull()
     fun setSpeed(user: Long, id: String, speed: Float): Speed {
         require(speed in 0.5f..3f) { "Speed is between 0.5 and 3" }
@@ -494,11 +538,24 @@ class Catalog(file: File) {
         exec("INSERT OR REPLACE INTO speeds (user, work, speed, updated) VALUES (?, ?, ?, ?)", user, id, speed.toDouble(), now)
         return Speed(speed, now)
     }
-    fun setPosition(user: Long, id: String, device: String, p: Position, name: String = "") { exec("INSERT OR REPLACE INTO positions_v2 (user, work, device, passage, audio, updated, name) VALUES (?, ?, ?, ?, ?, ?, ?)", user, id, device, p.passage, p.audio, System.currentTimeMillis(), name) }
+    fun setPosition(user: Long, id: String, device: String, p: Position, name: String = "") {
+        savePosition(user, id, device, p, name, base = null)
+    }
+    /** Atomic conflict check and monotonic position write inside one transaction. Always uses server clock. */
+    fun savePosition(user: Long, id: String, device: String, p: Position, name: String = "", base: Long? = null): Pair<Boolean, Position> = transaction {
+        val newer = base?.let { b -> latestElsewhere(user, id, device)?.takeIf { it.updated > b } }
+        if (newer != null) return@transaction false to newer
+        val prevMax = latestPosition(user, id)?.updated ?: 0L
+        val nextMin = if (prevMax < Long.MAX_VALUE) prevMax + 1L else Long.MAX_VALUE
+        val stamp = maxOf(clock(), nextMin)
+        exec("INSERT OR REPLACE INTO positions_v2 (user, work, device, passage, audio, updated, name) VALUES (?, ?, ?, ?, ?, ?, ?)", user, id, device, p.passage, p.audio, stamp, name)
+        true to Position(p.passage, p.audio, stamp, name)
+    }
 
     fun pairingOverride(titleKey: String, authorKey: String): String? = query("SELECT ebook_path FROM pairing WHERE title_key = ? AND author_key = ?", titleKey, authorKey) { it.getString(1) }.firstOrNull()
     fun setPairing(titleKey: String, authorKey: String, ebookPath: String) { exec("INSERT OR REPLACE INTO pairing (title_key, author_key, ebook_path) VALUES (?, ?, ?)", titleKey, authorKey, ebookPath); exec("DELETE FROM audio_only WHERE title_key = ? AND author_key = ?", titleKey, authorKey) }
     fun clearPairing(titleKey: String, authorKey: String) = exec("DELETE FROM pairing WHERE title_key = ? AND author_key = ?", titleKey, authorKey)
+    fun clearPairingByEbook(ebookPath: String) = exec("DELETE FROM pairing WHERE ebook_path = ?", ebookPath)
     fun setAudioOnly(titleKey: String, authorKey: String, on: Boolean) { if (on) exec("INSERT OR REPLACE INTO audio_only (title_key, author_key, decided) VALUES (?, ?, ?)", titleKey, authorKey, System.currentTimeMillis()) else exec("DELETE FROM audio_only WHERE title_key = ? AND author_key = ?", titleKey, authorKey) }
     fun audioOnly(titleKey: String, authorKey: String): Boolean = query("SELECT 1 FROM audio_only WHERE title_key = ? AND author_key = ?", titleKey, authorKey) { 1 }.isNotEmpty()
     fun keysOf(id: String): Pair<String, String>? = query("SELECT title_key, author_key FROM works WHERE id = ?", id) { it.getString(1) to it.getString(2) }.firstOrNull()
@@ -508,13 +565,30 @@ class Catalog(file: File) {
      * through SQLite's online backup, so the nightly folder copy picks up a file that opens cleanly even
      * though the live database is in WAL mode. Keeps the newest seven.
      */
-    fun backup(dir: java.io.File): java.io.File {
+    fun backup(dir: java.io.File): java.io.File = synchronized(backupLock) {
         dir.mkdirs()
         val stamp = java.time.LocalDate.now().toString()
         val target = java.io.File(dir, "catalog-$stamp.db")
-        synchronized(db) { db.createStatement().use { it.executeUpdate("backup to '${target.path.replace("'", "''")}'") } }
+        val tmp = java.io.File.createTempFile("catalog-$stamp-", ".db.tmp", dir)
+        try {
+            synchronized(db) { db.createStatement().use { it.executeUpdate("backup to '${tmp.path.replace("'", "''")}'") } }
+            java.sql.DriverManager.getConnection("jdbc:sqlite:${tmp.absolutePath}").use { check ->
+                check.createStatement().use { st ->
+                    val ok = st.executeQuery("PRAGMA integrity_check").use { rs -> rs.next() && rs.getString(1) == "ok" }
+                    check(ok) { "Catalog backup failed integrity check" }
+                }
+            }
+            try {
+                java.nio.file.Files.move(tmp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                java.nio.file.Files.move(tmp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (e: Throwable) {
+            tmp.delete()
+            throw e
+        }
         dir.listFiles { f -> f.name.startsWith("catalog-") && f.name.endsWith(".db") }?.sortedByDescending { it.name }?.drop(7)?.forEach { it.delete() }
-        return target
+        target
     }
     fun backups(dir: java.io.File): List<java.io.File> = dir.listFiles { f -> f.name.startsWith("catalog-") && f.name.endsWith(".db") }?.sortedByDescending { it.name }.orEmpty()
 

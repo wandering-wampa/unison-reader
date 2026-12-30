@@ -37,7 +37,7 @@ class Scanner(
     private val json = Json { ignoreUnknownKeys = true }
 
     @Serializable
-    class StoredBook(val passages: List<StoredPassage>, val toc: List<StoredToc>)
+    class StoredBook(val passages: List<StoredPassage>, val toc: List<StoredToc>, val stamp: Long = 0L)
     @Serializable class StoredPassage(val text: String, val html: String, val section: Int, val offset: Int, val block: Int)
     @Serializable class StoredToc(val title: String, val passage: Int)
 
@@ -49,6 +49,13 @@ class Scanner(
     /** Set on the first scan of a process so metadata is (re)read for every work once, then only on change. */
     private var metaRefresh = true
     private var calibreStamp = -1L
+    /** Wired by SyncService so active alignment jobs are cancelled before sync state is wiped. */
+    @Volatile var onResetSync: ((String) -> Unit)? = null
+
+    private fun resetWorkSync(id: String) {
+        onResetSync?.invoke(id)
+        catalog.resetSync(id)
+    }
 
     @Synchronized
     fun scan(): Int = try { pass() } finally { scanned = true }
@@ -57,8 +64,11 @@ class Scanner(
         var changed = 0
         var ebooksReadable = readable(config.ebooks)
         val audioReadable = readable(config.audiobooks)
+        val isCalibre = ebooksReadable && File(config.ebooks, "metadata.db").isFile
+        val prevCalibreStamp = calibreStamp
         // A Calibre database that cannot be copied is as good as an ebook folder that cannot be read.
-        val ebooks = if (!ebooksReadable) emptyList() else if (File(config.ebooks, "metadata.db").isFile) (calibreBooks() ?: run { ebooksReadable = false; emptyList() }) else folderBooks()
+        val ebooks = if (!ebooksReadable) emptyList() else if (isCalibre) (calibreBooks() ?: run { ebooksReadable = false; emptyList() }) else folderBooks()
+        val calibreChanged = isCalibre && calibreStamp != prevCalibreStamp
         val audio = if (audioReadable) audiobooks() else emptyList()
         // A library that cannot be read, or that is empty though the catalog knows books on that side, is a mount
         // that is down, not books that were removed: nothing is changed until it answers again.
@@ -70,29 +80,45 @@ class Scanner(
             Guard.EMPTY -> { emptied += name; false }
         }
         unreadable = emptyList(); emptied = emptyList(); partial = null
-        val ebooksOk = check("ebook", ebooksReadable, ebooks.size, catalog.countWithEbook())
-        val audioOk = check("audiobook", audioReadable, audio.size, catalog.countWithAudio())
+        val presentEbooksBefore = catalog.countWithEbook()
+        val presentAudioBefore = catalog.countWithAudio()
+        val ebookEmptyAccepted = ebooksReadable && ebooks.isEmpty() && presentEbooksBefore > 0 && catalog.acceptedEmpty("ebook")
+        val audioEmptyAccepted = audioReadable && audio.isEmpty() && presentAudioBefore > 0 && catalog.acceptedEmpty("audiobook")
+        val ebooksOk = check("ebook", ebooksReadable, ebooks.size, presentEbooksBefore)
+        val audioOk = check("audiobook", audioReadable, audio.size, presentAudioBefore)
         if (!ebooksOk || !audioOk) {
+            calibreStamp = prevCalibreStamp
             log.warn("The ${(unreadable + emptied).joinToString(" and ") { "$it folder" }} could not be read or is empty though books are known from it; nothing was changed in this pass")
             return 0
         }
         val presentBefore = catalog.countPresent()
         val seen = HashSet<String>()
+        val seenEbooks = HashSet<String>()
+        val seenAudio = HashSet<String>()
         for (e in ebooks) {
             val id = workFor(e.title, e.author, seen)
+            seenEbooks += id
             val stamp = e.path.lastModified() xor e.path.length()
             // An EPUB that never yielded sentences is tried again unless this very parser version already failed on it.
             val known = catalog.workIncludingMissing(id)
             val failedHere = "Ebook could not be read (parser ${Ebooks.VERSION})"
             val retry = known != null && known.passages == 0 && e.format == "epub" && !known.status.startsWith(failedHere)
-            if (catalog.stamps(id)?.first != stamp || retry) {
-                val parsed = if (e.format == "epub") parsePassages(id, e.path) else Result.failure(IllegalStateException("${e.format.uppercase()} is not supported"))
+            val prevEbookStamp = catalog.stamps(id)?.first ?: 0L
+            val ebookChanged = prevEbookStamp != stamp || retry
+            if (ebookChanged) {
+                val parsed = if (e.format == "epub") parsePassages(id, e.path, stamp) else Result.failure(IllegalStateException("${e.format.uppercase()} is not supported"))
+                if (parsed.isFailure) {
+                    clearStoredBook(id)
+                    resetWorkSync(id)
+                } else if (prevEbookStamp != 0L && prevEbookStamp != stamp) {
+                    resetWorkSync(id)
+                }
                 catalog.setEbook(id, e.path.path, e.format, stamp, e.cover?.path, parsed.getOrDefault(0))
                 parsed.exceptionOrNull()?.let { catalog.setStatus(id, "$failedHere: ${it.message}") }
                 if (parsed.isSuccess && known?.status?.startsWith("Ebook could not be read") == true) catalog.setStatus(id, "")
                 changed++
             }
-            if (calibreStamp != catalog.stamps(id)?.first || metaRefresh) catalog.setMeta(id, 3, e.meta)
+            if (ebookChanged || calibreChanged || metaRefresh) catalog.setMeta(id, 3, e.meta)
         }
         val pairings = pairingPlan(ebooks, audio)
         for (a in audio) {
@@ -101,11 +127,14 @@ class Scanner(
             val paired = pairings.matches[a.dir.path]
             val id = if (paired != null) workFor(paired.title, paired.author, seen)
                 else workForKeys(a.title, a.author, titleCandidates(a.title, authorK).first(), authorK, seen)
+            seenAudio += id
             val files = audioFiles(a.dir)
             val stamp = files.fold(0L) { acc, f -> acc * 31 + f.lastModified() + f.length() }
-            val audioChanged = catalog.stamps(id)?.second != stamp
+            val prevAudioStamp = catalog.stamps(id)?.second ?: 0L
+            val audioChanged = prevAudioStamp != stamp
             if (audioChanged) {
                 val probed = prober?.invoke(files) ?: probe(files)
+                if (prevAudioStamp != 0L || catalog.alignedAudioStamp(id) != 0L || catalog.anchorCount(id) > 0) resetWorkSync(id)
                 catalog.setAudio(id, a.dir.path, stamp, probed.narrator, probed.tracks, probed.chapters, null)
                 catalog.setMeta(id, 1, probed.meta)
                 catalog.setMeta(id, 0, folderMeta(a.title))
@@ -121,19 +150,52 @@ class Scanner(
         }
         // Works whose files are gone are hidden first, with everything they had; only after the grace period are they deleted.
         val now = clock()
-        // A listing that lacks more than a quarter of the works that are visible (and at least five) is a library
-        // that was only partly read, not that many books removed: nothing is hidden until an admin accepts it.
+        // A listing that lacks more than a quarter of the works—or of either format on its own—that are visible
+        // (and at least five) is a mount that was only partly read, not that many books removed: hold back until confirmed.
         val ids = catalog.allIds()
+        val existingById = ids.associateWith { catalog.workIncludingMissing(it) }
         val vanishing = ids.count { it !in seen && catalog.missingSince(it) == null }
-        if (holdBack(vanishing, presentBefore)) {
+        val nonAcceptedVanishing = ids.count { id ->
+            if (id in seen || catalog.missingSince(id) != null) return@count false
+            val w = existingById[id]
+            val causedByAcceptedEbook = ebookEmptyAccepted && w?.hasEbook == true && w.hasAudio != true
+            val causedByAcceptedAudio = audioEmptyAccepted && w?.hasAudio == true && w.hasEbook != true
+            val causedByBoth = ebookEmptyAccepted && audioEmptyAccepted
+            !(causedByAcceptedEbook || causedByAcceptedAudio || causedByBoth)
+        }
+        val vanishingEbooks = ids.count { id -> existingById[id]?.hasEbook == true && catalog.missingSince(id) == null && id !in seenEbooks }
+        val vanishingAudio = ids.count { id -> existingById[id]?.hasAudio == true && catalog.missingSince(id) == null && id !in seenAudio }
+        val holdAll = holdBack(nonAcceptedVanishing, presentBefore)
+        val holdEbooks = !ebookEmptyAccepted && holdBack(vanishingEbooks, presentEbooksBefore)
+        val holdAudio = !audioEmptyAccepted && holdBack(vanishingAudio, presentAudioBefore)
+        if (holdAll || holdEbooks || holdAudio) {
             if (catalog.acceptedEmpty(PARTIAL)) catalog.setAcceptedEmpty(PARTIAL, false)
             else {
-                partial = "$vanishing of the $presentBefore books the server knows were not found at the last check. Nothing was hidden."
-                log.warn("$vanishing of $presentBefore books were not found in this pass; nothing was hidden until an admin accepts it")
+                partial = when {
+                    holdAll -> "$vanishing of the $presentBefore books the server knows were not found at the last check. Nothing was hidden."
+                    holdEbooks -> "$vanishingEbooks of the $presentEbooksBefore ebooks the server knows were not found at the last check. Nothing was hidden."
+                    else -> "$vanishingAudio of the $presentAudioBefore audiobooks the server knows were not found at the last check. Nothing was hidden."
+                }
+                log.warn("Partial scan held back (works=$vanishing/$presentBefore, ebooks=$vanishingEbooks/$presentEbooksBefore, audio=$vanishingAudio/$presentAudioBefore); nothing was hidden until an admin accepts it")
                 metaRefresh = false
                 return changed
             }
         } else if (catalog.acceptedEmpty(PARTIAL)) catalog.setAcceptedEmpty(PARTIAL, false)
+        // Clear the disappeared half of a paired book whose other half is still present.
+        for (id in seen) {
+            val current = existingById[id] ?: continue
+            if (current.hasAudio && id !in seenAudio) {
+                catalog.setAudio(id, null, 0L, "", emptyList(), emptyList(), null)
+                resetWorkSync(id)
+                changed++
+            }
+            if (current.hasEbook && id !in seenEbooks) {
+                catalog.setEbook(id, null, null, 0L, null, 0)
+                clearStoredBook(id)
+                resetWorkSync(id)
+                changed++
+            }
+        }
         for (id in ids) if (id !in seen) {
             val since = catalog.missingSince(id)
             if (since == null) { catalog.markMissing(id, now); changed++ }
@@ -322,14 +384,30 @@ class Scanner(
         return id
     }
 
-    private fun parsePassages(id: String, epub: File): Result<Int> {
+    private fun clearStoredBook(id: String) {
+        File(config.data, "works/$id/book.json").delete()
+    }
+
+    private fun parsePassages(id: String, epub: File, stamp: Long): Result<Int> {
         val dir = File(config.data, "works/$id").apply { mkdirs() }
+        val tmp = File(dir, "book.json.tmp")
+        val target = File(dir, "book.json")
         return try {
             val book = Ebooks.parse(epub, File(dir, "parse"), id)
-            val stored = StoredBook(book.passages.map { StoredPassage(it.text, it.html, it.section, it.offset, it.block) }, book.toc.map { StoredToc(it.first, it.second) })
-            File(dir, "book.json").writeText(json.encodeToString(stored))
+            val stored = StoredBook(
+                book.passages.map { StoredPassage(it.text, it.html, it.section, it.offset, it.block) },
+                book.toc.map { StoredToc(it.first, it.second) },
+                stamp,
+            )
+            tmp.writeText(json.encodeToString(stored))
+            try {
+                java.nio.file.Files.move(tmp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                java.nio.file.Files.move(tmp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
             Result.success(book.passages.size)
         } catch (e: Exception) {
+            tmp.delete()
             log.warn("Could not parse ${epub.name}: ${e.message}")
             Result.failure(e)
         } finally {
@@ -337,10 +415,20 @@ class Scanner(
         }
     }
 
-    /** The parsed sentences of a work, as the aligner and the app see them. */
+    /** The parsed sentences of a work, as the aligner and the app see them. Returns null if no current ebook matches. */
     fun storedBook(id: String): StoredBook? {
+        val work = catalog.workIncludingMissing(id) ?: return null
+        if (!work.hasEbook || work.passages <= 0) return null
         val file = File(config.data, "works/$id/book.json")
-        return if (file.isFile) json.decodeFromString<StoredBook>(file.readText()) else null
+        if (!file.isFile) return null
+        val stored = runCatching { json.decodeFromString<StoredBook>(file.readText()) }.getOrNull() ?: return null
+        if (stored.stamp == 0L) return null
+        val currentStamp = catalog.stamps(id)?.first ?: 0L
+        if (currentStamp != 0L && stored.stamp != currentStamp) return null
+        val ep = work.ebookPath?.takeIf { it.isNotBlank() } ?: return null
+        val src = File(ep)
+        if (!src.isFile || (src.lastModified() xor src.length()) != stored.stamp) return null
+        return stored
     }
 
     /** A Book for the aligner: the parsed sentences with the catalog's tracks and chapters. */
@@ -529,10 +617,24 @@ class Scanner(
 
     private fun ffprobe(file: File): JSONObject {
         val process = ProcessBuilder("ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_chapters", file.path)
-            .redirectErrorStream(false).start()
-        val text = process.inputStream.bufferedReader().readText()
-        process.errorStream.close()
-        if (!process.waitFor(60, TimeUnit.SECONDS)) { process.destroyForcibly(); error("ffprobe timed out on ${file.name}") }
+            .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+        process.outputStream.close()
+        var text = ""
+        var readErr: Throwable? = null
+        val reader = Thread({
+            try {
+                text = process.inputStream.bufferedReader().use { it.readText() }
+            } catch (t: Throwable) {
+                readErr = t
+            }
+        }, "ffprobe-read").apply { isDaemon = true; start() }
+        if (!process.waitFor(60, TimeUnit.SECONDS)) {
+            process.destroyForcibly()
+            reader.join(2000)
+            error("ffprobe timed out on ${file.name}")
+        }
+        reader.join(5000)
+        readErr?.let { throw it }
         return JSONObject(text.ifBlank { "{}" })
     }
 

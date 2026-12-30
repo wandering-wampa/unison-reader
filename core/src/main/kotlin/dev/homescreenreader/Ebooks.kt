@@ -138,8 +138,9 @@ object Ebooks {
             fun read(path: String): ByteArray {
                 require(!path.startsWith('/') && !path.split('/').contains("..")) { "Unsafe EPUB path" }
                 val entry = zip.getEntry(path) ?: error("Missing EPUB resource: $path")
-                val bytes = zip.getInputStream(entry).use { it.readNBytes(maxBytes.toInt() + 1) }
-                require(bytes.size <= maxBytes) { "Expanded EPUB exceeds limit" }
+                val limit = maxBytes.coerceIn(0L, (Int.MAX_VALUE - 1).toLong())
+                val bytes = zip.getInputStream(entry).use { it.readNBytes(limit.toInt() + 1) }
+                require(bytes.size <= limit) { "Expanded EPUB exceeds limit" }
                 return bytes
             }
             fun xml(path: String): org.jsoup.nodes.Document {

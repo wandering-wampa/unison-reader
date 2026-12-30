@@ -143,7 +143,16 @@ class LayoutAudit(
             if (v is ViewGroup && v !is WebView) {
                 val h = v is HorizontalScrollView
                 val vs = isVerticalScroller(v)
-                for (i in 0 until v.childCount) walk(v.getChildAt(i), rect, scrollH || h, scrollV || vs, if (h || vs) v else group, a)
+                if (v is androidx.viewpager.widget.ViewPager) {
+                    val left = v.scrollX; val right = left + v.width
+                    for (i in 0 until v.childCount) {
+                        val c = v.getChildAt(i)
+                        val cx = (c.left + c.right) / 2
+                        if (cx in left..right) walk(c, rect, scrollH, scrollV || vs, group, a)
+                    }
+                } else {
+                    for (i in 0 until v.childCount) walk(v.getChildAt(i), rect, scrollH || h, scrollV || vs, if (h || vs) v else group, a)
+                }
             }
         }
         walk(root, null, false, false, null, 1f)

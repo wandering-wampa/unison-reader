@@ -77,7 +77,9 @@ class TheaterChecks(private val runner: Instrumentation, private val report: (St
                             started = true
                             val resume = screen(activity, "watchHome", "Continue watching")
                             check(resume.indexOf("Continue watching") < resume.indexOf("Recently added"))
-                            check("Series name" in screen(activity, "watchRecent", "S1 E1 · Pilot"))
+                            // The poster shows the episode number and exposes the full caption to TalkBack.
+                            val recent = screen(activity, "watchRecent", "S1 E1")
+                            check("Series name" in recent && "S1 E1 · Pilot" in recent)
                             check("Filters" in screen(activity, "watchMovies", "Feature film"))
                             val details = screen(activity, "watchDetail:film", "Mark watched")
                             check(details.indexOf("Play") in 0 until details.indexOf("Film synopsis"))
@@ -113,6 +115,7 @@ class TheaterChecks(private val runner: Instrumentation, private val report: (St
             val selected = tab(toTheater)
             check(selected.isSelected)
             val switch = selected.parent as LibraryModeSwitch
+            check(switch.background == null && selected.background == null) { "Mode tabs should only have an underline" }
             check(switch.position == if (animate) 1f - target else target)
             root.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
                 override fun onPreDraw(): Boolean {
@@ -139,6 +142,9 @@ class TheaterChecks(private val runner: Instrumentation, private val report: (St
                     fun visit(view: View) {
                         if (view.visibility != View.VISIBLE) return
                         if (view is TextView) add(view.text.toString())
+                        if (view.tag == "poster-meta" || view is android.widget.ImageButton) {
+                            view.contentDescription?.let { add(it.toString()) }
+                        }
                         if (view is ViewGroup) for (i in 0 until view.childCount) visit(view.getChildAt(i))
                     }
                     visit(activity.window.decorView)

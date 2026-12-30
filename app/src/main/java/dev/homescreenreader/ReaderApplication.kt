@@ -13,7 +13,7 @@ class ReaderApplication : Application() {
     companion object {
         /** Light, dark or the phone's setting, for every screen of the app. AppCompat redraws open screens when it changes. */
         fun applyTheme(theme: String) = androidx.appcompat.app.AppCompatDelegate.setDefaultNightMode(
-            when (theme) {
+            when (if (BuildConfig.TV_BUILD) "dark" else theme) {
                 "light" -> androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_NO
                 "dark" -> androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_YES
                 else -> androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM

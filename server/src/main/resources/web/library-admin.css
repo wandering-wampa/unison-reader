@@ -1,0 +1,68 @@
+/* Library administration shares Theater's ink and sea-glass palette. */
+.la-page { min-height: calc(100vh - 70px); background: radial-gradient(ellipse at 90% 0, #15373f66, transparent 42%), #080f17; }
+.la-content { max-width: none; margin: 0; padding: 36px var(--gutter) 72px; }
+.la-header { display: flex; align-items: center; justify-content: space-between; gap: 28px; margin-bottom: 16px; }
+.la-header h1 { font-size: clamp(30px, 3.6vw, 52px); line-height: 1.12; letter-spacing: -.045em; margin: 12px 0; font-weight: 650; }
+.la-intro, .la-muted { color: var(--t-muted); font-size: 14px; line-height: 1.6; }
+.la-actions { display: flex; gap: 10px; flex-shrink: 0; }
+.la-page .la-button { padding: 12px 18px; border: 1px solid #ffffff30; border-radius: 8px; background: #ffffff08; color: var(--t-text); cursor: pointer; font-size: 13px; font-weight: 600; }
+.la-page .la-button:hover:not(:disabled) { background: #ffffff14; border-color: #a2e5d980; }
+.la-page .la-primary { background: var(--t-accent); border-color: var(--t-accent); color: #102a2b; }
+.la-page .la-primary:hover:not(:disabled) { background: #c3f7ec; }
+.la-page .la-button:disabled { opacity: .55; }
+.la-notice { color: #ffcaad; background: #ffad990b; border: 1px solid #ffad9936; border-radius: 8px; padding: 12px 16px; font-size: 13px; line-height: 1.5; }
+.la-notice:empty { display: none; }
+.la-updated { color: var(--t-muted); font-size: 11px; margin: 20px 0; }
+.la-snapshot { display: grid; gap: 22px; }
+.la-scan-strip { display: flex; align-items: center; justify-content: space-between; gap: 24px; background: linear-gradient(110deg, #17373b, #11232e); border: 1px solid #a2e5d930; border-radius: 12px; padding: 24px; }
+.la-scan-strip p { margin: 10px 0 0; font-size: 13px; color: #bfd0d4; }
+.la-scan-strip > dl { display: flex; gap: 35px; margin: 0; }
+.la-pill { display: inline-flex; align-items: center; width: fit-content; border: 1px solid #ffcaad40; background: #ffcaad0c; color: #ffd0b9; font-size: 10px; font-weight: 600; border-radius: 5px; padding: 5px 8px; line-height: 1.3; overflow-wrap: anywhere; }
+.la-pill.la-good { border-color: #a2e5d94a; background: #a2e5d90d; color: #b6f4e8; }
+.la-metrics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; margin: 0; }
+.la-metrics > div { min-width: 0; padding: 22px 18px; background: #111f29; border: 1px solid #ffffff14; border-radius: 10px; }
+.la-metric dt { color: #a1b0b8; font-size: 11px; line-height: 1.4; margin-bottom: 8px; }
+.la-metric dd { margin: 0; color: #f2f4ef; font-weight: 600; font-size: 16px; line-height: 1.4; overflow-wrap: anywhere; }
+.la-metrics dd { font-size: clamp(25px, 2.2vw, 36px); letter-spacing: -.03em; }
+.la-metric small { color: #a1b0b8; font-size: 10px; line-height: 1.5; display: block; margin-top: 7px; }
+.la-columns { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 22px; align-items: start; }
+.la-panel { background: #101c26; border: 1px solid #ffffff1a; border-radius: 12px; padding: 24px; min-width: 0; }
+.la-section-heading { margin-bottom: 20px; }
+.la-section-heading h2 { font-size: 17px; font-weight: 600; margin: 0; letter-spacing: -.02em; }
+.la-section-heading p { color: #a1b0b8; font-size: 12px; line-height: 1.5; margin: 7px 0 0; }
+.la-issue-heading { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.la-count { color: #9eb3bd; font-size: 11px; }
+.la-page select { margin-left: auto; max-width: 100%; color: #dce7e8; background: #152934; border: 1px solid #ffffff28; border-radius: 6px; padding: 8px 28px 8px 10px; font-size: 12px; }
+.la-issue-list { max-height: 400px; overflow-y: auto; scrollbar-color: #44616a #101c26; }
+.la-issue { display: flex; gap: 14px; align-items: flex-start; padding: 16px 0; border-top: 1px solid #ffffff10; }
+.la-issue:first-child { border-top: 0; padding-top: 0; }
+.la-issue > .la-pill { min-width: 72px; justify-content: center; flex: none; }
+.la-page h3 { font-size: 13px; font-weight: 600; margin: 0; line-height: 1.5; overflow-wrap: anywhere; }
+.la-issue p, .la-health-row p { font-size: 12px; color: #a1b0b8; line-height: 1.65; margin: 5px 0 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.la-empty { color: #a1b0b8; font-size: 13px; line-height: 1.7; padding: 12px 0; margin: 0; }
+.la-link { display: inline-block; font-size: 12px; color: #a2e5d9; margin-top: 20px; padding: 5px 0; }
+.la-link:hover { text-decoration: underline; }
+.la-queue-number { font-size: 48px; letter-spacing: -.04em; margin: 10px 0 0; color: #f2f4ef; }
+.la-queue-number + p { margin: 0; }
+.la-table-scroll { overflow-x: auto; max-width: 100%; scrollbar-color: #44616a #101c26; }
+.la-history table { width: 100%; border-collapse: collapse; font-size: 12px; text-align: left; }
+.la-history th { color: #9eb3bd; font-size: 10px; font-weight: 500; padding: 0 14px 13px; white-space: nowrap; }
+.la-history td { border-top: 1px solid #ffffff10; padding: 15px 14px; vertical-align: top; }
+.la-history th:first-child, .la-history td:first-child { padding-left: 0; }
+.la-history td:first-child { min-width: 175px; }
+.la-history strong { font-weight: 500; white-space: nowrap; }
+.la-history small { display: block; font-size: 10px; color: #a1b0b8; margin-top: 5px; }
+.la-error-text { color: #ffbdab; display: block; min-width: 130px; max-width: 320px; overflow-wrap: anywhere; }
+.la-telemetry { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; margin: 22px 0 0; }
+.la-health-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; border-top: 1px solid #ffffff10; padding: 16px 0; }
+.la-health-row:last-child { padding-bottom: 0; }
+.la-health-row .la-pill { flex: none; }
+.la-session { border-top: 1px solid #ffffff10; padding: 20px 0; }
+.la-session:last-child { padding-bottom: 0; }
+.la-session-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.la-session-details { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 20px; margin: 18px 0 0; }
+.la-session-details dd { font-size: 12px; font-weight: 400; }
+.la-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+@media (max-width: 1100px) { .la-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); } .la-columns { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .la-header { align-items: flex-start; } .la-actions { flex-wrap: wrap; justify-content: flex-end; } }
+@media (max-width: 760px) { .la-content { padding-top: 30px; } .la-header { flex-direction: column; gap: 18px; } .la-actions { justify-content: flex-start; } .la-columns { grid-template-columns: minmax(0, 1fr); } .la-scan-strip { align-items: flex-start; flex-direction: column; } .la-scan-strip > dl { flex-wrap: wrap; gap: 20px; } .la-panel { padding: 20px; } .la-session-details { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 440px) { .la-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .la-metrics > div { padding: 18px 14px; } .la-issue { flex-direction: column; gap: 8px; } .la-issue-heading select { width: 100%; margin: 0; } .la-health-row { flex-wrap: wrap; } .la-header h1 { font-size: 31px; } .la-actions { width: 100%; } .la-actions .la-button { flex: 1; } }

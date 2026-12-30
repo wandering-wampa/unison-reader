@@ -31,6 +31,7 @@ class ContinueTest {
             comics.putSeries(ComicSeries("s1", "Night Owl", "", "", "ltr"), updated)
             val i = ComicIssue("i1", "s1", "", 1.0, "1", "", "", "", 0, 0, "/c/1.cbz", 1, "cbz", 8, List(8) { "p$it.png" }, "ready", "", null, "ltr", updated, updated)
             comics.putIssue(i)
+            comics.clearPlaces(1)
             comics.savePlace(1, i, "d", "", page, null, updated)
             return i.id
         }

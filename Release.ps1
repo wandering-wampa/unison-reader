@@ -41,8 +41,15 @@ if (RunGit tag --list $tag) { throw "Tag $tag already exists." }
 $gradle = Get-Content $gradleFile -Raw
 $server = Get-Content $serverFile -Raw
 if ($server -notmatch 'const val NAME = "[^"]+"') { throw "The server's version label (const val NAME) was not found in $serverFile." }
-$code = [int]([regex]::Match($gradle, 'versionCode = (\d+)').Groups[1].Value)
-$current = [regex]::Match($gradle, 'versionName = "([^"]+)"').Groups[1].Value
+$codeMatches = [regex]::Matches($gradle, '(?m)^(\s+)versionCode = (\d+)(\r?)$')
+$nameMatches = [regex]::Matches($gradle, '(?m)^(\s+)versionName = "([^"]+)"(\r?)$')
+if ($codeMatches.Count -ne 1) { throw "Expected exactly 1 phone versionCode assignment in $gradleFile, found $($codeMatches.Count)." }
+if ($nameMatches.Count -ne 1) { throw "Expected exactly 1 phone versionName assignment in $gradleFile, found $($nameMatches.Count)." }
+$code = [int]$codeMatches[0].Groups[2].Value
+$current = $nameMatches[0].Groups[2].Value
+$tvCodeDecl = [regex]::Match($gradle, '(?m)^val tvVersionCode = \d+\r?$').Value
+$tvNameDecl = [regex]::Match($gradle, '(?m)^val tvVersionName = "[^"]+"\r?$').Value
+if (-not $tvCodeDecl -or -not $tvNameDecl) { throw "TV version declarations not found in $gradleFile." }
 if ([version]$Version -le [version]$current) { throw "Version $Version is not above the current $current." }
 $previousTag = (RunGit tag --list 'v*' --sort=-v:refname | Select-Object -First 1)
 if (-not $DryRun) {
@@ -62,9 +69,14 @@ if (-not $Notes) {
 
 # ---- Bump and build. A failure or a dry run puts the version file back.
 Step 'Build'
-$bumped = $gradle -replace 'versionCode = \d+', "versionCode = $($code + 1)" -replace 'versionName = "[^"]+"', "versionName = `"$Version`""
+$bumped = [regex]::Replace($gradle, '(?m)^(\s+)versionCode = \d+(\r?)$', "`${1}versionCode = $($code + 1)`${2}")
+$bumped = [regex]::Replace($bumped, '(?m)^(\s+)versionName = "[^"]+"(\r?)$', "`${1}versionName = `"$Version`"`${2}")
+if (-not $bumped.Contains($tvCodeDecl) -or -not $bumped.Contains($tvNameDecl) -or
+    -not $bumped.Contains('versionCode = tvVersionCode') -or -not $bumped.Contains('versionName = tvVersionName')) {
+    throw "Refusing release: TV version declarations or references in $gradleFile would be altered."
+}
 Set-Content $gradleFile $bumped -NoNewline
-Set-Content $serverFile ($server -replace 'const val NAME = "[^"]+"', "const val NAME = `"$Version`"") -NoNewline
+Set-Content $serverFile ([regex]::Replace($server, 'const val NAME = "[^"]+"', "const val NAME = `"$Version`"")) -NoNewline
 try {
     # The packager patches the last APK in place: after a change of edition (or any big removal) the file keeps its old size unless it starts fresh.
     Remove-Item 'app\build\outputs\apk\debug\app-debug.apk', 'app\build\intermediates\incremental\packageDebug' -Recurse -Force -ErrorAction SilentlyContinue

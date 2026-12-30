@@ -5,6 +5,7 @@ import android.content.res.ColorStateList
 import android.graphics.*
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.view.Gravity
 import android.graphics.Rect
 import android.view.MotionEvent
@@ -15,16 +16,13 @@ import android.widget.*
 import androidx.core.graphics.PathParser
 import com.google.android.material.button.MaterialButton
 
-/** Small native design system shared by the library and reading sheets. */
-/**
- * The Unison look, as tokens. Light is the Reading Room: cream paper, ink text, one deep-blue action
- * colour; dark is the Night room: blue-black paper, cream text, teal actions. Teal means "live or in
- * sync" and nothing else; the active tab is ink on cream rather than a second blue; headings are the
- * brand's ink. The reading page keeps its own papers (ReadingColors) and borrows the teal band.
- */
+/** Library and Theater share their browsing palette. ReadingColors owns the reading page. */
 class BookishUi(val context: Context) {
+    val isTvUiMode: Boolean =
+        BuildConfig.TV_BUILD || (context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK) == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+            context.packageManager.hasSystemFeature("android.software.leanback")
     val style: String = ReadingState(context).uiTheme
-    val isDark: Boolean = ReadingColors.dark(context)
+    val isDark: Boolean = BuildConfig.TV_BUILD || ReadingColors.dark(context)
     private fun c(light: String, dark: String) = Color.parseColor(if (isDark) dark else light)
 
     private data class Palette(
@@ -102,10 +100,10 @@ class BookishUi(val context: Context) {
             live = "#8C6126", liveText = "#8C6126", highlight = "#F3D3D8", error = "#A6263A", gold = "#8C6126",
         )
         else -> if (isDark) Palette(
-            paper = "#0B2231", surface = "#0F2D40", surfaceHigh = "#173B4D",
-            line = "#1E4056", edge = "#1E4056", ink = "#F3EEDF", heading = "#F3EEDF", muted = "#A6B4BE",
-            accent = "#00B7BC", onAccent = "#062F47", selected = "#FFF5DE", onSelected = "#062F47",
-            live = "#00B7BC", liveText = "#5FD3D6", highlight = "#125657", error = "#F0A090", gold = "#00B7BC",
+            paper = "#080F17", surface = "#111F29", surfaceHigh = "#14232C",
+            line = "#25313B", edge = "#36434C", ink = "#F2F4EF", heading = "#F2F4EF", muted = "#A1B0B8",
+            accent = "#A2E5D9", onAccent = "#102A2B", selected = "#A2E5D9", onSelected = "#102A2B",
+            live = "#A2E5D9", liveText = "#A2E5D9", highlight = "#225257", error = "#FFAD99", gold = "#A2E5D9",
         ) else Palette(
             paper = "#FBF6EA", surface = "#F3EDDE", surfaceHigh = "#EAE2CF",
             line = "#E6DECB", edge = "#CFC3A6", ink = "#1E2B33", heading = "#062F47", muted = "#5F6E78",
@@ -114,7 +112,7 @@ class BookishUi(val context: Context) {
         )
     }
 
-    val paper = Color.parseColor(pal.paper)
+    val paper = if (BuildConfig.TV_BUILD) Color.rgb(9,15,24) else Color.parseColor(pal.paper)
     val surface = Color.parseColor(pal.surface)
     val surfaceHigh = Color.parseColor(pal.surfaceHigh)
     val line = Color.parseColor(pal.line)
@@ -149,14 +147,13 @@ class BookishUi(val context: Context) {
         "atmos" -> 16
         "stage" -> 11
         "lounge" -> 10
-        else -> 12
+        else -> 8
     }
     val buttonRadiusDp: Int = when (style) {
         "index" -> 3
         "kinetic" -> 5
         "deck" -> 12
-        "stage", "atmos", "lounge" -> 24
-        else -> 14
+        else -> 8
     }
     val cardStrokeDp: Int = when (style) {
         "deck" -> 0
@@ -172,7 +169,7 @@ class BookishUi(val context: Context) {
         "stage", "deck", "atmos" -> sansMedium
         "kinetic" -> Typeface.create("sans-serif", Typeface.BOLD)
         "index", "lounge" -> serifBold
-        else -> serif
+        else -> sansMedium
     }
     fun dp(n: Int) = (n * context.resources.displayMetrics.density).toInt()
     fun shape(color: Int, radius: Int = cardRadiusDp) = GradientDrawable().apply {
@@ -235,7 +232,36 @@ class BookishUi(val context: Context) {
             setTextColor(if (primary) onAccent else ink)
             setOnClickListener { action() }
             touchTarget()
+            remoteFocus(this)
         }
+    /** Make custom poster/card targets reachable and obvious with a Fire TV D-pad. */
+    fun remoteFocus(view: View, outline: View = view) {
+        if (!isTvUiMode) return
+        view.isFocusable = true
+        view.setDefaultFocusHighlightEnabled(false)
+        val focusRing = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                cornerRadius = dp(9).toFloat()
+                setStroke(dp(3), TvStyle.focus)
+            })
+            addState(intArrayOf(), GradientDrawable().apply { setColor(Color.TRANSPARENT) })
+        }
+        if (outline === view) view.foreground = focusRing
+        val baseElevation = view.elevation
+        view.setOnFocusChangeListener { focused, hasFocus ->
+            // Child views added before duplicateParentState was enabled may not propagate
+            // focus on Fire OS. Drive the artwork outline directly from the card.
+            if (outline !== view) {
+                outline.foreground = if (hasFocus) GradientDrawable().apply {
+                    cornerRadius = dp(minOf(posterRadiusDp, 10)).toFloat()
+                    setColor(Color.TRANSPARENT)
+                    setStroke(dp(3), TvStyle.focus)
+                } else null
+            }
+            focused.elevation = if (hasFocus) maxOf(baseElevation, dp(8).toFloat()) else baseElevation
+        }
+    }
     /**
      * Tints a button `fill`. A button filled with `surface` gets the 1 dp `line` edge that cards have, so it does not blend into the card
      * in the dark theme; any other fill gets an edge of its own colour, which shows nothing. Used where a button changes between
@@ -264,14 +290,12 @@ class BookishUi(val context: Context) {
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
-    /**
-     * One card of Home's "continue" stack: paper, a hairline border, 14 dp corners and 12 dp inside. The cover (76 dp wide) is at
-     * the left; beside it a small label, the title (two lines at most), a muted line under it, the bar, `figures` (the line
-     * under the bar) and `button`. `wide`, when given, goes across the card's whole width under the cover and the text.
-     */
-    fun continueCard(cover: View, label: String, title: String, under: String, percent: Int, figures: View, button: View?, wide: View? = null, squeeze: Squeeze? = null): LinearLayout {
-        // With a [Squeeze] the gaps and the card's own top and bottom padding can give way (never the text, the cover or the button).
-        fun gap(parent: LinearLayout, natural: Int, min: Int) { if (squeeze != null) squeeze.space(parent, natural, min) else space(parent, natural) }
+    fun addContinueCard(content: LinearLayout, cover: CoverSlot, label: String, title: String, under: String, percent: Int, figures: View, button: View?, wide: View? = null) {
+        if (content is ShelfFeature) {
+            content.addCard(featureCard(cover, label, title, under, percent, figures, button, wide, content.compact))
+            return
+        }
+        // TV has a separate featured title and keeps the other actions in compact rows.
         val card = column().apply {
             background = when (style) {
                 "default" -> GradientDrawable().apply { setColor(paper); cornerRadius = dp(14).toFloat(); setStroke(dp(1), line) }
@@ -281,27 +305,24 @@ class BookishUi(val context: Context) {
                 else -> cardBg(surface, cardRadiusDp, cardStrokeDp)
             }
             if (style == "deck") elevation = dp(3).toFloat()
-            // With a [Squeeze] the top and bottom 12 dp are two gaps that can give way instead of padding.
-            setPadding(dp(12), if (squeeze != null) 0 else dp(12), dp(12), if (squeeze != null) 0 else dp(12))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
         }
-        squeeze?.space(card, 12, 7)
         val top = row().apply { gravity = Gravity.TOP }
         top.addView(cover)
         val info = column().apply { setPadding(dp(12), 0, 0, 0) }
         info.addView(caption(label))
-        gap(info, 3, 2)
+        space(info, 3)
         info.addView(text(title, 16f, true).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
-        if (under.isNotBlank()) { gap(info, 2, 1); info.addView(text(under, 12f).apply { setTextColor(muted); maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }) }
-        gap(info, 9, 5)
+        if (under.isNotBlank()) { space(info, 2); info.addView(text(under, 12f).apply { setTextColor(muted); maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }) }
+        space(info, 9)
         info.addView(progressBar(percent), LinearLayout.LayoutParams(-1, dp(3)))
-        gap(info, 5, 3)
+        space(info, 5)
         info.addView(figures)
-        if (button != null) { gap(info, 10, 6); info.addView(button, LinearLayout.LayoutParams(-1, -2)) }
+        if (button != null) { space(info, 10); info.addView(button, LinearLayout.LayoutParams(-1, -2)) }
         top.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
         card.addView(top, LinearLayout.LayoutParams(-1, -2))
-        if (wide != null) { gap(card, 10, 6); card.addView(wide, LinearLayout.LayoutParams(-1, -2)) }
-        squeeze?.space(card, 12, 7)
-        return card
+        if (wide != null) { space(card, 10); card.addView(wide, LinearLayout.LayoutParams(-1, -2)) }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2))
     }
 
     /** A button for a continue card: 12 dp at the sides, a label on one line. */
@@ -310,10 +331,11 @@ class BookishUi(val context: Context) {
             setPadding(dp(12), 0, dp(12), 0); maxLines = 1; contentDescription = description
             // On a narrow card (a small phone at a large font) the long label would wrap: it gives way to its short form, never the text size.
             val short = when (value) { "Continue listening" -> "Listen"; "Continue reading" -> "Read"; "Continue issue" -> "Continue"; else -> null }
-            if (short != null) addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            if (BuildConfig.TV_BUILD && short != null) addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
                 val b = v as MaterialButton
                 if (b.text.toString() == value && b.layout != null && (b.lineCount > 1 || b.layout.getLineWidth(0) > b.width - b.paddingLeft - b.paddingRight - b.iconPadding)) b.post { if (b.text.toString() == value) b.text = short }
             }
+            if (!BuildConfig.TV_BUILD) maxLines = 2
         }
 
     fun icon(name: String, label: String, color: Int = ink, action: () -> Unit) =
@@ -325,6 +347,8 @@ class BookishUi(val context: Context) {
             background = attrs.getDrawable(0); attrs.recycle()
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
             setOnClickListener { action() }
+            remoteFocus(this)
+            if (isTvUiMode) layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
         }
     /**
      * A book's cover in a slot of the given size (the slot never changes size, so no row or layout moves). A loaded image
@@ -336,7 +360,9 @@ class BookishUi(val context: Context) {
         val slot = CoverSlot(this, width, height, gravity, fitHeight).apply { contentDescription = "Cover of ${book.title}" }
         // `listening`: where the audiobook is being played, its own picture comes first (see Book.listeningCover).
         val path = if (listening) book.listeningCover else book.cover
-        val bitmap = if (path.isNotBlank()) coverBitmap(path, dp(width)) else null
+        val bitmap = listOf(path, book.audioCover, book.cover).distinct().firstNotNullOfOrNull {
+            if (it.isNotBlank()) coverBitmap(it, dp(width)) else null
+        }
         if (bitmap != null) slot.showBitmap(bitmap)
         else slot.showPlaceholder(coverTitle(book.title, 18f, 12, 16, 0))
         return slot
@@ -350,7 +376,8 @@ class BookishUi(val context: Context) {
  */
 class CoverSlot(private val ui: BookishUi, widthDp: Int, heightDp: Int, private val place: Int, fitHeight: Boolean = false) : FrameLayout(ui.context) {
     private val slotWidth = ui.dp(widthDp); private val slotHeight = ui.dp(heightDp)
-    private val card = FrameLayout(ui.context).apply { background = ui.shape(ui.surface, 5); clipToOutline = true }
+    private val radius = minOf(ui.posterRadiusDp, 10)
+    private val card = FrameLayout(ui.context).apply { background = ui.shape(ui.surface, radius); clipToOutline = true }
     init {
         clipChildren = false; clipToPadding = false
         // With `fitHeight` (the Home hero, alone) the slot is as tall as its card; every list row keeps a fixed slot so rows stay aligned.
@@ -363,9 +390,19 @@ class CoverSlot(private val ui: BookishUi, widthDp: Int, heightDp: Int, private 
     /** A cover with no picture gets a 1 dp `edge` outline, so a cream tile does not vanish into a cream page. */
     fun showPlaceholder(label: View) {
         card.removeAllViews(); cardHeight(slotHeight); card.addView(label, LayoutParams(-1, -1))
-        card.foreground = GradientDrawable().apply { setColor(0); cornerRadius = ui.dp(5).toFloat(); setStroke(ui.dp(1), ui.edge) }
+        card.foreground = GradientDrawable().apply { setColor(0); cornerRadius = ui.dp(radius).toFloat(); setStroke(ui.dp(1), ui.edge) }
     }
-    fun showBitmap(bitmap: Bitmap) = show(ImageView(context).apply { setImageBitmap(bitmap) }, bitmap.width, bitmap.height)
+    private var onImage: ((Bitmap) -> Unit)? = null
+    internal var visibilityTarget: View? = null
+    internal fun onArtwork(listener: (Bitmap) -> Unit) {
+        onImage = listener
+        val image = card.getChildAt(0) as? ImageView
+        (image?.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.let(listener)
+    }
+    fun showBitmap(bitmap: Bitmap) {
+        show(ImageView(context).apply { setImageBitmap(bitmap) }, bitmap.width, bitmap.height)
+        onImage?.invoke(bitmap)
+    }
     /** An image file; a file that cannot be read leaves what was shown. */
     fun showFile(file: java.io.File) {
         // Downsampled and cached like every other cover, never a full-size decode on the main thread.
@@ -426,6 +463,7 @@ class BookishIcon(private val name: String, private val tint: Int) : Drawable() 
             "swap" -> "M4 8 H18 M14 4 L18 8 L14 12 M20 16 H6 M10 12 L6 16 L10 20"
             "doc" -> "M6 3 H14 L18 7 V21 H6 Z M14 3 V7 H18 M9 12 H15 M9 16 H15"
             "server" -> "M4 4 H20 V10 H4 Z M4 14 H20 V20 H4 Z M8 7 H8.1 M8 17 H8.1"
+            "font" -> "M5 19 L12 5 L19 19 M8 14 H16"
             else -> "M5 19 L12 5 L19 19 M8 14 H16"
         }
         if (name == "more") {
@@ -435,8 +473,13 @@ class BookishIcon(private val name: String, private val tint: Int) : Drawable() 
         } else PathParser.createPathFromPathData(data)?.let { canvas.drawPath(it, paint) }
         canvas.restoreToCount(save)
     }
-    override fun setAlpha(alpha: Int) { paint.alpha = alpha }
-    override fun setColorFilter(filter: ColorFilter?) { paint.colorFilter = filter }
+    override fun setAlpha(alpha: Int) { paint.alpha = alpha; invalidateSelf() }
+    override fun setColorFilter(filter: ColorFilter?) { paint.colorFilter = filter; invalidateSelf() }
+    override fun setTint(tintColor: Int) { paint.color = tintColor; invalidateSelf() }
+    override fun setTintList(tint: ColorStateList?) {
+        paint.color = tint?.getColorForState(state, this.tint) ?: this.tint
+        invalidateSelf()
+    }
     @Deprecated("Deprecated in Java") override fun getOpacity() = PixelFormat.TRANSLUCENT
 }
 
@@ -444,7 +487,7 @@ class BookishIcon(private val name: String, private val tint: Int) : Drawable() 
  * A ring turning round a button, drawn over it (the view's foreground) while what was pressed is on its way. It keeps
  * itself turning for as long as it is shown; with the phone's animations switched off it is a still, open ring.
  */
-class BookishRing(tint: Int, private val inset: Int, private val stroke: Float) : Drawable() {
+class BookishRing(private val tint: Int, private val inset: Int, private val stroke: Float) : Drawable() {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = tint; style = Paint.Style.STROKE; strokeWidth = stroke; strokeCap = Paint.Cap.ROUND }
     private val box = RectF()
     override fun draw(canvas: Canvas) {
@@ -455,8 +498,13 @@ class BookishRing(tint: Int, private val inset: Int, private val stroke: Float) 
         canvas.drawArc(box, if (turning) (android.os.SystemClock.uptimeMillis() % 1000) * .36f else -60f, 250f, false, paint)
         if (turning && isVisible) invalidateSelf()
     }
-    override fun setAlpha(alpha: Int) { paint.alpha = alpha }
-    override fun setColorFilter(filter: ColorFilter?) { paint.colorFilter = filter }
+    override fun setAlpha(alpha: Int) { paint.alpha = alpha; invalidateSelf() }
+    override fun setColorFilter(filter: ColorFilter?) { paint.colorFilter = filter; invalidateSelf() }
+    override fun setTint(tintColor: Int) { paint.color = tintColor; invalidateSelf() }
+    override fun setTintList(tint: ColorStateList?) {
+        paint.color = tint?.getColorForState(state, this.tint) ?: this.tint
+        invalidateSelf()
+    }
     @Deprecated("Deprecated in Java") override fun getOpacity() = PixelFormat.TRANSLUCENT
 }
 
@@ -942,17 +990,17 @@ private val coverCache = object : android.util.LruCache<String, android.graphics
 }
 
 /** A cover decoded at about the width it is shown at (never the full-size file), or null when the file cannot be read. */
-internal fun coverBitmap(path: String, widthPx: Int): android.graphics.Bitmap? {
+internal fun coverBitmap(path: String, widthPx: Int, cache: Boolean = true): android.graphics.Bitmap? {
     val file = java.io.File(path)
     val key = path + "|" + file.lastModified() + "|" + widthPx
-    coverCache.get(key)?.let { return it }
+    if (cache) coverCache.get(key)?.let { return it }
     val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
     android.graphics.BitmapFactory.decodeFile(path, bounds)
     if (bounds.outWidth <= 0) return null
     var sample = 1
     while (bounds.outWidth / (sample * 2) >= widthPx) sample *= 2
     val bitmap = android.graphics.BitmapFactory.decodeFile(path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
-    coverCache.put(key, bitmap)
+    if (cache) coverCache.put(key, bitmap)
     return bitmap
 }
 
@@ -1231,123 +1279,6 @@ class TouchTargets(private val group: ViewGroup, private val minDp: Int) : Touch
 }
 
 /**
- * The spacing of a stack of cards that can give way together, from natural (`t` = 0) to its minimum (`t` = 1), and a little
- * past natural for a negative `t`: gaps between things and the top and bottom space of a card. Text, covers and buttons never
- * change size. Everything registered moves by the same `t`, so the stack's height is a steady function of it ([ContinueFit]
- * finds the `t` that makes the stack fit). A change here only edits layout parameters and marks the parents for measuring; it
- * never asks for a layout pass by itself, so it is safe inside a measure pass.
- */
-class Squeeze(private val ui: BookishUi) {
-    private val parts = ArrayList<(Float) -> Unit>()
-    private val parents = LinkedHashSet<View>()
-
-    private val shared = ArrayList<View>()
-    private val bonus = HashMap<View, Int>()
-
-    /** A gap of `natural` dp that can go down to `min` dp. A `share` gap also takes its part of the pixels that rounding leaves over ([spread]). */
-    fun space(parent: LinearLayout, natural: Int, min: Int, share: Boolean = false): View {
-        val v = View(ui.context)
-        parent.addView(v, LinearLayout.LayoutParams(1, ui.dp(natural)))
-        parents.add(parent)
-        if (share) shared.add(v)
-        parts.add { f -> (v.layoutParams as LinearLayout.LayoutParams).height = at(natural, min, f) + (bonus[v] ?: 0) }
-        return v
-    }
-
-    fun clearSpread() { bonus.clear() }
-
-    /** Gives `px` pixels, one at a time, to the shared gaps and `last` (the gap after the stack) alike. */
-    fun spread(px: Int, last: View) {
-        val all = shared + last
-        all.forEachIndexed { i, v -> bonus[v] = px / all.size + if (i < px % all.size) 1 else 0 }
-    }
-
-    fun bonusOf(v: View) = bonus[v] ?: 0
-
-    /** What the piece does by itself, for a part that is not a plain gap (the stack's last gap). */
-    fun part(set: (Float) -> Unit) { parts.add(set) }
-
-    fun at(natural: Int, min: Int, f: Float): Int = Math.max(0, Math.round(ui.dp(natural) - f * (ui.dp(natural) - ui.dp(min))))
-
-    fun apply(f: Float) {
-        parts.forEach { it(f) }
-        // Every ancestor up to the scroller is measured again: a row between a card and its gaps would otherwise keep its old height.
-        parents.forEach { var p: View? = it; while (p != null && p !is ScrollView) { p.forceLayout(); p = p.parent as? View } }
-    }
-}
-
-/**
- * Makes the continue cards of Home fit the height there is, as a property of the layout: [FitColumn] works it out in every
- * measure pass from the sizes the cards have in that pass, so late content (a title, a cover, a refresh), a rotation, a font
- * scale or a change of the scroller's height all end in a correct fit with nothing to remember to redo. [tail] is the space
- * after the last card (22 dp when the stack fits; one gap when it was fitted) and [squeeze] holds the spaces that can give way.
- * With the next block (the statistics line) whole above the bottom the spacing is natural and the page goes on. Otherwise the
- * spacing is moved from natural (tighter when the cards overrun, wider when the room left cannot show the next block whole;
- * found by halving) until the stack ends exactly one gap above the bottom, so nothing is cut or half shown at the bar and
- * the gap under the last card equals the gaps between the cards. If even the tightest
- * spacing does not fit (a short screen, a phone on its side) nothing changes and the page scrolls.
- */
-class ContinueFit(private val content: LinearLayout, private val tail: View, private val squeeze: Squeeze, private val gapDp: Int, private val tailDp: Int, private val ui: BookishUi) {
-    /** The `t` the last fit used (negative: more room than natural), meaningful when [engaged]. */
-    var chosen = 0f; private set
-    /** Whether the last fit changed the spacing (false: natural, tail as usual, or it cannot fit and the page scrolls). */
-    var engaged = false; private set
-    /** True when even the tightest spacing does not show the third card whole above the bottom (the page scrolls). */
-    var cannotFit = false; private set
-    /** The overrun at the natural size in px (negative: room left), for tests and reports. */
-    var naturalOverrunPx = 0; private set
-    /** The block after the tail (the statistics line), for tests; null when there is none. */
-    var next: View? = null; private set
-
-    fun usable(body: LinearLayout) = tail.parent === content && content.parent === body
-
-    private fun set(engaged: Boolean, f: Float) {
-        squeeze.apply(f)
-        val h = if (engaged) squeeze.at(gapDp, 6, f) + squeeze.bonusOf(tail) else ui.dp(tailDp)
-        (tail.layoutParams as LinearLayout.LayoutParams).height = h
-        content.forceLayout()
-    }
-
-    /** The bottom of [view] in [parent] as measured (px); needs `parent` measured and everything before `view` too. */
-    private fun bottomIn(parent: LinearLayout, view: View): Int {
-        var y = parent.paddingTop
-        for (i in 0 until parent.childCount) {
-            val c = parent.getChildAt(i)
-            if (c.visibility == View.GONE) { if (c === view) break; continue }
-            val lp = c.layoutParams as LinearLayout.LayoutParams
-            if (c === content && view !== content) return y + lp.topMargin + bottomIn(content, view)
-            y += lp.topMargin + c.measuredHeight + lp.bottomMargin
-            if (c === view) break
-        }
-        return y
-    }
-
-    /**
-     * Measures [body] through [measure] at the spacing that fits [avail] px, and measures it again at that spacing. The next block
-     * shown whole above the bottom at natural spacing: natural, the page goes on. Otherwise the spacing tightens (cards overrun)
-     * or grows (the room left is too small for the next block) until the stack ends exactly one gap above the bottom, so the gap
-     * under the third card equals the gaps between the cards and nothing is cut at the bar.
-     */
-    fun fit(body: LinearLayout, avail: Int, measure: () -> Unit) {
-        fun over(engaged: Boolean, f: Float): Int { set(engaged, f); measure(); return bottomIn(body, tail) - avail }
-        squeeze.clearSpread()
-        naturalOverrunPx = over(false, 0f)
-        engaged = false; cannotFit = false
-        val index = content.indexOfChild(tail)
-        next = (index + 1 until content.childCount).map { content.getChildAt(it) }.firstOrNull { it.visibility != View.GONE }
-        val nextBottom = next?.let { bottomIn(body, it) } ?: bottomIn(body, tail)
-        if (nextBottom <= avail) return
-        if (over(true, 1f) > 0) { over(false, 0f); cannotFit = true; return }
-        var lo = -8f; var hi = 1f
-        repeat(12) { val mid = (lo + hi) / 2; if (over(true, mid) > 0) lo = mid else hi = mid }
-        // Rounding to pixels moves equal parts together and can leave a few pixels: they are shared out evenly over the gaps.
-        val left = -over(true, hi)
-        if (left > 0) { squeeze.spread(left, tail); over(true, hi) }
-        chosen = hi; engaged = true
-    }
-}
-
-/**
  * A row that spans the page's width instead of taking a width class of its own: a page's top bar (the wordmark or the back
  * arrow, the title, the icons), or a fold header over the grid it opens. Only [FitColumn] reads the difference.
  */
@@ -1510,7 +1441,7 @@ class FitLineText(context: Context) : TextView(context) {
 }
 
 /**
- * A column that gives its [ContinueFit] the chance to set the spacing in every measure pass, and the page's content its widths.
+ * A column that gives the page’s content its widths.
  *
  * Every ordinary page's content goes in one of these, and the widths are decided here, from the width the column is measured at
  * (never from the screen or its orientation), for each direct child and, through plain vertical columns, for what they hold.
@@ -1526,7 +1457,6 @@ class FitLineText(context: Context) : TextView(context) {
  * rotation or a change of content needs nothing to be redone.
  */
 class FitColumn(context: android.content.Context) : LinearLayout(context) {
-    var fit: ContinueFit? = null
     private val density = context.resources.displayMetrics.density
     private val narrowPx = (NARROW_DP * density).toInt()
     private val sidePx = (SIDE_DP * density).toInt()
@@ -1551,7 +1481,7 @@ class FitColumn(context: android.content.Context) : LinearLayout(context) {
     /** The widest a view may be (px), FULL for the whole page, or SPAN for a view that takes the page's width. */
     private fun capOf(v: View, inner: Int): Int = when {
         v is SpanRow || v is HeadAndActions || v.javaClass == View::class.java -> SPAN
-        v is ColumnsLayout || v is HorizontalScrollView || v is WideRow || v is FullFrame -> FULL
+        v is BrowseGrid || v is ColumnsLayout || v is HorizontalScrollView || v is WideRow || v is FullFrame || v is ShelfFeature -> FULL
         v is SideBySideLayout -> sidePx
         v is ListeningStage -> if (v.besideFor(inner, heightHint)) widePx else narrowPx
         isColumn(v) || v is FitColumn -> {
@@ -1561,6 +1491,7 @@ class FitColumn(context: android.content.Context) : LinearLayout(context) {
             widest
         }
         v.javaClass == FrameLayout::class.java && (v as FrameLayout).childCount == 1 && v.getChildAt(0).visibility != View.GONE -> capOf(v.getChildAt(0), inner).let { if (it == SPAN) narrowPx else it }
+        v.javaClass == FrameLayout::class.java && (0 until (v as FrameLayout).childCount).any { v.getChildAt(it) is SideBySideLayout && v.getChildAt(it).visibility != View.GONE } -> sidePx
         else -> narrowPx
     }
 
@@ -1601,10 +1532,7 @@ class FitColumn(context: android.content.Context) : LinearLayout(context) {
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         heightHint = MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom
         if (MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED) shape(this, (MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight).coerceAtLeast(0), false)
-        val f = fit
-        val avail = (parent as? FitScrollView)?.available ?: 0
-        if (f == null || avail <= 0 || !f.usable(this)) { super.onMeasure(widthMeasureSpec, heightMeasureSpec); return }
-        f.fit(this, avail) { super.onMeasure(widthMeasureSpec, heightMeasureSpec) }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 }
 
@@ -1654,4 +1582,14 @@ class CounterGrid(context: Context, private val gutter: Int) : android.view.View
             y += row.maxOf { it.measuredHeight }
         }
     }
+}
+
+/** Shared dimensions on the 960 x 540 TV canvas. */
+internal object TvStyle {
+    const val inset = 48
+    const val controlHeight = 44
+    const val radius = 9
+    const val label = 15f
+    const val focus = 0xFF62E9DF.toInt()
+    const val secondary = 0xFF253344.toInt()
 }

@@ -31,6 +31,8 @@ object DialogWidth {
                 if (!decor.isAttachedToWindow) return true
                 val screen = decor.resources.displayMetrics.widthPixels
                 val attrs = window.attributes
+                // Full-height side drawers (e.g., Fire TV preferences) manage their own bounded width.
+                if (attrs.height == WindowManager.LayoutParams.MATCH_PARENT && attrs.width > 0) return true
                 if (screen != lastScreen) {
                     lastScreen = screen
                     if (attrs.width != WindowManager.LayoutParams.WRAP_CONTENT) { window.setLayout(WindowManager.LayoutParams.WRAP_CONTENT, attrs.height); return false }

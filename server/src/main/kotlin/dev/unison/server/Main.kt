@@ -15,6 +15,8 @@ class Config(
     val port: Int,
     /** The optional comics folder (UNISON_COMICS). Null leaves the feature off: nothing is read, listed or asked for. */
     val comics: File? = null,
+    /** The optional podcasts folder (UNISON_PODCASTS). Null leaves the feature off: nothing is read, listed or asked for. */
+    val podcasts: File? = null,
     /** Optional video backend ("plex" or "folder"; null leaves video off). */
     val videoBackend: String? = null,
     val plexUrl: String? = null,
@@ -35,6 +37,7 @@ class Config(
                 workers = env("UNISON_WORKERS", (cores / 3).coerceIn(1, 4).toString()).toInt(),
                 port = env("PORT", "8080").toInt(),
                 comics = env("UNISON_COMICS", "").takeIf { it.isNotBlank() }?.let(::File),
+                podcasts = env("UNISON_PODCASTS", "").takeIf { it.isNotBlank() }?.let(::File),
                 videoBackend = System.getenv("UNISON_VIDEO_BACKEND")?.takeIf { it.isNotBlank() },
                 plexUrl = System.getenv("UNISON_PLEX_URL")?.takeIf { it.isNotBlank() },
                 plexToken = System.getenv("UNISON_PLEX_TOKEN")?.takeIf { it.isNotBlank() },
@@ -62,8 +65,9 @@ fun main() {
     require(config.audiobooks.isDirectory) { "Audiobook library not found at ${config.audiobooks}" }
     require(config.ebooks.isDirectory) { "Ebook library not found at ${config.ebooks}" }
     config.comics?.let { require(it.isDirectory) { "Comics folder not found at $it" } }
+    config.podcasts?.let { require(it.isDirectory) { "Podcasts folder not found at $it" } }
     require(config.model.isFile) { "Speech model not found at ${config.model}" }
-    log.info("UnisonServer ${Version.NAME}: audiobooks=${config.audiobooks} ebooks=${config.ebooks} data=${config.data} workers=${config.workers} port=${config.port}${config.comics?.let { " comics=$it" }.orEmpty()}")
+    log.info("UnisonServer ${Version.NAME}: audiobooks=${config.audiobooks} ebooks=${config.ebooks} data=${config.data} workers=${config.workers} port=${config.port}${config.comics?.let { " comics=$it" }.orEmpty()}${config.podcasts?.let { " podcasts=$it" }.orEmpty()}")
     val catalog = Catalog(File(config.data, "catalog.db"))
     val users = Users(catalog.connection, config.token)
     // A file named reset-admin in the data folder, once, for a forgotten admin password (see Setup.resetAdmin).
@@ -74,7 +78,9 @@ fun main() {
     val scanner = Scanner(config, catalog)
     val sync = SyncService(config, catalog, scanner)
     val comics = config.comics?.let { ComicLibrary.open(config, catalog) }
+    val podcasts = config.podcasts?.let { PodcastLibrary.open(config, catalog) }
     val video = VideoService.open(config)
+    Runtime.getRuntime().addShutdownHook(Thread({ runCatching { video?.close() } }, "video-shutdown"))
     val lists = Lists(catalog.connection)
     // The still-wanted requests as a file beside the database, rewritten whenever the list changes, so another
     // program on the same host can act on them without a key to this server. Written whole and moved into place: a
@@ -111,6 +117,12 @@ fun main() {
                 if (n > 0) log.info("Comics scan: $n issues changed")
             } catch (e: Exception) { log.error("Comics scan failed", e) }
         }
+        podcasts?.let { p ->
+            try {
+                val n = p.scanner.scan()
+                if (n > 0) log.info("Podcasts scan: $n items changed")
+            } catch (e: Exception) { log.error("Podcasts scan failed", e) }
+        }
     }
     // A scan on start and every two minutes (a book that has just landed in the libraries should not wait long to show); anything paired and unsynced is queued as it is found.
     runCatching { sync.rejudgeSynced() }.onFailure { log.warn("Start-up check of synced works failed: ${it.message}") }
@@ -127,21 +139,24 @@ fun main() {
     // A consistent copy of the database every night at 02:30, early enough for a host's own nightly
     // backup to carry it off the machine; one at start as well.
     Thread({
-        runCatching { catalog.backup(File(config.data, "backups")) }.onFailure { log.warn("Backup failed: ${it.message}") }
-        video?.let { v -> runCatching { v.store.backup(File(config.data, "backups")) }.onFailure { log.warn("Video backup failed: ${it.message}") } }
+        val backupDir = File(config.data, "backups")
+        runCatching { catalog.backup(backupDir) }.onFailure { log.warn("Backup failed: ${it.message}") }
+        video?.let { v -> runCatching { v.store.backup(backupDir) }.onFailure { log.warn("Video backup failed: ${it.message}") } }
+        runCatching { Backups.snapshotState(config.data, backupDir) }.onFailure { log.warn("State backup failed: ${it.message}") }
         while (true) {
             val now = java.time.LocalDateTime.now()
             var next = now.toLocalDate().atTime(2, 30)
             if (!next.isAfter(now)) next = next.plusDays(1)
             Thread.sleep(java.time.Duration.between(now, next).toMillis().coerceAtLeast(1000))
-            runCatching { catalog.backup(File(config.data, "backups")) }.onSuccess { log.info("Backup written: ${it.name}") }.onFailure { log.warn("Backup failed: ${it.message}") }
-            video?.let { v -> runCatching { v.store.backup(File(config.data, "backups")) }.onSuccess { log.info("Video backup written: ${it.name}") }.onFailure { log.warn("Video backup failed: ${it.message}") } }
+            runCatching { catalog.backup(backupDir) }.onSuccess { log.info("Backup written: ${it.name}") }.onFailure { log.warn("Backup failed: ${it.message}") }
+            video?.let { v -> runCatching { v.store.backup(backupDir) }.onSuccess { log.info("Video backup written: ${it.name}") }.onFailure { log.warn("Video backup failed: ${it.message}") } }
+            runCatching { Backups.snapshotState(config.data, backupDir) }.onSuccess { it?.let { f -> log.info("State backup written: ${f.name}") } }.onFailure { log.warn("State backup failed: ${it.message}") }
         }
     }, "backup").apply { isDaemon = true }.start()
-    api(config, catalog, scanner, sync, users, stats, lists, rescan, comics, video)
+    api(config, catalog, scanner, sync, users, stats, lists, rescan, comics, video, podcasts)
 }
 
 object Version {
     // Kept in step with the app's version at each release.
-    const val NAME = "0.18.0"
+    const val NAME = "0.19.0"
 }

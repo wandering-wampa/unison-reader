@@ -172,6 +172,7 @@ class RoutesTest {
             HttpMethod.Put to "/api/requests/1", HttpMethod.Get to "/api/works/w1/meta", HttpMethod.Put to "/api/works/w1/meta", HttpMethod.Get to "/api/works/w1/meta/lookup",
             HttpMethod.Get to "/api/works/w1/meta/image", HttpMethod.Put to "/api/works/w1/audio-only", HttpMethod.Delete to "/api/works/w1/audio-only",
             HttpMethod.Delete to "/api/works/w1/pair", HttpMethod.Put to "/api/works/w1/pair", HttpMethod.Post to "/api/works/w1/sync?restart=true", HttpMethod.Delete to "/api/works/w1/sync",
+            HttpMethod.Put to "/api/comics/series/${w.seriesId("Night Owl")}/direction",
         )
         for ((method, path) in adminRoutes) {
             val body = if (method == HttpMethod.Get || method == HttpMethod.Delete) null else "{}"
@@ -271,20 +272,21 @@ class RoutesTest {
 
     @Test fun `a series' reading direction takes ltr, rtl or blank and refuses anything else`() = world { w ->
         val owl = w.seriesId("Night Owl")
-        suspend fun set(value: String, token: String = w.ann) = client.call(HttpMethod.Put, "/api/comics/series/$owl/direction", token = token, body = """{"direction":"$value"}""")
+        suspend fun set(value: String, token: String = w.admin) = client.call(HttpMethod.Put, "/api/comics/series/$owl/direction", token = token, body = """{"direction":"$value"}""")
+        // Household-wide direction is admin-only; members are refused with 403.
+        assertEquals(HttpStatusCode.Forbidden, set("rtl", w.ann).status)
         val rtl = set("rtl")
         assertEquals(HttpStatusCode.OK, rtl.status); assertEquals("rtl", rtl.json().jsonObject["direction"]!!.jsonPrimitive.content)
-        // Anyone in the household may set it (kept on purpose, and audited), and it is one value for all.
         assertEquals("rtl", client.call(HttpMethod.Get, "/api/comics/series/$owl", token = w.ben).json().jsonObject["series"]!!.jsonObject["direction"]!!.jsonPrimitive.content)
-        assertEquals("ltr", set("ltr", w.ben).json().jsonObject["direction"]!!.jsonPrimitive.content)
+        assertEquals("ltr", set("ltr").json().jsonObject["direction"]!!.jsonPrimitive.content)
         assertEquals("ltr", set("").json().jsonObject["direction"]!!.jsonPrimitive.content, "blank follows the files, which say left to right")
         for (bad in listOf("up", "RTL", " rtl", "left")) {
             val r = set(bad)
             assertEquals(HttpStatusCode.BadRequest, r.status, bad)
             assertEquals("Direction is ltr, rtl or empty", r.json().jsonObject["message"]!!.jsonPrimitive.content)
         }
-        assertEquals(HttpStatusCode.BadRequest, client.call(HttpMethod.Put, "/api/comics/series/$owl/direction", token = w.ann, body = """{"nothing":1}""").status)
-        assertEquals(HttpStatusCode.NotFound, client.call(HttpMethod.Put, "/api/comics/series/nope/direction", token = w.ann, body = """{"direction":"rtl"}""").status)
+        assertEquals(HttpStatusCode.BadRequest, client.call(HttpMethod.Put, "/api/comics/series/$owl/direction", token = w.admin, body = """{"nothing":1}""").status)
+        assertEquals(HttpStatusCode.NotFound, client.call(HttpMethod.Put, "/api/comics/series/nope/direction", token = w.admin, body = """{"direction":"rtl"}""").status)
         assertTrue(w.users.auditLog().any { it.action == "comic direction set" })
     }
 

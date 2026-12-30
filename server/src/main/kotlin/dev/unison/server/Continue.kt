@@ -16,25 +16,25 @@ data class ContinueBook(
     val readAt: Long, val listenAt: Long,
 )
 
-/** One Home card. `kind` is `reading`, `listening`, `both` or `comic`; `book` is set for the first three, `comic` for the last. */
+/** One Home card. `kind` is `reading`, `listening`, `both`, `comic` or `podcast`. */
 @Serializable
-data class ContinueItem(val kind: String, val updated: Long, val cover: String, val book: ContinueBook? = null, val comic: ComicContinueItem? = null)
+data class ContinueItem(val kind: String, val updated: Long, val cover: String, val book: ContinueBook? = null, val comic: ComicContinueItem? = null, val podcast: PodcastContinueItem? = null)
 
 @Serializable
 data class ContinueTime(val work: String, val readAt: Long, val listenAt: Long)
 
-/** `times` holds every begun, unfinished book of this person with the times the pick used (0 where a kind does not count), so a phone can pick among the books it holds. */
+/** `times` holds every begun, unfinished book of this person with the times the pick used (0 where a kind does not count), so a phone can pick among the books it holds. `podcast` holds the active or next podcast episode so clients can compare it against local audiobook play times. */
 @Serializable
-data class ContinueAnswer(val items: List<ContinueItem>, val times: List<ContinueTime> = emptyList())
+data class ContinueAnswer(val items: List<ContinueItem>, val times: List<ContinueTime> = emptyList(), val podcast: PodcastContinueItem? = null)
 
 /**
- * What Home offers one person to carry on with: the ebook most recently read, the audiobook most recently listened to and the
- * comic issue to go on with, newest first. Finished books and books never begun are not offered.
+ * What Home offers one person to carry on with: the ebook most recently read, the audiobook or podcast most recently
+ * listened to (sharing the Listening slot), and the comic issue to go on with, newest first.
  */
 object Continue {
     private class Candidate(val work: Work, val place: Position, val readAt: Long, val listenAt: Long)
 
-    fun forUser(user: Long, catalog: Catalog, users: Users, stats: Stats, comics: Comics?): ContinueAnswer {
+    fun forUser(user: Long, catalog: Catalog, users: Users, stats: Stats, comics: Comics?, podcasts: Podcasts? = null): ContinueAnswer {
         val sessions = stats.latestSessions(user)
         val open = users.shelf(user).filter { it.state != "finished" }
         val works = catalog.worksByIds(open.map { it.work }).associateBy { it.id }
@@ -59,9 +59,31 @@ object Continue {
         val byId = candidates.associateBy { it.work.id }
         val items = ContinueRules.pick(candidates.map { ContinueRules.Candidate(it.work.id, it.work.hasEbook, it.work.hasAudio, it.place.passage > 0, it.place.audio > 0, it.readAt, it.listenAt) })
             .map { p -> val c = byId.getValue(p.id); ContinueItem(p.kind, p.updated, cover(c.work, p.kind), book(c, p.kind)) }.toMutableList()
+        val podcast = podcasts?.continueFor(user)
+        if (podcast != null) {
+            val podItem = ContinueItem("podcast", podcast.updated, "/api/podcasts/shows/${podcast.showId}/cover", podcast = podcast)
+            val listenIdx = items.indexOfFirst { it.kind == "listening" }
+            val bothIdx = items.indexOfFirst { it.kind == "both" }
+            when {
+                listenIdx >= 0 -> if (podcast.updated > items[listenIdx].updated) items[listenIdx] = podItem
+                bothIdx >= 0 -> {
+                    val b = items[bothIdx].book!!
+                    if (podcast.updated > b.listenAt) {
+                        if (b.readAt > 0 && b.hasEbook && b.passage > 0) {
+                            val c = byId.getValue(b.work)
+                            items[bothIdx] = ContinueItem("reading", b.readAt, cover(c.work, "reading"), book(c, "reading"))
+                            items.add(podItem)
+                        } else {
+                            items[bothIdx] = podItem
+                        }
+                    }
+                }
+                else -> items.add(podItem)
+            }
+        }
         comics?.continueFor(user)?.let { items.add(ContinueItem("comic", it.updated, "/api/comics/issues/${it.issue}/cover", comic = it)) }
         val times = ContinueRules.times(candidates.map { ContinueRules.Candidate(it.work.id, it.work.hasEbook, it.work.hasAudio, it.place.passage > 0, it.place.audio > 0, it.readAt, it.listenAt) }).map { ContinueTime(it.id, it.readAt, it.listenAt) }
-        return ContinueAnswer(items.sortedByDescending { it.updated }, times)
+        return ContinueAnswer(items.sortedByDescending { it.updated }, times, podcast)
     }
 
     private fun cover(w: Work, kind: String) = if (kind == "listening" && w.audioCover) "/api/works/${w.id}/cover?kind=audio" else "/api/works/${w.id}/cover"

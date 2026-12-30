@@ -2,6 +2,15 @@
 
 Versions before 0.11.0 were not published: the first release in this repository is 0.11.0. They are listed for the record.
 
+## 0.19.0 (2026-12-29)
+
+- Read and Listen are now the primary buttons on any book or audiobook page on both Android and the web, even before a work is on My shelf; tapping either opens the reader or player directly without forcing the book onto the shelf. Companion requests refresh live on Android without restarting the app, library and detail screens support pull-to-refresh (with throttled admin rescan when requests are pending), and the redundant Synced chip is removed from eBooks and Audiobooks.
+- Added an optional read-only Podcasts library (`UNISON_PODCASTS`) under an `Audiobooks | Podcasts` switch on the server, web client, and Android app, with canonical Show, Season, and Episode ordering, cached local or fetched artwork, per-episode progress and cross-season auto-advance, listening statistics, and a shared Home Listening continue card.
+- Unified margins, headers, gutters, and spacing across Android and the web, and added live Settings search on both clients.
+- Large Library and Theater catalogs now browse as full sorted grids with A–Z letter jumping (`BrowseGrid` on Android with hold-Up/Down TV jumping; letter picker and `content-visibility: auto` on the web), alongside multi-source cover and artwork fallback.
+- Improved keyboard, remote, and playback navigation across Library, Theater, and readers: in-memory return-point restoration on the web (`library-navigation.js`), unified Keep Watching queues, expanding Fire TV rails, tabbed title detail pages with season/episode return focus, Cinema Player icon controls with a unified More options panel, and consistent credits countdown and end-of-playback choices (Play next, Watch credits, Replay, and return).
+- Server, web, and Android sync and storage hardening: atomic and monotonic position writes with `409` conflict handling across books, comics, podcasts, and video; verified SQLite backups; cross-tab web session isolation; and stricter APK build verification.
+
 ## 0.18.0 (2026-12-19)
 
 - Book pages on the web and Android now offer one-click companion requests directly on single-format books (`Request audiobook` on an ebook-only page, `Request ebook` on an unpaired audiobook page), flipping to `✓ Audiobook requested` / `✓ Ebook requested` when an open wanted request matches (`GET /api/works/{id}` returns `pendingRequest`, skipping works marked audio-only).

@@ -111,6 +111,7 @@ class ComicScanner(
         val readable = root.isDirectory && root.listFiles() != null
         val files = if (readable) discover() else null
         val known = comics.presentCount()
+        val emptyAccepted = files != null && files.isEmpty() && known > 0 && catalog.acceptedEmpty(COMICS)
         when (Scanner.guard(catalog, COMICS, files != null, files?.size ?: 0, known)) {
             Scanner.Companion.Guard.OK -> {}
             Scanner.Companion.Guard.UNREADABLE -> { unreadable = true; log.warn("The comics folder could not be read; nothing was changed in this pass"); return 0 }
@@ -158,7 +159,7 @@ class ComicScanner(
         }
         // Issues whose files are gone are hidden first, with everything they had; only after the grace period are they deleted.
         val vanishing = have.values.filter { it.id !in seen && it.missingSince == null }
-        if (Scanner.holdBack(vanishing.size, known)) {
+        if (!emptyAccepted && Scanner.holdBack(vanishing.size, known)) {
             if (catalog.acceptedEmpty(PARTIAL)) catalog.setAcceptedEmpty(PARTIAL, false)
             else {
                 partial = "${vanishing.size} of the $known comics the server knows were not found at the last check. Nothing was hidden."

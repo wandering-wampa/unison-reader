@@ -45,6 +45,11 @@ class Lists(private val db: Connection) {
     private fun exec(sql: String, vararg args: Any?): Int = synchronized(db) {
         db.prepareStatement(sql).use { p -> args.forEachIndexed { i, a -> p.setObject(i + 1, a) }; p.executeUpdate() }
     }
+    private fun <T> transaction(block: () -> T): T = synchronized(db) {
+        if (!db.autoCommit) return@synchronized block()
+        db.autoCommit = false
+        try { block().also { db.commit() } } catch (e: Throwable) { runCatching { db.rollback() }; throw e } finally { db.autoCommit = true }
+    }
 
     fun setting(key: String): String? = query("SELECT value FROM settings WHERE key = ?", key) { it.getString(1) }.firstOrNull()
     fun setSetting(key: String, value: String) { exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", key, value) }
@@ -144,25 +149,31 @@ class Lists(private val db: Connection) {
         require(t.length in 1..200) { "A title, please" }
         require(a.length <= 120 && note.length <= 500) { "That is too long" }
         require(kind in KINDS) { "Kind is ebook, audiobook or both" }
-        if (external != null && query("SELECT 1 FROM requests WHERE external = ?", external) { 1 }.isNotEmpty()) return null
-        val same = query("SELECT id, title, author FROM requests WHERE status = 'wanted'") { Triple(it.getLong(1), it.getString(2), it.getString(3)) }
-            .firstOrNull { Scanner.titleKey(it.second) == Scanner.titleKey(t) && (a.isBlank() || it.third.isBlank() || Scanner.authorKey(it.third) == Scanner.authorKey(a)) }
-        if (same != null && Scanner.titleKey(t).isNotBlank()) {
-            // The existing request answers, but what this ask adds is kept: a wider kind, and a note it did not already have.
-            val (storedKind, storedNote) = query("SELECT kind, note FROM requests WHERE id = ?", same.first) { it.getString(1) to it.getString(2) }.first()
-            val widened = if (kind == storedKind) storedKind else "both"
-            val extra = note.trim()
-            val joined = if (extra.isBlank() || storedNote.contains(extra)) storedNote else if (storedNote.isBlank()) extra else "$storedNote\n$extra"
-            val newNote = if (joined.length <= 500) joined else storedNote
-            if (widened != storedKind || newNote != storedNote) {
-                exec("UPDATE requests SET kind = ?, note = ? WHERE id = ?", widened, newNote, same.first)
-                requestsChanged()
+        var changed = false
+        val result = transaction {
+            if (external != null && query("SELECT 1 FROM requests WHERE external = ?", external) { 1 }.isNotEmpty()) return@transaction null
+            val same = query("SELECT id, title, author FROM requests WHERE status = 'wanted'") { Triple(it.getLong(1), it.getString(2), it.getString(3)) }
+                .firstOrNull { Scanner.titleKey(it.second) == Scanner.titleKey(t) && (a.isBlank() || it.third.isBlank() || Scanner.authorKey(it.third) == Scanner.authorKey(a)) }
+            if (same != null && Scanner.titleKey(t).isNotBlank()) {
+                // The existing request answers, but what this ask adds is kept: a wider kind, and a note it did not already have.
+                val (storedKind, storedNote) = query("SELECT kind, note FROM requests WHERE id = ?", same.first) { it.getString(1) to it.getString(2) }.first()
+                val widened = if (kind == storedKind) storedKind else "both"
+                val extra = note.trim()
+                val joined = if (extra.isBlank() || storedNote.contains(extra)) storedNote else if (storedNote.isBlank()) extra else "$storedNote\n$extra"
+                val newNote = if (joined.length <= 500) joined else storedNote
+                if (widened != storedKind || newNote != storedNote) {
+                    exec("UPDATE requests SET kind = ?, note = ? WHERE id = ?", widened, newNote, same.first)
+                    changed = true
+                }
+                return@transaction request(same.first, user ?: -1)
             }
-            return request(same.first, user ?: -1)
+            exec("INSERT INTO requests (user, requester, title, author, note, kind, source, external, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", user, requester.take(60), t, a, note.trim(), kind, source, external, System.currentTimeMillis())
+            changed = true
+            val insertedId = query("SELECT last_insert_rowid()") { it.getLong(1) }.first()
+            request(insertedId, user ?: -1)
         }
-        exec("INSERT INTO requests (user, requester, title, author, note, kind, source, external, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", user, requester.take(60), t, a, note.trim(), kind, source, external, System.currentTimeMillis())
-        requestsChanged()
-        return query("SELECT * FROM requests ORDER BY id DESC LIMIT 1") { request(it, user ?: -1) }.first()
+        if (changed) requestsChanged()
+        return result
     }
     fun setRequestStatus(id: Long, status: String, work: String? = null) {
         require(status in STATUSES) { "Status is wanted, arrived or declined" }

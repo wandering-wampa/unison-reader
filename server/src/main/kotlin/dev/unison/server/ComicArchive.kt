@@ -149,12 +149,21 @@ class ComicCache(val root: File, private val maxBytes: Long, private val bsdtar:
     private val log = LoggerFactory.getLogger("Comics")
     private val locks = ConcurrentHashMap<String, Any>()
     private val uses = ConcurrentHashMap<String, Int>()
-    /** Open leases per issue. Changed up under the issue's lock, so a folder with a reader is never deleted by [evict]. */
+    /** Open leases per issue. Changed under the issue's lock, so a folder with a reader is never deleted by [evict] or [drop]. */
     private val readers = ConcurrentHashMap<String, Int>()
+    /** Issues whose drop was deferred while a reader held an active lease; deleted as soon as the last lease closes. */
+    private val pendingDrops = ConcurrentHashMap.newKeySet<String>()
 
     fun dir(issue: String) = File(root, issue)
     fun page(issue: String, n: Int) = File(dir(issue), n.toString())
     fun isCached(issue: String) = File(dir(issue), ".done").isFile
+    private fun archiveStamp(archive: File): String = "${archive.lastModified()}:${archive.length()}"
+    private fun isFresh(issue: String, archive: File): Boolean {
+        if (!archive.isFile) return false
+        val done = File(dir(issue), ".done")
+        if (!done.isFile) return false
+        return runCatching { done.readText().trim() == archiveStamp(archive) }.getOrDefault(false)
+    }
 
     /** How many times `ensure` has been called for the issue since the server started. */
     fun uses(issue: String): Int = uses[issue] ?: 0
@@ -162,7 +171,7 @@ class ComicCache(val root: File, private val maxBytes: Long, private val bsdtar:
     /** Drops the issue's folder only when `ensure` has been called exactly `expected` times, so nobody else has asked for it since. */
     fun dropIfUses(issue: String, expected: Int): Boolean = synchronized(locks.computeIfAbsent(issue) { Any() }) {
         if (uses(issue) != expected) return false
-        drop(issue); true
+        drop(issue)
     }
 
     /** The folder of the issue's pages, extracting the archive first when it is not there. `names` are the pages' entry names in reading order. The folder is not marked in use: see [lease]. */
@@ -177,7 +186,17 @@ class ComicCache(val root: File, private val maxBytes: Long, private val bsdtar:
     /** Like [ensure], but the folder is marked in use from inside the issue's lock until the returned lease is closed. Close it on every path. */
     fun lease(issue: String, archive: File, kind: String, names: List<String>): Lease {
         val dir = unpack(issue, archive, kind, names, hold = true)
-        return Lease(dir) { readers.compute(issue) { _, n -> if (n == null || n <= 1) null else n - 1 } }
+        return Lease(dir) {
+            synchronized(locks.computeIfAbsent(issue) { Any() }) {
+                val remaining = (readers[issue] ?: 1) - 1
+                if (remaining <= 0) {
+                    readers.remove(issue)
+                    if (pendingDrops.remove(issue)) dir(issue).deleteRecursively()
+                } else {
+                    readers[issue] = remaining
+                }
+            }
+        }
     }
 
     private fun unpack(issue: String, archive: File, kind: String, names: List<String>, hold: Boolean): File {
@@ -185,7 +204,16 @@ class ComicCache(val root: File, private val maxBytes: Long, private val bsdtar:
         val dir = synchronized(locks.computeIfAbsent(issue) { Any() }) {
             uses.merge(issue, 1, Int::plus)
             val dir = dir(issue)
-            if (!isCached(issue)) {
+            if (!archive.isFile) {
+                if ((readers[issue] ?: 0) > 0) pendingDrops.add(issue)
+                else dir.deleteRecursively()
+                throw IllegalStateException("The comic archive is missing")
+            }
+            if (!isFresh(issue, archive)) {
+                if ((readers[issue] ?: 0) > 0) {
+                    pendingDrops.add(issue)
+                    throw IllegalStateException("The comic archive changed while in use; retry shortly")
+                }
                 root.mkdirs()
                 val needed = archive.length() * 2 + RESERVE_BYTES
                 if (freeSpace(root) < needed) throw IllegalStateException("Not enough free space to unpack this comic (about ${needed shr 20} MB needed)")
@@ -199,7 +227,8 @@ class ComicCache(val root: File, private val maxBytes: Long, private val bsdtar:
                         tmp.listFiles()?.forEach { it.deleteRecursively() }
                         extractWithBsdtar(tar, archive, tmp, names, dir)
                     }
-                    File(dir, ".done").writeText("")
+                    File(dir, ".done").writeText(archiveStamp(archive))
+                    pendingDrops.remove(issue)
                 } catch (e: Throwable) { dir.deleteRecursively(); throw e }
                 finally { File(dir, ".tmp").deleteRecursively() }
                 unpacked = true
@@ -271,8 +300,16 @@ class ComicCache(val root: File, private val maxBytes: Long, private val bsdtar:
         }
     }
 
-    /** Removes the issue's folder. It takes the lock `ensure` holds, so it never deletes pages that are being unpacked. */
-    fun drop(issue: String) { synchronized(locks.computeIfAbsent(issue) { Any() }) { dir(issue).deleteRecursively() } }
+    /** Removes the issue's folder when no reader holds a lease; if leased, defers deletion until the last lease closes. */
+    fun drop(issue: String): Boolean = synchronized(locks.computeIfAbsent(issue) { Any() }) {
+        if ((readers[issue] ?: 0) > 0) {
+            pendingDrops.add(issue)
+            return@synchronized false
+        }
+        pendingDrops.remove(issue)
+        dir(issue).deleteRecursively()
+        true
+    }
 
     /** A folder another thread is unpacking or deleting may vanish while it is walked; what is gone counts as nothing. */
     private fun size(d: File) = runCatching { d.walkTopDown().filter { it.isFile }.sumOf { it.length() } }.getOrDefault(0L)

@@ -27,6 +27,17 @@ import org.slf4j.LoggerFactory
  * and a server that already has a password never seeds it. On a server set up before that it is revoked like any other device. A forgotten admin password is reset by a file (see `Setup`). Sign-ins and account changes are audited.
  */
 class Users(private val db: Connection, private val legacyToken: String) {
+    internal val connection get() = db
+    internal var onDeviceRevoked: ((String) -> Unit)? = null
+    internal var onAllDevicesRevoked: ((Long, String) -> Unit)? = null
+    internal var onRoleChanged: ((Long,String) -> Unit)? = null
+    private fun revokeWhere(condition: String, vararg args: Any?): Int = synchronized(db) {
+        val callback = onDeviceRevoked
+        val keys = if (callback == null) emptyList() else query("SELECT token FROM tokens WHERE $condition",*args) { it.getString(1) }
+        val count = exec("DELETE FROM tokens WHERE $condition",*args)
+        keys.forEach { callback?.invoke(it) }
+        count
+    }
     private val log = LoggerFactory.getLogger("Users")
 
     init {
@@ -64,6 +75,11 @@ class Users(private val db: Connection, private val legacyToken: String) {
     private fun exec(sql: String, vararg args: Any?): Int = synchronized(db) {
         db.prepareStatement(sql).use { p -> args.forEachIndexed { i, a -> p.setObject(i + 1, a) }; p.executeUpdate() }
     }
+    private fun <T> transaction(block: () -> T): T = synchronized(db) {
+        if (!db.autoCommit) return@synchronized block()
+        db.autoCommit = false
+        try { block().also { db.commit() } } catch (e: Throwable) { runCatching { db.rollback() }; throw e } finally { db.autoCommit = true }
+    }
     private fun user(r: ResultSet) = User(r.getLong("id"), r.getString("name"), r.getString("role"), r.getLong("created"))
 
     fun all(): List<User> = query("SELECT id, name, role, created FROM users ORDER BY id") { user(it) }
@@ -77,7 +93,7 @@ class Users(private val db: Connection, private val legacyToken: String) {
         val row = query("SELECT user, device, last_seen FROM tokens WHERE token = ?", h) { Triple(it.getLong(1), it.getString(2), it.getLong(3)) }.firstOrNull() ?: return null
         val now = System.currentTimeMillis()
         val idle = if (row.second.startsWith("Web")) WEB_IDLE_MS else APP_IDLE_MS
-        if (now - row.third > idle) { exec("DELETE FROM tokens WHERE token = ?", h); audit(byId(row.first)?.name ?: "?", "token expired", "", row.second); return null }
+        if (now - row.third > idle) { revokeWhere("token = ?", h); audit(byId(row.first)?.name ?: "?", "token expired", "", row.second); return null }
         if (now - row.third > 60_000) exec("UPDATE tokens SET last_seen = ? WHERE token = ?", now, h)
         return byId(row.first)
     }
@@ -94,38 +110,73 @@ class Users(private val db: Connection, private val legacyToken: String) {
     }
     fun auditLog(limit: Int = 60): List<AuditEntry> = query("SELECT time, user, action, address, detail FROM audit ORDER BY id DESC LIMIT ?", limit) { AuditEntry(it.getLong(1), it.getString(2), it.getString(3), it.getString(4), it.getString(5)) }
 
+    internal fun hashPassword(password: String): Pair<String, String> {
+        require(password.length >= MIN_PASSWORD) { "A password is at least $MIN_PASSWORD characters" }
+        val s = salt()
+        return s to hash(password, s)
+    }
+
     fun create(name: String, password: String, role: String): User {
         require(name.trim().length in 2..40 && name.trim().none { it.isISOControl() }) { "A name is two to forty characters" }
         require(password.length >= MIN_PASSWORD) { "A password is at least $MIN_PASSWORD characters" }
         require(role == "admin" || role == "member") { "Role is admin or member" }
         require(byName(name) == null) { "That name is taken" }
-        val salt = salt()
-        exec("INSERT INTO users (name, hash, salt, role, created) VALUES (?, ?, ?, ?, ?)", name.trim(), hash(password, salt), salt, role, System.currentTimeMillis())
-        return byName(name)!!
+        return createWithHash(name, hashPassword(password), role)
+    }
+
+    internal fun createWithHash(name: String, saltAndHash: Pair<String, String>, role: String): User {
+        require(name.trim().length in 2..40 && name.trim().none { it.isISOControl() }) { "A name is two to forty characters" }
+        require(role == "admin" || role == "member") { "Role is admin or member" }
+        return synchronized(db) {
+            require(byName(name) == null) { "That name is taken" }
+            val (salt, hashed) = saltAndHash
+            exec("INSERT INTO users (name, hash, salt, role, created) VALUES (?, ?, ?, ?, ?)", name.trim(), hashed, salt, role, System.currentTimeMillis())
+            byName(name)!!
+        }
     }
 
     /**
      * Changes a password and signs the person's devices out: every token of theirs is revoked, except the one in
      * `keepToken` (the session of a person changing their own password, which stays signed in). Returns how many were revoked.
      */
-    fun setPassword(id: Long, password: String, keepToken: String? = null): Int {
-        require(password.length >= MIN_PASSWORD) { "A password is at least $MIN_PASSWORD characters" }
-        val salt = salt()
+    fun setPassword(id: Long, password: String, keepToken: String? = null): Int =
+        setPasswordWithHash(id, hashPassword(password), keepToken)
+
+    internal fun setPasswordWithHash(id: Long, saltAndHash: Pair<String, String>, keepToken: String? = null): Int {
+        val (salt, hashed) = saltAndHash
         return synchronized(db) {
-            exec("UPDATE users SET hash = ?, salt = ? WHERE id = ?", hash(password, salt), salt, id)
-            if (keepToken == null) revokeAll(id) else exec("DELETE FROM tokens WHERE user = ? AND token != ?", id, sha256(keepToken))
+            exec("UPDATE users SET hash = ?, salt = ? WHERE id = ?", hashed, salt, id)
+            if (keepToken == null) revokeAll(id) else {
+                val keepDigest = sha256(keepToken)
+                onAllDevicesRevoked?.invoke(id, keepDigest)
+                revokeWhere("user = ? AND token != ?", id, keepDigest)
+            }
         }
     }
 
-    fun delete(id: Long) { require(id != 1L) { "The built-in admin stays" }; exec("DELETE FROM users WHERE id = ?", id) }
+    fun delete(id: Long) {
+        require(id != 1L) { "The built-in admin stays" }
+        synchronized(db) {
+            revokeAll(id)
+            exec("DELETE FROM users WHERE id = ?", id)
+        }
+    }
     /** Admin or member. The built-in admin keeps its role, and the last admin cannot be demoted. */
     fun setRole(id: Long, role: String) {
         require(role == "admin" || role == "member") { "Role must be admin or member" }
         require(!(id == 1L && role != "admin")) { "The built-in admin stays an admin" }
         if (role == "member") require(all().count { it.role == "admin" && it.id != id } > 0) { "Keep at least one admin" }
-        exec("UPDATE users SET role = ? WHERE id = ?", role, id)
+        synchronized(db) {
+            if (byId(id)?.role != role) {
+                exec("UPDATE users SET role = ? WHERE id = ?", role, id)
+                onRoleChanged?.invoke(id,role)
+            }
+        }
     }
-    fun revokeAll(user: Long): Int = exec("DELETE FROM tokens WHERE user = ?", user)
+    fun revokeAll(user: Long): Int = synchronized(db) {
+        onAllDevicesRevoked?.invoke(user, "")
+        revokeWhere("user = ?", user)
+    }
     /** Shelf and marks gone; positions and sessions live in the catalog and the stats and are cleared beside this. */
     fun resetPersonal(user: Long): Int = exec("DELETE FROM shelf WHERE user = ?", user) + exec("DELETE FROM marks WHERE user = ?", user)
 
@@ -165,10 +216,9 @@ class Users(private val db: Connection, private val legacyToken: String) {
      * reset ([resetAdmin]) other accounts have passwords, so the check is then only that the admin has none.
      */
     fun setUp(password: String): Boolean {
-        require(password.length >= MIN_PASSWORD) { "A password is at least $MIN_PASSWORD characters" }
-        val salt = salt()
+        val (salt, hashed) = hashPassword(password)
         return synchronized(db) {
-            val done = exec("UPDATE users SET hash = ?, salt = ? WHERE id = 1 AND hash = '' AND (? OR NOT EXISTS (SELECT 1 FROM users WHERE hash != ''))", hash(password, salt), salt, resetFlag) == 1
+            val done = exec("UPDATE users SET hash = ?, salt = ? WHERE id = 1 AND hash = '' AND (? OR NOT EXISTS (SELECT 1 FROM users WHERE hash != ''))", hashed, salt, resetFlag) == 1
             // Setting up ends the install's first key: from here on it signs nobody in.
             if (done) { exec("DELETE FROM tokens WHERE token = ?", sha256(legacyToken)); resetFlag = false }
             done
@@ -202,7 +252,7 @@ class Users(private val db: Connection, private val legacyToken: String) {
     }
 
     fun tokens(user: Long): List<DeviceToken> = query("SELECT prefix, device, created, last_seen FROM tokens WHERE user = ? ORDER BY last_seen DESC", user) { DeviceToken(it.getString(1) + "…", it.getString(2), it.getLong(3), it.getLong(4)) }
-    fun revoke(user: Long, tokenPrefix: String): Int = exec("DELETE FROM tokens WHERE user = ? AND prefix = ?", user, tokenPrefix.removeSuffix("…").take(8))
+    fun revoke(user: Long, tokenPrefix: String): Int = revokeWhere("user = ? AND prefix = ?", user, tokenPrefix.removeSuffix("…").take(8))
     /** The device record a raw token belongs to, for telling "this browser" apart in the list. */
     fun prefixOf(token: String) = token.take(8)
 
@@ -237,12 +287,12 @@ class Users(private val db: Connection, private val legacyToken: String) {
         UserAppearance(theme, mode)
     }.firstOrNull() ?: UserAppearance()
 
-    fun setAppearance(user: Long, uiTheme: String? = null, colorMode: String? = null): UserAppearance {
+    fun setAppearance(user: Long, uiTheme: String? = null, colorMode: String? = null): UserAppearance = transaction {
         val current = appearance(user)
         val nextTheme = uiTheme?.trim()?.lowercase()?.also { require(it in VALID_UI_THEMES) { "Unknown theme: $it" } } ?: current.uiTheme
         val nextMode = colorMode?.trim()?.lowercase()?.also { require(it in VALID_COLOR_MODES) { "Color mode must be system, light or dark" } } ?: current.colorMode
         exec("UPDATE users SET ui_theme = ?, color_mode = ? WHERE id = ?", nextTheme, nextMode, user)
-        return UserAppearance(nextTheme, nextMode)
+        UserAppearance(nextTheme, nextMode)
     }
 
     companion object {
@@ -254,11 +304,11 @@ class Users(private val db: Connection, private val legacyToken: String) {
         private const val DUMMY_SALT = "0123456789abcdef0123456789abcdef"
         fun sha256(s: String): String = MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
         private fun salt() = ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
-        private fun hash(password: String, salt: String): String {
+        internal fun hash(password: String, salt: String): String {
             val spec: KeySpec = PBEKeySpec(password.toCharArray(), salt.toByteArray(), 120_000, 256)
             return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded.joinToString("") { "%02x".format(it) }
         }
-        private fun constantEquals(a: String, b: String): Boolean {
+        internal fun constantEquals(a: String, b: String): Boolean {
             if (a.length != b.length) return false
             var diff = 0
             for (i in a.indices) diff = diff or (a[i].code xor b[i].code)
@@ -273,18 +323,21 @@ class Throttle {
     private val entries = ConcurrentHashMap<String, Entry>()
 
     /** Seconds still to wait when the key is locked out, else null. */
+    @Synchronized
     fun blocked(key: String): Long? {
         prune()
         val e = entries[key] ?: return null
         val left = e.lockedUntil - System.currentTimeMillis()
         return if (left > 0) (left + 999) / 1000 else null
     }
+    @Synchronized
     fun fail(key: String) {
         val now = System.currentTimeMillis()
         val e = entries.getOrPut(key) { Entry() }
         e.failures++; e.last = now
         if (e.failures >= 5) e.lockedUntil = now + minOf(15 * 60_000L, 30_000L shl (e.failures - 5).coerceAtMost(5))
     }
+    @Synchronized
     fun clear(key: String) { entries.remove(key) }
     private fun prune() { val cutoff = System.currentTimeMillis() - 3_600_000; entries.entries.removeIf { it.value.last < cutoff && it.value.lockedUntil < System.currentTimeMillis() } }
 }

@@ -24,6 +24,7 @@ class SyncRestartTest {
         c.upsertWork(id, id, "Author", id, "author")
         c.setEbook(id, "/e/$id.epub", "epub", 1, null, 100)
         c.setAudio(id, "/a/$id", 1, "", listOf(Track("/a/$id/1.mp3", "1", 60_000)), emptyList(), null)
+        c.connection.prepareStatement("UPDATE works SET aligned_ebook_stamp = 1, aligned_audio_stamp = 1 WHERE id = ?").use { it.setString(1, id); it.executeUpdate() }
         for (i in 0..1) c.connection.prepareStatement("INSERT INTO units (work, key, idx, title, start_ms, end_ms, core_ms, done) VALUES (?, ?, ?, ?, 0, 1000, 1000, 0)").use {
             it.setString(1, id); it.setString(2, "k$i"); it.setInt(3, i); it.setString(4, "u$i"); it.executeUpdate()
         }

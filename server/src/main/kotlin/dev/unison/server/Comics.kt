@@ -61,6 +61,20 @@ class Comics(private val db: Connection) {
     private fun exec(sql: String, vararg args: Any?): Int = synchronized(db) {
         db.prepareStatement(sql).use { p -> args.forEachIndexed { i, a -> p.setObject(i + 1, a) }; p.executeUpdate() }
     }
+    private fun <T> transaction(block: () -> T): T = synchronized(db) {
+        if (!db.autoCommit) return@synchronized block()
+        db.autoCommit = false
+        try {
+            val r = block()
+            db.commit()
+            r
+        } catch (e: Throwable) {
+            runCatching { db.rollback() }
+            throw e
+        } finally {
+            db.autoCommit = true
+        }
+    }
 
     private fun series(r: ResultSet) = ComicSeries(r.getString("id"), r.getString("name"), r.getString("year"), r.getString("publisher"), r.getString("direction_set").ifBlank { r.getString("direction") })
     /** Every column of an issue except the page names, which only opening a page needs; the lists select these. */
@@ -147,7 +161,7 @@ class Comics(private val db: Connection) {
     fun shelfRows(user: Long): List<ShelfRow> = query("SELECT kind, ref, added FROM comic_shelf WHERE user = ? ORDER BY added DESC", user) { ShelfRow(it.getString(1), it.getString(2), it.getLong(3)) }
 
     /** Shelves a series; any single issues of it already on the shelf are absorbed (removed), the series being the one thing shown. */
-    fun shelveSeries(user: Long, series: String, now: Long) {
+    fun shelveSeries(user: Long, series: String, now: Long) = transaction {
         exec("DELETE FROM comic_shelf WHERE user = ? AND kind = 'issue' AND ref IN (SELECT id FROM comic_issues WHERE series = ?)", user, series)
         exec("INSERT OR IGNORE INTO comic_shelf (user, kind, ref, added) VALUES (?, 'series', ?, ?)", user, series, now)
     }
@@ -156,9 +170,12 @@ class Comics(private val db: Connection) {
      * Shelves one issue. Nothing is added while its series is on the shelf (it is already shown there); a series with only one
      * issue is shelved as the series, so a one-shot is offered once.
      */
-    fun shelveIssue(user: Long, issue: ComicIssue, now: Long) {
-        if (query("SELECT 1 FROM comic_shelf WHERE user = ? AND kind = 'series' AND ref = ?", user, issue.series) { 1 }.isNotEmpty()) return
-        if (dev.homescreenreader.ComicShelfRules.shelvedAsSeries(issues(issue.series).count { it.ready })) return shelveSeries(user, issue.series, now)
+    fun shelveIssue(user: Long, issue: ComicIssue, now: Long) = transaction {
+        if (query("SELECT 1 FROM comic_shelf WHERE user = ? AND kind = 'series' AND ref = ?", user, issue.series) { 1 }.isNotEmpty()) return@transaction
+        if (dev.homescreenreader.ComicShelfRules.shelvedAsSeries(issues(issue.series).count { it.ready })) {
+            shelveSeries(user, issue.series, now)
+            return@transaction
+        }
         exec("INSERT OR IGNORE INTO comic_shelf (user, kind, ref, added) VALUES (?, 'issue', ?, ?)", user, issue.id, now)
     }
 
@@ -231,27 +248,36 @@ class Comics(private val db: Connection) {
      * Saves a device's page. `base` is the server time of the place the client last had: when another device has saved since, nothing is
      * written and that newer place comes back as the conflict. Reaching the last page marks the issue read.
      */
-    fun savePlace(user: Long, issue: ComicIssue, device: String, name: String, page: Int, base: Long?, now: Long): Pair<Boolean, ComicPlace> {
+    fun savePlace(user: Long, issue: ComicIssue, device: String, name: String, page: Int, base: Long?, now: Long): Pair<Boolean, ComicPlace> = transaction {
         val newer = base?.let { b -> elsewhere(user, issue.id, device)?.takeIf { it.updated > b } }
-        if (newer != null) return false to newer
+        if (newer != null) return@transaction false to newer
         val last = (issue.pages - 1).coerceAtLeast(0)
         val p = page.coerceIn(0, last)
+        val prevMax = place(user, issue.id)?.updated ?: 0L
+        val nextMin = if (prevMax < Long.MAX_VALUE) prevMax + 1L else Long.MAX_VALUE
+        val stamp = maxOf(now, nextMin)
         val wasDone = query("SELECT done FROM comic_progress WHERE user = ? AND issue = ? AND device = ?", user, issue.id, device) { it.getInt(1) != 0 }.firstOrNull() == true
-        write(user, issue.id, device, name, p, p >= last || wasDone, now)
-        return true to place(user, issue.id)!!
+        write(user, issue.id, device, name, p, p >= last || wasDone, stamp)
+        true to place(user, issue.id)!!
     }
 
     /** Marks the issue read for this person, from this device. */
-    fun markRead(user: Long, issue: ComicIssue, device: String, name: String, now: Long): ComicPlace {
-        write(user, issue.id, device, name, (issue.pages - 1).coerceAtLeast(0), true, now)
-        return place(user, issue.id)!!
+    fun markRead(user: Long, issue: ComicIssue, device: String, name: String, now: Long): ComicPlace = transaction {
+        val prevMax = place(user, issue.id)?.updated ?: 0L
+        val nextMin = if (prevMax < Long.MAX_VALUE) prevMax + 1L else Long.MAX_VALUE
+        val stamp = maxOf(now, nextMin)
+        write(user, issue.id, device, name, (issue.pages - 1).coerceAtLeast(0), true, stamp)
+        place(user, issue.id)!!
     }
 
     /** Unread: the person's place goes back to the first page on every device. */
-    fun markUnread(user: Long, issue: ComicIssue, device: String, name: String, now: Long): ComicPlace {
+    fun markUnread(user: Long, issue: ComicIssue, device: String, name: String, now: Long): ComicPlace = transaction {
+        val prevMax = place(user, issue.id)?.updated ?: 0L
+        val nextMin = if (prevMax < Long.MAX_VALUE) prevMax + 1L else Long.MAX_VALUE
+        val stamp = maxOf(now, nextMin)
         exec("UPDATE comic_progress SET done = 0 WHERE user = ? AND issue = ?", user, issue.id)
-        write(user, issue.id, device, name, 0, false, now)
-        return place(user, issue.id)!!
+        write(user, issue.id, device, name, 0, false, stamp)
+        place(user, issue.id)!!
     }
 
     private fun write(user: Long, issue: String, device: String, name: String, page: Int, done: Boolean, now: Long) {

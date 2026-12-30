@@ -74,8 +74,38 @@ theme.draw();
 const logoSrc = () => { const t = document.documentElement.dataset.theme; return (t ? t === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches) ? '/brand/logo-dark.webp' : '/brand/logo-light.webp'; };
 
 // ---------------------------------------------------------------- API
+let authEpoch = 0;
+let suppressFlush = false;
 const store = { get token() { return localStorage.getItem('unison.token') || ''; }, set token(v) { v ? localStorage.setItem('unison.token', v) : localStorage.removeItem('unison.token'); },
   get user() { try { return JSON.parse(localStorage.getItem('unison.user') || 'null'); } catch { return null; } }, set user(v) { v ? localStorage.setItem('unison.user', JSON.stringify(v)) : localStorage.removeItem('unison.user'); } };
+function sessionOwner() {
+  const uid = store.user?.id ?? store.user?.name ?? '';
+  if (uid === '') return '';
+  const vid = activeHousehold?.activeId || store.user?.id || 0;
+  return `${uid}:${vid}`;
+}
+function clearUserCaches() {
+  if (typeof libraryNavigation !== 'undefined') { libraryNavigation.reset(); navStack.length = 0; }
+  cache.libraryChoices = null;
+  cache.comics = null; cache.podcasts = null; cache.works = null; cache.shelf = null; cache.lists = null; cache.stats = null; cache.video = null;
+  podcastsLoad = null; comicsLoad = null; videoLoad = null;
+  cache.details.clear(); cache.chapters.clear(); cache.anchors.clear();
+  places.known.clear();
+  player.podcastKnown.clear();
+  player.podcastConflict = false;
+  activeHousehold = undefined;
+  viewerId = undefined;
+  appearanceSynced = false;
+  mediaAuth = null;
+}
+function resetAuthState() {
+  authEpoch++;
+  sessions.open = null;
+  store.token = '';
+  store.user = null;
+  localStorage.removeItem('unison.cookie');
+  clearUserCaches();
+}
 function apiHeaders(extra) {
   const headers = Object.assign({ Accept: 'application/json' }, extra || {});
   if (store.token) headers.Authorization = 'Bearer ' + store.token;
@@ -85,13 +115,34 @@ function apiHeaders(extra) {
   return headers;
 }
 // A request the browser finishes even as the page goes away (a comic's place on hiding the tab); the same headers as `api`.
-const sendKeepalive = (path, opts) => { try { return fetch(path, Object.assign({}, opts, { headers: apiHeaders({ 'Content-Type': 'application/json' }), keepalive: true })).catch(() => {}); } catch {} };
+const sendKeepalive = (path, opts, expectedToken) => {
+  if (suppressFlush) return;
+  if (expectedToken !== undefined && store.token !== expectedToken) return;
+  try { return fetch(path, Object.assign({}, opts, { headers: apiHeaders({ 'Content-Type': 'application/json' }), keepalive: true })).catch(() => {}); } catch {}
+};
 async function api(path, opts = {}) {
+  const reqEpoch = authEpoch;
+  const reqToken = store.token;
   const headers = apiHeaders(opts.headers);
   if (opts.body && typeof opts.body !== 'string') { opts.body = JSON.stringify(opts.body); headers['Content-Type'] = 'application/json'; }
   const r = await fetch(path, Object.assign({}, opts, { headers }));
-  if (r.status === 401 && path !== '/api/login') { store.token = ''; store.user = null; localStorage.removeItem('unison.cookie'); route(); throw new Error('Sign in first'); }
-  if (!r.ok) { let m = r.statusText, body = null; try { body = await r.json(); m = body.message || m; } catch {} throw Object.assign(new Error(m), { status: r.status, body }); }
+  if (r.status === 401 && path !== '/api/login') {
+    const stale = reqEpoch !== authEpoch || (reqToken && store.token !== reqToken);
+    if (!stale) {
+      const hadToken = !!store.token;
+      resetAuthState();
+      if (hadToken) route();
+    }
+    throw new Error(stale ? 'Session changed' : 'Sign in first');
+  }
+  if (!r.ok) {
+    let m = r.statusText, body = null;
+    try { body = await r.json(); m = body.message || m; } catch {}
+    if (r.status === 403 && /choose a user first/i.test(m) && reqEpoch === authEpoch && !location.hash.startsWith('#/watch/switch')) {
+      location.replace('#/watch/switch');
+    }
+    throw Object.assign(new Error(m), { status: r.status, body });
+  }
   const ct = r.headers.get('content-type') || '';
   return ct.includes('json') ? r.json() : r;
 }
@@ -99,26 +150,29 @@ async function api(path, opts = {}) {
 const deviceId = () => { let d = localStorage.getItem('unison.device'); if (!d) { d = 'web-' + Math.random().toString(36).slice(2, 10); localStorage.setItem('unison.device', d); } return d; };
 // Covers, audio and the beacons carry no token: the sign-in cookie (HttpOnly, same site) signs for them.
 const coverUrl = id => `/api/works/${id}/cover`;
-// A comic series counts in the statistics under "comic:<series id>": it opens its series page, and has no work cover.
-const statHref = w => w.startsWith('comic:') ? `#/comics/series/${w.slice(6)}` : `#/book/${w}`;
+// A comic series ("comic:<id>") or podcast show ("podcast:<id>") in the statistics opens its own page.
+const statHref = w => w.startsWith('comic:') ? `#/comics/series/${w.slice(6)}` : w.startsWith('podcast:') ? `#/audiobooks/podcasts/${w.slice(8)}` : `#/book/${w}`;
 const audioUrl = (id, n) => `/api/works/${id}/audio/${n}`;
 // A request that must survive the tab closing; the cookie signs for it.
 // A save sent as the page goes away. `base` (the server time of the place this browser last knew) lets the server refuse it when another device has saved since: a stale tab closing must not move the book.
-const beacon = (path, body, base) => navigator.sendBeacon?.(`${path}?device=${encodeURIComponent(deviceId())}${Number.isFinite(base) ? '&base=' + base : ''}`, new Blob([JSON.stringify(body)], { type: 'application/json' }));
+const beacon = (path, body, base) => {
+  if (suppressFlush) return false;
+  return navigator.sendBeacon?.(`${path}?device=${encodeURIComponent(deviceId())}${Number.isFinite(base) ? '&base=' + base : ''}`, new Blob([JSON.stringify(body)], { type: 'application/json' }));
+};
 
 // The server's work record says which files it has by path; the client wants plain flags.
 const norm = w => Object.assign(w, { hasEbook: !!w.ebookPath, hasAudio: !!w.audioDir || w.duration > 0, audioOnly: !!w.audioOnly });
 const rows = list => list.map(r => Object.assign(norm(r.work), { sync: r.shelf }));
-const cache = { comics: null, works: null, shelf: null, lists: null, details: new Map(), stats: null, chapters: new Map(), anchors: new Map() };
+const cache = { comics: null, podcasts: null, works: null, shelf: null, lists: null, details: new Map(), stats: null, chapters: new Map(), anchors: new Map() };
 // The sentence being narrated at an audio time, from the book's alignment (anchors sorted by start); null without one.
 function sentenceAt(id, ms) {
   const a = cache.anchors.get(id); if (!a?.length) return null;
   let lo = 0, hi = a.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (a[mid].start <= ms) lo = mid; else hi = mid - 1; }
   return a[lo].start <= ms ? a[lo].passage : a[0].passage;
 }
-async function works() { return cache.works || (cache.works = rows(await api('/api/works'))); }
-async function shelf(force) { if (force || !cache.shelf) cache.shelf = await api('/api/me/shelf'); return cache.shelf; }
-async function detail(id, force) { if (force || !cache.details.has(id)) { const d = await api(`/api/works/${id}`); norm(d.work).sync = d.shelf; cache.details.set(id, d); } return cache.details.get(id); }
+async function works() { if (cache.works) return cache.works; const reqEpoch = authEpoch; const w = rows(await api('/api/works')); if (reqEpoch === authEpoch) cache.works = w; return w; }
+async function shelf(force) { if (!force && cache.shelf) return cache.shelf; const reqEpoch = authEpoch; const s = await api('/api/me/shelf'); if (reqEpoch === authEpoch) cache.shelf = s; return s; }
+async function detail(id, force) { if (!force && cache.details.has(id)) return cache.details.get(id); const reqEpoch = authEpoch; const d = await api(`/api/works/${id}`); norm(d.work).sync = d.shelf; if (reqEpoch === authEpoch) cache.details.set(id, d); return d; }
 
 // Chapters as the book names them: the ebook's table of contents placed in the audio through the alignment.
 // Falls back to the audio file's own chapter marks (often just numbers, and off by the front matter) and then to tracks.
@@ -158,18 +212,62 @@ const chapterName = c => c ? (/^\d+$/.test(c.title.trim()) ? `Chapter ${+c.title
 
 // ---------------------------------------------------------------- Sessions: what the Stats page counts
 const sessions = {
-  queue: (() => { try { return JSON.parse(localStorage.getItem('unison.sessions') || '[]'); } catch { return []; } })(),
+  queue: (() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem('unison.sessions') || '[]');
+      return Array.isArray(raw) ? raw.filter(e => e && typeof e.owner === 'string' && e.owner) : [];
+    } catch { return []; }
+  })(),
   open: null,
   save() { localStorage.setItem('unison.sessions', JSON.stringify(this.queue)); },
-  start(work, kind) { this.end(); this.open = { work, kind, started: Date.now(), sentences: 0, pages: 0 }; },
-  end() { const s = this.open; if (!s) return; this.open = null; const done = Object.assign({}, s, { ended: Date.now() }); if (done.ended - done.started >= 3000) { this.queue.push(done); this.save(); } },
+  start(work, kind) {
+    this.end();
+    const owner = sessionOwner();
+    if (!owner) { this.open = null; return; }
+    this.open = { owner, work, kind, started: Date.now(), sentences: 0, pages: 0 };
+  },
+  end() {
+    const s = this.open;
+    if (!s) return;
+    this.open = null;
+    if (!s.owner) return;
+    const done = Object.assign({}, s, { ended: Date.now() });
+    if (done.ended - done.started >= 3000) { this.queue.push(done); this.save(); }
+  },
   count(what, n = 1) { if (this.open) this.open[what] += n; },
   async flush(withBeacon) {
-    if (this.open && withBeacon) { const s = Object.assign({}, this.open, { ended: Date.now() }); if (s.ended - s.started >= 3000) this.queue.push(s); this.open.started = Date.now(); this.open.sentences = 0; this.open.pages = 0; }
-    if (!this.queue.length || !store.token) return;
-    const batch = this.queue; this.queue = []; this.save();
-    if (withBeacon) { beacon('/api/me/sessions', batch); return; }
-    try { await api('/api/me/sessions', { method: 'POST', body: batch }); cache.stats = null; } catch { this.queue = batch.concat(this.queue); this.save(); }
+    if (this.open && withBeacon) {
+      if (this.open.owner) {
+        const s = Object.assign({}, this.open, { ended: Date.now() });
+        if (s.ended - s.started >= 3000) this.queue.push(s);
+      }
+      this.open.started = Date.now(); this.open.sentences = 0; this.open.pages = 0;
+    }
+    const owner = sessionOwner();
+    if (!owner || !store.token) return;
+    const owned = [];
+    const rest = [];
+    for (const item of this.queue) {
+      if (!item || typeof item.owner !== 'string' || !item.owner) continue; // Never attribute legacy unowned entries.
+      if (item.owner === owner) owned.push(item);
+      else rest.push(item);
+    }
+    if (!owned.length) {
+      if (rest.length !== this.queue.length) { this.queue = rest; this.save(); }
+      return;
+    }
+    this.queue = rest;
+    this.save();
+    const wire = owned.map(({ owner: _owner, ...item }) => item);
+    if (withBeacon) { beacon('/api/me/sessions', wire); return; }
+    const reqEpoch = authEpoch;
+    try {
+      await api('/api/me/sessions', { method: 'POST', body: wire });
+      if (reqEpoch === authEpoch) cache.stats = null;
+    } catch {
+      this.queue = owned.concat(this.queue);
+      this.save();
+    }
   },
 };
 setInterval(() => sessions.flush(false), 60000);
@@ -179,21 +277,32 @@ const audio = $('#audio');
 const SPEEDS = [0.75, 0.8, 1, 1.1, 1.2, 1.25, 1.5, 1.75, 2];
 const SLEEPS = [['off', 'Sleep'], [15, 'Sleep · 15 min'], [30, 'Sleep · 30 min'], [60, 'Sleep · 1 h'], ['chapter', 'Sleep · end of chapter']];
 const player = {
-  work: null, detail: null, tracks: [], track: 0, speed: Number(localStorage.getItem('unison.speed') || 1), pushed: '', timer: null, listeners: new Set(), sleep: { mode: 'off', at: 0 },
+  work: null, detail: null, podcast: null, tracks: [], track: 0, speed: Number(localStorage.getItem('unison.speed') || 1), pushed: '', timer: null, listeners: new Set(), sleep: { mode: 'off', at: 0 }, podcastQueue: Promise.resolve(), podcastKnown: new Map(), podcastConflict: false, openSeq: 0,
   offset(n) { let t = 0; for (let i = 0; i < n; i++) t += this.tracks[i].duration; return t; },
-  total() { return this.offset(this.tracks.length); },
-  globalMs() { return this.work ? this.offset(this.track) + Math.round(audio.currentTime * 1000) : 0; },
-  isPlaying() { return !!this.work && !audio.paused; },
+  total() {
+    if (this.podcast) return this.podcast.episode.duration || (Number.isFinite(audio.duration) ? Math.round(audio.duration * 1000) : 0);
+    return this.offset(this.tracks.length);
+  },
+  globalMs() {
+    if (this.podcast) return Math.round(audio.currentTime * 1000);
+    return this.work ? this.offset(this.track) + Math.round(audio.currentTime * 1000) : 0;
+  },
+  isPlaying() { return !!(this.work || this.podcast) && !audio.paused; },
   onTime(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); },
   chapters() { return this.detail ? chaptersOf(this.detail) : []; },
   chapterAt(ms) { return this.detail ? chapterAt(this.detail, ms) : null; },
   async open(id, { play = false, at = null } = {}) {
+    const reqEpoch = authEpoch, seq = ++this.openSeq;
     const d = await detail(id, true);
+    if (reqEpoch !== authEpoch || seq !== this.openSeq) return;
     if (!d.tracks.length) { toast('This book has no audio'); return; }
     await loadBookChapters(d);
+    if (reqEpoch !== authEpoch || seq !== this.openSeq) return;
     const changed = !this.work || this.work.id !== id;
     if (changed) {
-      if (this.work) { this.push(); sessions.end(); }
+      if (this.work || this.podcast) { await this.push(); sessions.end(); }
+      if (reqEpoch !== authEpoch || seq !== this.openSeq) return;
+      this.podcast = null;
       this.work = d.work; this.detail = d; this.tracks = d.tracks; this.track = -1;
       // The book's own speed from the server; a book never set starts at the last speed chosen here.
       this.speed = d.speed?.updated > 0 ? d.speed.speed : Number(localStorage.getItem('unison.speed') || 1);
@@ -202,14 +311,103 @@ const player = {
     } else this.detail = d;
     const start = at !== null ? at : (changed ? (d.position?.audio || 0) : this.globalMs());
     if (changed || at !== null) await this.seekTo(start, false);
+    if (reqEpoch !== authEpoch || seq !== this.openSeq) return;
     if (changed) { this.pushed = `${id}:${this.globalMs()}`; places.known.set(id, d.position?.updated || 0); }
     else if (at === null && !(await this.catchUp())) { this.line(); return; }
+    if (reqEpoch !== authEpoch || seq !== this.openSeq) return;
     audio.playbackRate = this.speed;
     if (play) audio.play().catch(() => toast('Tap play to start'));
     this.line();
   },
+  async openPodcast(epId, { play = false, at = null } = {}) {
+    const reqEpoch = authEpoch, seq = ++this.openSeq;
+    const d = await api(`/api/podcasts/episodes/${epId}`);
+    if (reqEpoch !== authEpoch || seq !== this.openSeq) return;
+    const ep = d.episode;
+    const changed = !this.podcast || this.podcast.episode.id !== epId;
+    if (changed) {
+      if (this.work || this.podcast) { await this.push(); sessions.end(); }
+      if (reqEpoch !== authEpoch || seq !== this.openSeq) return;
+      this.work = null; this.detail = null; this.tracks = []; this.track = 0;
+      this.podcast = d;
+      this.speed = Number(localStorage.getItem('unison.speed') || 1);
+      $('#now').href = `#/podcast-listen/${epId}`; $('#now b').textContent = ep.title; $('#now').hidden = false;
+      if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({
+        title: ep.title,
+        artist: [d.showTitle, ep.season].filter(Boolean).join(' · '),
+        album: d.showTitle,
+        artwork: d.hasCover ? [{ src: location.origin + `/api/podcasts/shows/${ep.showId}/cover`, sizes: '512x512', type: 'image/jpeg' }] : [],
+      });
+      audio.src = `/api/podcasts/episodes/${epId}/audio`;
+      await new Promise(res => { const done = () => { audio.removeEventListener('loadedmetadata', done); res(); }; audio.addEventListener('loadedmetadata', done); audio.load(); setTimeout(res, 4000); });
+      if (reqEpoch !== authEpoch || seq !== this.openSeq) return;
+    } else this.podcast = d;
+    const start = at !== null ? at : (changed ? (d.place?.finished ? 0 : (d.place?.position || 0)) : this.globalMs());
+    if (changed || at !== null) {
+      const cap = this.total() > 1000 ? this.total() - 500 : start;
+      audio.currentTime = Math.max(0, Math.min(start, cap)) / 1000;
+    }
+    if (changed) {
+      this.podcastKnown.set(epId, d.place?.updated || 0);
+      this.podcastConflict = false;
+      this.pushed = `podcast:${epId}:${this.globalMs()}:null`;
+    } else if (at === null && d.place?.updated && d.place.updated > (this.podcastKnown.get(epId) || 0)) {
+      const g = this.globalMs();
+      const moved = `podcast:${epId}:${g}:null` !== this.pushed;
+      if (!moved) {
+        this.podcastKnown.set(epId, d.place.updated);
+        this.podcastConflict = false;
+        await this.seekTo(d.place.position || 0, false);
+        if (reqEpoch !== authEpoch || seq !== this.openSeq) return;
+        this.pushed = `podcast:${epId}:${this.globalMs()}:${d.place.finished ? true : null}`;
+      } else if (Math.abs((d.place.position || 0) - g) <= 120000) {
+        this.podcastKnown.set(epId, d.place.updated);
+        this.podcastConflict = false;
+        await this.push(true);
+      } else if (!this.asking) {
+        this.podcastConflict = true;
+        audio.pause();
+        this.asking = true;
+        let choice = null;
+        try {
+          const where = d.place.by ? ` on ${d.place.by}` : '';
+          choice = await askBox(
+            `Two places in ${ep.title}`,
+            `Another device${where} is at ${fmtClock(d.place.position || 0)}. This browser is at ${fmtClock(g)}.`,
+            'Go there', undefined, false, 'Stay here', 60, false,
+          );
+        } finally { this.asking = false; }
+        if (reqEpoch !== authEpoch || seq !== this.openSeq || this.podcast?.episode?.id !== epId) return;
+        if (choice === true) {
+          this.podcastKnown.set(epId, d.place.updated);
+          this.podcastConflict = false;
+          await this.seekTo(d.place.position || 0, false);
+          this.pushed = `podcast:${epId}:${this.globalMs()}:${d.place.finished ? true : null}`;
+        } else if (choice === false) {
+          this.podcastKnown.set(epId, d.place.updated);
+          this.podcastConflict = false;
+          await this.push(true);
+        } else {
+          this.line();
+          return;
+        }
+      }
+    }
+    if (reqEpoch !== authEpoch || seq !== this.openSeq) return;
+    audio.playbackRate = this.speed;
+    if (play) audio.play().catch(() => toast('Tap play to start'));
+    this.line();
+    for (const fn of this.listeners) fn(this.globalMs());
+  },
   trackFor(ms) { let n = 0; while (n < this.tracks.length - 1 && ms >= this.offset(n + 1)) n++; return n; },
   async seekTo(ms, keepPlaying = true) {
+    if (this.podcast) {
+      const cap = Math.max(0, this.total() - 500);
+      audio.currentTime = Math.max(0, Math.min(ms, cap)) / 1000;
+      if (keepPlaying && !audio.paused) audio.play().catch(() => {});
+      this.line(); for (const fn of this.listeners) fn(this.globalMs());
+      return;
+    }
     ms = Math.max(0, Math.min(ms, this.total() - 500));
     const n = this.trackFor(ms); const wasPlaying = !audio.paused;
     if (n !== this.track) {
@@ -220,7 +418,10 @@ const player = {
     if (keepPlaying && wasPlaying) audio.play().catch(() => {});
     this.line(); for (const fn of this.listeners) fn(this.globalMs());
   },
-  toggle() { if (!this.work) return; if (!audio.paused) { audio.pause(); return; } this.catchUp().then(go => { if (go) audio.play().catch(() => {}); }); },
+  toggle() {
+    if (this.podcast) { if (!audio.paused) audio.pause(); else audio.play().catch(() => {}); return; }
+    if (!this.work) return; if (!audio.paused) { audio.pause(); return; } this.catchUp().then(go => { if (go) audio.play().catch(() => {}); });
+  },
   /**
    * Before resuming a book this tab already had loaded: the server's newest place. Taken quietly when nothing moved
    * here since the last save; kept when both moved but stayed close; otherwise asked. False when the person dismissed
@@ -238,13 +439,14 @@ const player = {
    * 'here', 'kept' (close enough, kept here) or 'later' (dismissed: nothing changed).
    */
   async reconcile(remote, moved) {
-    const id = this.work.id;
+    const id = this.work.id, reqEpoch = authEpoch;
     const g = this.globalMs();
-    const here = { passage: sentenceAt(id, g) ?? 0, audio: g };
+    const here = { passage: sentenceAt(id, g) ?? this.detail?.position?.passage ?? 0, audio: g };
     const take = async () => { places.known.set(id, remote.updated); await this.seekTo(remote.audio, true); this.pushed = `${id}:${this.globalMs()}`; };
     if (!moved) { await take(); return 'there'; }
     if (!places.apart(here, remote)) { places.known.set(id, remote.updated); this.push(true); return 'kept'; }
     const choice = await places.ask(this.detail, remote, here);
+    if (reqEpoch !== authEpoch || this.work?.id !== id) return 'later';
     if (choice === 'there') await take();
     else if (choice === 'here') { places.known.set(id, remote.updated); this.push(true); }
     return choice;
@@ -258,12 +460,88 @@ const player = {
   sleepLabel() { return SLEEPS.find(([m]) => m === this.sleep.mode)[1]; },
   // The only trace of the player outside its page and the reader: a small "now playing" chip in the header.
   line() {
+    if (this.podcast) {
+      const g = this.globalMs();
+      $('#now span').textContent = `${fmtClock(g)} · ${this.podcast.showTitle}`;
+      $('#now').classList.toggle('playing', !audio.paused);
+      return;
+    }
     if (!this.work) return;
     const g = this.globalMs();
     $('#now span').textContent = `${fmtClock(g)} · ${chapterName(this.chapterAt(g))}`;
     $('#now').classList.toggle('playing', !audio.paused);
   },
-  async push(force) {
+  async push(force, finished = null) {
+    if (!store.token) return;
+    if (this.podcast) {
+      const ep = this.podcast.episode;
+      if (!force && this.podcastConflict) return;
+      const g = this.globalMs();
+      const key = `podcast:${ep.id}:${g}:${finished}`;
+      if (!force && key === this.pushed) return;
+      const prev = this.pushed; this.pushed = key;
+      const body = { position: g };
+      if (finished !== null) body.finished = finished;
+      const reqEpoch = authEpoch;
+      return (this.podcastQueue = this.podcastQueue.catch(() => {}).then(async () => {
+        if (reqEpoch !== authEpoch || !store.token) return;
+        const base = this.podcastKnown.get(ep.id);
+        const q = !force && Number.isFinite(base) && base >= 0 ? `?base=${base}` : '';
+        try {
+          const saved = await api(`/api/podcasts/episodes/${ep.id}/position${q}`, { method: 'PUT', body });
+          if (reqEpoch !== authEpoch) return;
+          if (typeof saved?.updated === 'number') this.podcastKnown.set(ep.id, saved.updated);
+          this.podcastConflict = false;
+          if (this.podcast?.episode?.id === ep.id) {
+            this.podcast.place = saved;
+            this.podcast.episode.position = saved.position;
+            this.podcast.episode.finished = saved.finished;
+          }
+          cache.podcasts = null;
+        } catch (err) {
+          if (this.pushed === key) this.pushed = prev;
+          if (reqEpoch !== authEpoch) return;
+          if (err?.status === 409 && err?.body && typeof err.body.updated === 'number') {
+            this.podcastConflict = true;
+            if (this.podcast?.episode?.id !== ep.id || this.asking) return;
+            audio.pause();
+            this.asking = true;
+            try {
+              const where = err.body.by ? ` on ${err.body.by}` : '';
+              const choice = await askBox(
+                `Two places in ${ep.title}`,
+                `Another device${where} is at ${fmtClock(err.body.position || 0)}. This browser is at ${fmtClock(g)}.`,
+                'Go there', undefined, false, 'Stay here', 60, false,
+              );
+              if (reqEpoch !== authEpoch || !store.token || this.podcast?.episode?.id !== ep.id) return;
+              if (choice === true) {
+                this.podcastKnown.set(ep.id, err.body.updated);
+                this.podcastConflict = false;
+                await this.seekTo(err.body.position || 0, false);
+                this.pushed = `podcast:${ep.id}:${this.globalMs()}:${err.body.finished ? true : null}`;
+              } else if (choice === false) {
+                this.podcastKnown.set(ep.id, err.body.updated);
+                this.podcastConflict = false;
+                try {
+                  const forced = await api(`/api/podcasts/episodes/${ep.id}/position`, { method: 'PUT', body });
+                  if (reqEpoch !== authEpoch) return;
+                  if (typeof forced?.updated === 'number') this.podcastKnown.set(ep.id, forced.updated);
+                  this.pushed = `podcast:${ep.id}:${g}:${finished}`;
+                  if (this.podcast?.episode?.id === ep.id) {
+                    this.podcast.place = forced;
+                    this.podcast.episode.position = forced.position;
+                    this.podcast.episode.finished = forced.finished;
+                  }
+                  cache.podcasts = null;
+                } catch {
+                  if (this.pushed === key) this.pushed = prev;
+                }
+              }
+            } finally { this.asking = false; }
+          }
+        }
+      }));
+    }
     if (!this.work) return;
     const g = this.globalMs(); const key = `${this.work.id}:${g}`;
     if (!force && key === this.pushed) return;
@@ -280,24 +558,63 @@ const player = {
     this.asking = true;
     try { if (await this.reconcile(r.conflict, true) === 'later') this.dismissed = `${id}:${r.conflict.updated}`; } finally { this.asking = false; }
   },
-  close() { this.push(); sessions.end(); audio.pause(); audio.removeAttribute('src'); this.work = null; this.detail = null; $('#now').hidden = true; for (const fn of this.listeners) fn(null); },
+  async close(flush = true) {
+    this.openSeq++;
+    clearInterval(this.timer);
+    if (this.work) places.cancelAsk(this.work.id);
+    closeAskDialogs();
+    if (flush && store.token && !suppressFlush) {
+      await this.push().catch(() => {});
+      sessions.end();
+      await sessions.flush(false).catch(() => {});
+    } else {
+      sessions.open = null;
+    }
+    audio.pause(); audio.removeAttribute('src');
+    this.work = null; this.detail = null; this.podcast = null; this.podcastConflict = false;
+    $('#now').hidden = true;
+    for (const fn of this.listeners) fn(null);
+  },
 };
 audio.addEventListener('timeupdate', () => {
   player.line(); const g = player.globalMs(); for (const fn of player.listeners) fn(g);
   const s = player.sleep;
   if (s.mode !== 'off' && !audio.paused) {
     const ch = player.chapterAt(g);
-    const due = typeof s.mode === 'number' ? Date.now() >= s.at : (ch && g >= ch.end - 400);
+    const due = typeof s.mode === 'number' ? Date.now() >= s.at : (player.podcast ? (player.total() > 0 && g >= player.total() - 400) : (ch && g >= ch.end - 400));
     if (due) { audio.pause(); player.sleep = { mode: 'off', at: 0 }; toast('Sleep timer: paused'); }
   }
 });
-audio.addEventListener('play', () => { player.line(); clearInterval(player.timer); player.timer = setInterval(() => player.push(), 20000); if (player.work) sessions.start(player.work.id, 'listen'); for (const fn of player.listeners) fn(player.globalMs()); });
+audio.addEventListener('play', () => {
+  player.line(); clearInterval(player.timer); player.timer = setInterval(() => player.push(), 20000);
+  if (player.work) sessions.start(player.work.id, 'listen');
+  else if (player.podcast) sessions.start('podcast:' + player.podcast.episode.id, 'listen');
+  for (const fn of player.listeners) fn(player.globalMs());
+});
 audio.addEventListener('pause', () => { player.line(); clearInterval(player.timer); player.push(); sessions.end(); sessions.flush(false); for (const fn of player.listeners) fn(player.globalMs()); });
-audio.addEventListener('ended', () => { if (player.track < player.tracks.length - 1) player.seekTo(player.offset(player.track + 1)).then(() => audio.play()); else { player.push(); sessions.end(); } });
+audio.addEventListener('ended', async () => {
+  if (player.podcast) {
+    const nextId = player.podcast.next;
+    await player.push(true, true);
+    sessions.end(); sessions.flush(false);
+    if (nextId) {
+      await player.openPodcast(nextId, { play: true, at: 0 });
+      if (location.hash.startsWith('#/podcast-listen/')) { location.replace(`#/podcast-listen/${nextId}`); }
+    }
+    return;
+  }
+  if (player.track < player.tracks.length - 1) player.seekTo(player.offset(player.track + 1)).then(() => audio.play()); else { player.push(); sessions.end(); }
+});
 // The connection came back: a save that failed while offline is tried again without the person doing anything.
-window.addEventListener('online', () => { if (player.work) player.push(); });
+window.addEventListener('online', () => { if (player.work || player.podcast) player.push(); });
 window.addEventListener('pagehide', () => {
-  if (player.work && `${player.work.id}:${player.globalMs()}` !== player.pushed) beacon(`/api/works/${player.work.id}/position`, { passage: reader.passageForAudio?.(player.globalMs()) ?? sentenceAt(player.work.id, player.globalMs()) ?? 0, audio: player.globalMs() }, audio.paused ? places.known.get(player.work.id) : undefined);
+  if (suppressFlush) return;
+  if (player.podcast && !player.podcastConflict && `podcast:${player.podcast.episode.id}:${player.globalMs()}:null` !== player.pushed) {
+    beacon(`/api/podcasts/episodes/${player.podcast.episode.id}/position`, { position: player.globalMs() }, player.podcastKnown.get(player.podcast.episode.id));
+  } else if (player.work && `${player.work.id}:${player.globalMs()}` !== player.pushed) {
+    const passage = reader.passageForAudio?.(player.globalMs()) ?? sentenceAt(player.work.id, player.globalMs()) ?? player.detail?.position?.passage ?? 0;
+    beacon(`/api/works/${player.work.id}/position`, { passage, audio: player.globalMs() }, audio.paused ? places.known.get(player.work.id) : undefined);
+  }
   reader.module?.beacon?.();
   sessions.flush(true);
 });
@@ -311,6 +628,7 @@ if ('mediaSession' in navigator) {
 // An ordinary position save. It names the server time of the place this browser last knew (`base`), so the server
 // refuses it when another device has saved since. Resolves { saved } or { conflict: the newer place }; other failures throw.
 async function savePlace(id, body) {
+  if (!store.token) return { saved: { updated: 0 } };
   const base = places.known.get(id);
   try { return { saved: await api(`/api/works/${id}/position${Number.isFinite(base) ? '?base=' + base : ''}`, { method: 'PUT', body }) }; }
   catch (e) { if (e.status === 409 && e.body && typeof e.body.updated === 'number') return { conflict: e.body }; throw e; }
@@ -348,10 +666,17 @@ const places = {
     return p;
   },
   pending: new Map(),
+  dialogs: new Map(),
+  cancelAsk(id) {
+    const close = this.dialogs.get(id);
+    if (close) close();
+  },
   askNow(d, remote, here) {
     return new Promise(resolve => {
       const dlg = el('dialog', { class: 'ask' });
-      const done = v => { dlg.close(); dlg.remove(); resolve(v); };
+      let settled = false;
+      const done = v => { if (settled) return; settled = true; this.dialogs.delete(d.work.id); dlg.close(); dlg.remove(); resolve(v); };
+      this.dialogs.set(d.work.id, () => done('later'));
       dlg.append(el('h2', {}, `Two places in ${d.work.title}`),
         el('p', {}, `${remote.by || 'Another device'} left it at ${places.text(d, remote)}, ${places.ago(remote.updated)}.`),
         el('p', {}, `This browser is at ${places.text(d, here)}.`),
@@ -365,9 +690,69 @@ const places = {
 // ---------------------------------------------------------------- Views
 const view = $('#view');
 let pageTeardown = null;
-function show(...nodes) { view.replaceChildren(...nodes.flat(Infinity).filter(n => n !== null && n !== undefined && n !== false)); window.scrollTo(0, 0); }
+let routeEpoch = 0;
+let pendingListen = null;
+const activeBlobUrls = new Set();
+const trackBlobUrl = blob => { const u = URL.createObjectURL(blob); activeBlobUrls.add(u); return u; };
+const revokeBlobUrls = () => { for (const u of activeBlobUrls) URL.revokeObjectURL(u); activeBlobUrls.clear(); };
+const btnKey = fn => e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fn(e); } };
+const navStack = [];
+function goBack(fallback) { if (navStack.length > 1) history.back(); else location.hash = fallback; }
+let settingsOrigin = (() => { try { return sessionStorage.getItem('unison.settingsOrigin') || 'library'; } catch { return 'library'; } })();
+function makeAudioRail(getRange, seekMs) {
+  const fill = el('i'), knob = el('b');
+  let dragging = false;
+  const atClientX = clientX => {
+    const r = rail.getBoundingClientRect();
+    const range = getRange();
+    if (!range || !r.width || range.end <= range.start) return;
+    const f = Math.min(1, Math.max(0, (clientX - r.left) / r.width));
+    seekMs(range.start + f * (range.end - range.start));
+  };
+  const rail = el('div', {
+    class: 'rail', role: 'slider', tabindex: '0',
+    'aria-label': 'Playback position', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': '0',
+    onpointerdown: e => { if (e.button && e.button !== 0) return; dragging = true; rail.setPointerCapture?.(e.pointerId); atClientX(e.clientX); },
+    onpointermove: e => { if (dragging) atClientX(e.clientX); },
+    onpointerup: () => { dragging = false; },
+    onpointercancel: () => { dragging = false; },
+    onkeydown: e => {
+      const range = getRange();
+      if (!range || range.end <= range.start) return;
+      const step = e.shiftKey ? 30000 : 15000;
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); seekMs(Math.max(range.start, player.globalMs() - step)); }
+      else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); seekMs(Math.min(range.end, player.globalMs() + step)); }
+      else if (e.key === 'Home') { e.preventDefault(); seekMs(range.start); }
+      else if (e.key === 'End') { e.preventDefault(); seekMs(range.end); }
+    },
+  }, fill, knob);
+  const setFraction = (f, text) => {
+    const clamped = Math.min(1, Math.max(0, f));
+    fill.style.width = `${clamped * 100}%`;
+    knob.style.left = `${clamped * 100}%`;
+    rail.setAttribute('aria-valuenow', String(Math.round(clamped * 100)));
+    if (text) rail.setAttribute('aria-valuetext', text);
+  };
+  return { rail, setFraction };
+}
+function show(...nodes) {
+  revokeBlobUrls();
+  view.replaceChildren(...nodes.flat(Infinity).filter(n => n !== null && n !== undefined && n !== false));
+  window.scrollTo(0, 0);
+  libraryNavigation.shown(view);
+}
 function setTab(tab) { tab = { lists: 'journal', highlights: 'journal', stats: 'journal' }[tab] || tab; for (const a of document.querySelectorAll('#nav a')) a.classList.toggle('on', a.dataset.tab === tab); }
-const coverOf = (w, cls = 'cover') => w.cover ? el('img', { class: cls, src: coverUrl(w.id), alt: '', loading: 'lazy' }) : el('div', { class: cls + ' empty' }, w.title);
+const coverOf = (w, cls = 'cover') => {
+  const empty = () => el('div', { class: cls + ' empty' }, w.title);
+  const sources = [];
+  if (w.cover) sources.push(coverUrl(w.id) + (w.coverVersion ? '?v=' + w.coverVersion : ''));
+  if (w.audioCover) sources.push(coverUrl(w.id) + '?kind=audio');
+  return sources.length ? el('img', { class: cls, alt: '', loading: 'lazy', decoding: 'async',
+    onerror: e => {
+      if (sources.length) e.currentTarget.src = sources.shift();
+      else e.currentTarget.replaceWith(empty());
+    }, src: sources.shift() }) : empty();
+};
 
 function card(w, line) {
   return el('a', { class: 'card', href: `#/book/${w.id}` }, coverOf(w),
@@ -391,7 +776,14 @@ const svg = name => el('span', { html: icon(name), style: 'display:inline-flex' 
 
 // The name this browser signs in under, as the device list shows it.
 const webDevice = () => 'Web · ' + (navigator.userAgentData?.brands?.at(-1)?.brand || navigator.platform || 'browser');
-const signedIn = a => { store.token = a.token; store.user = a.user; localStorage.setItem('unison.cookie', '1'); cache.shelf = null; cache.lists = null; cache.stats = null; location.hash = '#/shelf'; route(); };
+const signedIn = a => {
+  authEpoch++;
+  sessions.open = null;
+  clearUserCaches();
+  store.token = a.token; store.user = a.user;
+  if (!/^#\/watch(?:\/|$)/.test(location.hash)) location.hash = '#/shelf';
+  route();
+};
 // A server nobody has set up yet answers `needed`; once it says no, it never says yes again while this page is open (a reset happens only at start-up), so the answer is kept.
 let setupDone = false;
 async function setupStatus() {
@@ -471,7 +863,7 @@ async function signIn(error, skipSetup) {
     } catch (x) { err.textContent = x.message; }
   } },
     el('img', { src: logoSrc(), alt: 'Unison' }),
-    el('p', { class: 'muted', style: 'text-align:center;margin:0' }, 'Your ebooks and audiobooks, in unison.'),
+    el('p', { class: 'muted', style: 'text-align:center;margin:0' }, location.hash.startsWith('#/watch') ? 'Sign in to Unison Theater' : 'Your ebooks and audiobooks, in unison.'),
     el('label', { class: 'field' }, 'Name', name), el('label', { class: 'field' }, 'Password', pass), err,
     el('button', { class: 'primary', type: 'submit' }, 'Sign in'));
   show(form);
@@ -479,10 +871,12 @@ async function signIn(error, skipSetup) {
 
 // This week, from the sessions the app and this client record.
 async function weekPanel() {
+  const reqEpoch = authEpoch;
   try {
-    const r = cache.stats || (cache.stats = await api('/api/me/stats'));
+    const r = cache.stats || await api('/api/me/stats').then(s => { if (reqEpoch === authEpoch) cache.stats = s; return s; });
+    if (reqEpoch !== authEpoch) return null;
     const days = r.days.slice(-7); const max = Math.max(1, ...days.map(d => d.listenMs + d.readMs));
-    return el('aside', { class: 'panel' },
+    return el('aside', { class: 'panel shelf-week' },
       el('span', { class: 'caption' }, 'This week'),
       el('div', { class: 'nums' }, el('div', {}, el('b', {}, fmtLong(r.week.listenMs)), el('span', {}, 'listening')), el('div', {}, el('b', {}, fmtLong(r.week.readMs)), el('span', {}, 'reading')), el('div', {}, el('b', {}, `${r.streak} ${r.streak === 1 ? 'day' : 'days'}`), el('span', {}, 'streak'))),
       el('div', { class: 'days' }, days.map(d => el('i', { class: d.listenMs + d.readMs ? '' : 'empty', style: `height:${Math.max(6, (d.listenMs + d.readMs) / max * 100)}%`, title: `${d.date}: ${fmtLong(d.listenMs)} listening · ${fmtLong(d.readMs)} reading` }))),
@@ -490,11 +884,16 @@ async function weekPanel() {
   } catch { return null; }
 }
 
-// One Home card: the cover, what it is, where this person is, and the button(s) that carry on.
+function libraryArt(src) {
+  const art = el('div', { class: 'library-art', 'aria-hidden': 'true' });
+  if (src) art.append(el('img', { src, alt: '', onerror: e => e.target.remove() }));
+  return art;
+}
+
 async function continueCard(it, byId) {
-  const label = { reading: 'Reading', listening: 'Listening', both: 'Reading and listening', comic: 'Comics' }[it.kind];
+  const label = { reading: 'Continue reading', listening: 'Continue listening', both: 'Reading and listening', comic: 'Continue issue', podcast: 'Continue listening' }[it.kind];
   let href, title, sub, left, right, pct, buttons;
-  const btn = (cls, to, icon, text) => el('a', { class: cls, href: to }, svg(icon), text);
+  const btn = (cls, to, icon, text) => el('a', { class: 't-button ' + (cls === 'primary' ? 't-button-primary' : 't-button-glass'), href: to }, svg(icon), text);
   if (it.kind === 'comic') {
     const c = it.comic;
     const no = c.numberLabel ? (/^\d[\d.]*$/.test(c.numberLabel) ? '#' : '') + c.numberLabel : '', ser = `${c.seriesName} ${no}`.trim();
@@ -503,6 +902,16 @@ async function continueCard(it, byId) {
     sub = [c.title ? ser : '', c.writers].filter(Boolean).join(' · ');
     left = `Page ${c.page + 1} of ${c.pages}`; right = `${pct}%`;
     buttons = [btn('primary', href, 'book', 'Continue issue')];
+  } else if (it.kind === 'podcast') {
+    const p = it.podcast;
+    pct = p.percent || 0;
+    href = `#/audiobooks/podcasts/${p.showId}`;
+    title = p.episodeTitle;
+    sub = [p.showTitle, p.season].filter(Boolean).join(' · ');
+    const rem = p.duration > 0 ? fmtLong(Math.max(0, p.duration - p.position)) : '';
+    left = p.upNext ? 'Up next' : `${pct}%`;
+    right = rem ? (p.upNext ? rem : `${rem} left`) : '';
+    buttons = [btn('primary', `#/podcast-listen/${p.episodeId}/play`, 'phones', p.upNext ? 'Play next' : 'Continue listening')];
   } else {
     const b = it.book; pct = b.percent;
     href = `#/book/${b.work}`; title = b.title;
@@ -521,28 +930,123 @@ async function continueCard(it, byId) {
       buttons = [btn(listenFirst ? 'outline' : 'primary', read, 'book', 'Read'), btn(listenFirst ? 'primary' : 'outline', listen, 'phones', 'Listen')];
     }
   }
-  const empty = () => el('div', { class: 'cv empty' }, el('span', {}, title));
-  const square = it.kind === 'listening' && it.cover.includes('kind=audio');
-  // A book without a picture is not asked for one (the server would answer 404).
-  const picture = it.kind === 'comic' || square || !!byId.get(it.book.work)?.cover;
-  const img = picture ? el('img', { class: 'cv', src: it.cover, alt: '', loading: 'lazy' }) : empty();
-  if (picture) img.addEventListener('error', () => img.replaceWith(empty()));
-  return el('div', { class: `ccard${buttons.length > 1 ? ' dual' : ''}${square ? ' sq' : ''}` },
-    el('a', { class: 'cvl', href }, img),
-    el('div', { class: 'cbody' },
-      el('span', { class: 'caption' }, label),
-      el('div', { class: 'ct' }, title),
-      sub ? el('div', { class: 'meta cs' }, sub) : null,
-      el('div', { class: 'progress' }, el('div', { class: 'l' }, left ? el('span', { class: 'lt' }, left) : null, right ? el('span', {}, right) : null), el('div', { class: 'bar' }, el('i', { style: `width:${pct}%` })))),
-    el('div', { class: 'cgo' }, buttons));
+  const work = it.book && byId.get(it.book.work);
+  const picture = it.kind === 'comic' || it.podcast?.hasCover || work?.cover || it.cover?.includes('kind=audio');
+  const summary = work?.description?.replace(/<[^>]+>/g, '').trim();
+  const info = [sub, work?.publishedYear, work?.genres?.[0], { reading: 'eBook', listening: 'Audiobook', podcast: 'Podcast' }[it.kind]].filter(Boolean);
+  if (it.kind !== 'comic') buttons.push(el('a', { class: 't-button t-button-glass', href }, it.podcast ? 'Show details' : 'Details'));
+  return el('article', { class: 't-hero', 'aria-label': title },
+    libraryArt(picture && it.cover),
+    el('div', { class: 't-hero-copy' },
+      el('div', { class: 't-feature-label' }, svg(it.kind === 'listening' || it.podcast ? 'phones' : 'book'), label),
+      el('h1', {}, el('a', { href }, title)),
+      el('div', { class: 't-meta' }, info.map(s => el('span', {}, s))),
+      summary ? el('p', { class: 't-hero-summary' }, summary) : null,
+      el('div', { class: 't-hero-progress' }, el('div', { class: 't-progress' }, el('span', { style: `width:${pct}%` })),
+        el('span', {}, [left, right].filter(Boolean).join(' · '))),
+      el('div', { class: 't-hero-actions' }, buttons)));
+}
+
+function shelfArrow(label, direction, action) {
+  return el('button', { type: 'button', class: 't-icon-button', 'aria-label': label, onclick: action },
+    el('span', { 'aria-hidden': 'true' }, direction < 0 ? '‹' : '›'));
+}
+
+function continueShelf(cards, items) {
+  const section = el('section', { class: 'theater-page library-feature', 'aria-label': 'Continue' });
+  if (cards.length === 1) { section.append(cards[0]); return section; }
+  section.className += ' continue-grid';
+  const track = el('div', { class: 'continue-track' }, cards);
+  const names = { reading: 'eBook', listening: 'Audiobook', comic: 'Comic', podcast: 'Podcast', both: 'Read & listen' };
+  const offset = i => cards[i].offsetLeft - cards[0].offsetLeft;
+  const go = i => track.scrollTo({ left: offset(i), behavior: 'auto' });
+  const buttons = items.map((item, i) => el('button', {
+    type: 'button', 'aria-pressed': String(i === 0), onclick: () => go(i)
+  }, names[item.kind]));
+  let active = 0;
+  const position = () => `0${active + 1} / 0${cards.length}`;
+  const count = el('span', { class: 't-slide-count', 'aria-hidden': 'true' }, position());
+  track.addEventListener('scroll', () => {
+    const step = offset(1);
+    if (!step) return;
+    const index = Math.max(0, Math.min(cards.length - 1, Math.round(track.scrollLeft / step)));
+    if (active === index) return;
+    buttons[active].setAttribute('aria-pressed', 'false');
+    buttons[index].setAttribute('aria-pressed', 'true');
+    active = index;
+    count.textContent = position();
+  });
+
+  // Assist short swipes that would otherwise snap back. Leave taps, vertical
+  // scrolling, pinch zoom and longer native flicks to the browser.
+  let start;
+  track.addEventListener('touchstart', e => {
+    const p = e.touches[0];
+    start = e.touches.length === 1 ? { x: p.clientX, y: p.clientY, index: active } : null;
+  }, { passive: true });
+  track.addEventListener('touchend', e => {
+    if (!start) return;
+    const p = e.changedTouches[0], dx = start.x - p.clientX, dy = start.y - p.clientY;
+    const target = start.index + Math.sign(dx);
+    start = null;
+    if (target < 0 || target >= cards.length || Math.abs(dx) <= Math.abs(dy)) return;
+    if (Math.abs(dx) >= Math.min(52, track.clientWidth * .12) && Math.abs(dx) < track.clientWidth / 2)
+      requestAnimationFrame(() => go(target));
+  }, { passive: true });
+
+  section.append(track, el('div', { class: 't-hero-controls' },
+    el('div', { class: 'continue-tabs', role: 'group', 'aria-label': 'Show format' }, buttons), count,
+    shelfArrow('Previous feature', -1, () => go((active + cards.length - 1) % cards.length)),
+    shelfArrow('Next feature', 1, () => go((active + 1) % cards.length))));
+  return section;
+}
+
+function shelfRail(entries, total) {
+  return libraryRow('reading', 'On my shelf', total + ' in progress',
+    entries.map(({ w, e, c }) => {
+      if (c) return comicShelfOptions(c);
+      const pct = progressOf(w, e.position);
+      const tile = card(w, pct);
+      const audio = w.hasAudio && (!w.hasEbook || e.position?.audio > 0 && !e.position?.passage);
+      tile.append(el('span', { class: 'shelf-format', 'aria-label': audio ? 'Audiobook' : 'eBook' }, svg(audio ? 'phones' : 'book')));
+      $('.s', tile).prepend(el('strong', {}, pct + '%'), '  ·  ');
+      return bookShelfOptions(w, tile);
+    }));
+}
+
+function libraryRow(key, heading, subtitle, entries, href) {
+  if (!entries.length) return [];
+  const rail = el('div', { class: 'shelf-rail', 'data-shelf': key, 'aria-label': heading }, entries);
+  const move = direction => rail.scrollBy({ left: direction * rail.clientWidth * .9, behavior: 'auto' });
+  const prevBtn = entries.length > 1 ? shelfArrow('Previous books', -1, () => move(-1)) : null;
+  const nextBtn = entries.length > 1 ? shelfArrow('Next books', 1, () => move(1)) : null;
+  if (prevBtn && nextBtn) {
+    const syncArrows = () => {
+      prevBtn.disabled = rail.scrollLeft <= 2;
+      nextBtn.disabled = rail.scrollLeft + rail.clientWidth >= rail.scrollWidth - 2;
+    };
+    rail.addEventListener('scroll', syncArrows, { passive: true });
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(syncArrows);
+      observer.observe(rail);
+      const teardown = pageTeardown;
+      pageTeardown = () => { observer.disconnect(); teardown?.(); };
+    }
+    requestAnimationFrame(syncArrows);
+  }
+  return [el('div', { class: 'section shelf-heading' }, el('h2', {}, heading),
+    href ? el('a', { class: 'shelf-all', href }, subtitle, ' ›') : el('span', { class: 'muted' }, subtitle),
+    prevBtn && nextBtn ? el('div', { class: 't-rail-controls' }, prevBtn, nextBtn) : null), rail];
 }
 
 async function shelfView() {
+  const epoch = routeEpoch;
   setTab('shelf');
   await sessions.flush(false);
   // Up to three cards to carry on with, newest first (a failure counts as none).
   const continueNow = api('/api/me/continue').then(r => r?.items || []).catch(() => []);
   const [all, mine, progress, lists, items, cshelf] = await Promise.all([works(), shelf(true), api('/api/me/series').catch(() => []), collections(true).catch(() => []), continueNow, comicShelf()]);
+  if (epoch !== routeEpoch) return;
   const byId = new Map(all.map(w => [w.id, w]));
   const want = (lists.find(c => c.kind === 'want')?.works || []).map(id => byId.get(id)).filter(Boolean);
   // The next book of each series with a finished book in it (never one already started), shelved or not; one per book.
@@ -559,26 +1063,31 @@ async function shelfView() {
   const preparing = all.filter(w => w.sync === 'preparing').sort((a, b) => syncFailed(a) - syncFailed(b) || b.syncedPercent - a.syncedPercent);
   const missing = all.filter(w => w.hasEbook !== w.hasAudio);
   const nodes = [];
-  const top = el('div', { class: 'two' });
   const cards = await Promise.all(items.map(it => continueCard(it, byId)));
-  if (cards.length) top.append(el('div', { class: 'conts' }, cards));
-  else top.append(el('div', {}, el('h1', {}, 'Your library'), el('p', { class: 'muted', style: 'margin:6px 0 0' }, 'A good place to lose yourself. Add a book to your shelf to begin.')));
-  const onCard = new Set(items.filter(i => i.book).map(i => i.book.work));
-  const panel = await weekPanel(); if (panel) top.append(panel);
-  nodes.push(top);
-  if (reading.some(x => x.c || !onCard.has(x.w.id))) { nodes.push(el('div', { class: 'section' }, el('h2', {}, 'On my shelf'), el('span', { class: 'muted' }, `${reading.length} in progress`))); nodes.push(el('div', { class: 'grid' }, reading.map(({ w, e, c }) => c ? comicShelfOptions(c) : bookShelfOptions(w, card(w, progressOf(w, e.position)))))); }
-  else if (!reading.length) nodes.push(el('div', { class: 'section' }, el('h2', {}, 'On my shelf'), el('span', { class: 'muted' }, 'Browse eBooks or Audiobooks and add what you want to read next.')));
-  if (nextUp.length) { nodes.push(el('div', { class: 'section' }, el('h2', {}, 'Next in your series'), el('span', { class: 'muted' }, nextUp.length))); nodes.push(el('div', { class: 'grid' }, nextUp.slice(0, 7).map(p => card(byId.get(p.next), (onShelf.has(p.next) ? 'On my shelf · ' : '') + `${p.finished} of ${p.total} finished`)))); }
-  if (want.length) { nodes.push(el('div', { class: 'section' }, el('h2', {}, 'Want to read'), el('a', { class: 'muted', href: '#/lists/want' }, `${plural(want.length, 'book')} · All ›`))); nodes.push(el('div', { class: 'grid' }, want.slice(0, 7).map(w => card(w, syncLine(w))))); }
-  nodes.push(el('div', { class: 'section' }, el('h2', {}, 'Ready to read & listen'), el('a', { class: 'muted', href: '#/ebooks' }, `${ready.length} books · All eBooks ›`)));
-  nodes.push(el('div', { class: 'grid' }, ready.slice(0, 14).map(w => card(w))));
+  if (epoch !== routeEpoch) return;
+  if (cards.length) nodes.push(continueShelf(cards, items));
+  else nodes.push(el('h1', {}, 'Your library'));
+  if (reading.length) {
+    const first = items.length === 1 ? items[0].book?.work : null;
+    const rest = reading.filter(x => !first || x.w?.id !== first);
+    nodes.push(...shelfRail(rest.length ? rest : reading, reading.length));
+  } else if (!cards.length) nodes.push(el('p', { class: 'muted' }, 'Browse eBooks or Audiobooks and add what you want to read next.'));
+  nodes.push(...libraryRow('next', 'Next in your series', String(nextUp.length),
+    nextUp.map(p => card(byId.get(p.next), (onShelf.has(p.next) ? 'On my shelf · ' : '') + `${p.finished} of ${p.total} finished`))));
+  nodes.push(...libraryRow('want', 'Want to read', plural(want.length, 'book'),
+    want.slice(0, 24).map(w => card(w, syncLine(w))), '#/lists/want'));
+  nodes.push(...libraryRow('ready', 'Ready to read & listen', 'All eBooks',
+    ready.slice(0, 24).map(w => card(w)), '#/ebooks'));
+  const panel = await weekPanel(); if (epoch !== routeEpoch) return; if (panel) nodes.push(panel);
   const pair = el('div', { class: 'pair', style: 'margin-top:44px' });
   pair.append(el('div', {}, el('div', { class: 'section', style: 'margin-top:0' }, el('h2', {}, 'Getting ready'), el('span', { class: 'muted' }, preparing.length)),
     preparing.length ? el('div', { class: 'list' }, preparing.slice(0, 5).map(w => el('a', { class: 'row', href: `#/book/${w.id}` }, coverOf(w), el('div', { class: 'grow' }, el('div', { class: 't' }, w.title), el('div', { class: 's' }, el('span', { class: 'dot warn' }), syncLine(w)), w.syncedPercent > 0 && !syncFailed(w) ? el('div', { class: 'bar warn', style: 'margin-top:6px;max-width:220px' }, el('i', { style: `width:${w.syncedPercent}%` })) : null))),
       preparing.length > 5 ? el('a', { class: 'row', href: '#/ebooks', style: 'justify-content:center;color:var(--accent);font-weight:500' }, `All ${preparing.length} in eBooks ›`) : null) : el('p', { class: 'muted' }, 'Nothing syncing right now.')));
+  const audioOnlyMissing = missing.filter(w => w.hasAudio && !w.hasEbook).length;
+  const missingSec = audioOnlyMissing > missing.length - audioOnlyMissing ? 'audiobooks' : 'ebooks';
   pair.append(el('div', {}, el('div', { class: 'section', style: 'margin-top:0' }, el('h2', {}, 'Missing a piece'), el('span', { class: 'muted' }, missing.length)),
     el('div', { class: 'list' }, missing.filter(w => onShelf.has(w.id)).concat(missing.filter(w => !onShelf.has(w.id))).slice(0, 5).map(w => el('a', { class: 'row', href: `#/book/${w.id}` }, coverOf(w), el('div', { class: 'grow' }, el('div', { class: 't' }, w.title), el('div', { class: 's' }, w.hasAudio ? 'Audiobook only · pair it with an ebook' : 'Ebook only · an audiobook would pair')), el('span', { class: 'muted' }, '›'))),
-      missing.length > 5 ? el('a', { class: 'row', href: '#/ebooks', style: 'justify-content:center;color:var(--accent);font-weight:500' }, `All ${missing.length} in eBooks ›`) : null)));
+      missing.length > 5 ? el('a', { class: 'row', href: `#/${missingSec}`, style: 'justify-content:center;color:var(--accent);font-weight:500' }, `All ${missing.length} in ${SECTIONS[missingSec].label} ›`) : null)));
   nodes.push(pair);
   if (finished.length) {
     // Closed each time the page is drawn (nothing is stored); the button opens and closes it in place.
@@ -609,19 +1118,51 @@ function subnav(section, current) {
   const href = k => section === 'journal' ? `#/${k}` : `#/${section}${k ? '/' + k : ''}`;
   return el('nav', { class: 'subnav', 'aria-label': (SECTIONS[section]?.label || (section === 'comics' ? 'Comics' : 'Journal')) + ' sections' }, SUBS[section].map(([k, label]) => el('a', { href: href(k), 'aria-current': k === current ? 'page' : null }, label)));
 }
+// Sub-switch inside Audiobooks when podcasts are enabled.
+function audioSubSwitch(active) {
+  return el('nav', { class: 'mode-switch', 'aria-label': 'Audio library' },
+    el('a', { href: '#/audiobooks', class: active === 'audiobooks' ? 'on' : '', 'aria-current': active === 'audiobooks' ? 'page' : null }, 'Audiobooks'),
+    el('a', { href: '#/audiobooks/podcasts', class: active === 'podcasts' ? 'on' : '', 'aria-current': active === 'podcasts' ? 'page' : null }, 'Podcasts'));
+}
 // The heading of a section page: its name, for the libraries how many books it holds, and the row to pick from.
 async function sectionHead(section, current) {
   if (section === 'journal') return [el('h1', {}, 'Journal'), subnav('journal', current)];
   const n = (await works()).filter(SECTIONS[section].has).length;
+  if (section === 'audiobooks') {
+    const pods = await podcastsList().catch(() => null);
+    if (pods?.enabled) {
+      return [el('div', { class: 'sec-head-row' }, el('h1', {}, SECTIONS[section].label), audioSubSwitch('audiobooks')), el('div', { class: 'muted' }, plural(n, 'book')), subnav(section, current)];
+    }
+  }
   return [el('h1', {}, SECTIONS[section].label), el('div', { class: 'muted' }, plural(n, 'book')), subnav(section, current)];
 }
-// A cover grid that shows a page of it and the rest on request. `st.n` is kept by the caller so Back finds the same length.
-function pagedGrid(list, lineOf, st) {
-  const box = el('div');
-  const render = () => box.replaceChildren(el('div', { class: 'grid' }, list.slice(0, st.n).map(w => card(w, lineOf(w)))),
-    list.length > st.n ? el('div', { style: 'margin-top:22px' }, el('button', { class: 'ghost', onclick: () => { st.n += 120; render(); } }, `Show ${Math.min(120, list.length - st.n)} more`)) : document.createDocumentFragment());
-  render();
-  return box;
+// Keep the order of the actual cards, including numeric and non-Latin titles.
+function letterPicker(grid, titles) {
+  if (titles.length <= 24) return null;
+  const starts = new Map();
+  titles.forEach((title, index) => {
+    const initial = title.trimStart().match(/^\p{L}/u)?.[0].toUpperCase() || '#';
+    if (!starts.has(initial)) starts.set(initial, index);
+  });
+  if (starts.size < 2) return null;
+  return el('select', { class: 'letter-picker', 'aria-label': 'Jump to letter', onchange: event => {
+    const select = event.currentTarget;
+    if (select.value === '') return;
+    const card = grid.children[Number(select.value)];
+    select.value = '';
+    if (!card) return;
+    card.scrollIntoView({ block: 'center' });
+    (card.querySelector('a,button') || card).focus({ preventScroll: true });
+  } }, el('option', { value: '' }, 'Jump to letter'),
+  [...starts].map(([letter, index]) => el('option', { value: index }, letter)));
+}
+
+function bookGrid(list, order = 'title') {
+  const field = order === 'author' ? w => w.author || w.title : w => w.title;
+  const sorted = [...list].sort((a, b) => field(a).localeCompare(field(b)) || a.title.localeCompare(b.title));
+  if (order === 'reverse') sorted.reverse();
+  const grid = el('div', { class: 'grid browse-grid' }, sorted.map(w => card(w, syncLine(w))));
+  return el('div', {}, letterPicker(grid, sorted.map(field)), grid);
 }
 // A line under a detail page's count: the same author, series or genre in the other format.
 async function alsoLine(sec, kind, name, path) {
@@ -632,32 +1173,60 @@ async function alsoLine(sec, kind, name, path) {
   } catch { return null; }
 }
 const FILTERS = {
-  ebooks: [['all', 'All'], ['other', 'With audiobook'], ['ready', 'Synced'], ['preparing', 'Syncing'], ['only', 'Ebook only']],
-  audiobooks: [['all', 'All'], ['other', 'With ebook'], ['ready', 'Synced'], ['preparing', 'Syncing'], ['only', 'Audiobook only']],
+  ebooks: [['all', 'All'], ['other', 'With audiobook'], ['preparing', 'Syncing'], ['only', 'Ebook only']],
+  audiobooks: [['all', 'All'], ['other', 'With ebook'], ['preparing', 'Syncing'], ['only', 'Audiobook only']],
 };
-const filterOf = { ebooks: 'all', audiobooks: 'all' }; const gridState = { ebooks: { n: 60 }, audiobooks: { n: 60 } };
+// Keep the controls mounted while replacing only the filtered collection.
+function libraryCatalog(key, list, filters, match) {
+  const choices = cache.libraryChoices ??= new Map();
+  const state = choices.get(key) || { filter: 'all', order: 'title' };
+  if (choices.size >= 24) choices.delete(choices.keys().next().value);
+  choices.set(key, state);
+  const results = el('div', { class: 'library-results' });
+  const count = el('span', { class: 'library-count', role: 'status' });
+  const buttons = filters.map(([value, label]) => el('button', { type: 'button', class: 'chip',
+    onclick: () => { state.filter = value; draw(); } }, label));
+  const sort = el('select', { 'aria-label': 'Sort books', onchange: () => { state.order = sort.value; draw(); } },
+    el('option', { value: 'title' }, 'Title A–Z'), el('option', { value: 'reverse' }, 'Title Z–A'),
+    el('option', { value: 'author' }, 'Author A–Z'));
+  sort.value = state.order;
+  function draw() {
+    const shown = list.filter(w => match(state.filter, w));
+    buttons.forEach((button, i) => {
+      const on = state.filter === filters[i][0];
+      button.classList.toggle('on', on);
+      button.setAttribute('aria-pressed', String(on));
+    });
+    count.textContent = plural(shown.length, 'book');
+    if (shown.length) results.replaceChildren(bookGrid(shown, state.order));
+    else if (list.length) results.replaceChildren(el('div', { class: 'library-empty' },
+      'No books match this filter. ', el('button', { class: 'outline', onclick: () => {
+        state.filter = 'all'; draw(); buttons[0].focus();
+      } }, 'Show all books')));
+    else results.replaceChildren();
+  }
+  draw();
+  return [el('div', { class: 'library-tools' }, el('div', { class: 'chips' }, buttons), count, sort), results];
+}
 const matchFilter = (sec, k, w) => k === 'all' || (k === 'other' ? (sec === 'ebooks' ? w.hasAudio : w.hasEbook) : k === 'only' ? (sec === 'ebooks' ? !w.hasAudio : !w.hasEbook) : w.sync === k);
 async function booksView(sec) {
+  const epoch = routeEpoch;
   setTab(sec);
   const [head, all] = await Promise.all([sectionHead(sec, ''), works()]);
-  const list = all.filter(SECTIONS[sec].has); const k = filterOf[sec];
-  const shown = list.filter(w => matchFilter(sec, k, w));
-  show(head,
-    el('div', { class: 'chips' }, FILTERS[sec].map(([key, label]) => el('button', { class: 'chip' + (k === key ? ' on' : ''), 'aria-pressed': String(k === key), onclick: () => { filterOf[sec] = key; gridState[sec].n = 60; booksView(sec); } }, label))),
-    k !== 'all' ? el('div', { class: 'muted' }, plural(shown.length, 'book')) : null,
-    pagedGrid(shown, syncLine, gridState[sec]));
+  if (epoch !== routeEpoch) return;
+  const list = all.filter(SECTIONS[sec].has);
+  show(head, libraryCatalog(sec, list, FILTERS[sec], (key, w) => matchFilter(sec, key, w)));
 }
-let searchFilter = 'all'; const searchShown = { n: 60 };
 async function searchView(query) {
+  const epoch = routeEpoch;
   setTab(null);
   const list = rows(await api(`/api/works?q=${enc(query)}`));
+  if (epoch !== routeEpoch) return;
   const filters = [['all', 'All'], ['ready', 'Synced'], ['preparing', 'Syncing'], ['ebook', 'Ebook only'], ['audio', 'Audiobook only']];
-  const match = w => searchFilter === 'all' || (searchFilter === 'ebook' ? w.hasEbook && !w.hasAudio : searchFilter === 'audio' ? w.hasAudio && !w.hasEbook : w.sync === searchFilter);
-  const shown = list.filter(match);
+  $('#search').value = query;
+  const match = (key, w) => key === 'all' || (key === 'ebook' ? w.hasEbook && !w.hasAudio : key === 'audio' ? w.hasAudio && !w.hasEbook : w.sync === key);
   show(el('h1', {}, `Results for “${query}”`),
-    el('div', { class: 'chips' }, filters.map(([k, label]) => el('button', { class: 'chip' + (searchFilter === k ? ' on' : ''), 'aria-pressed': String(searchFilter === k), onclick: () => { searchFilter = k; searchShown.n = 60; searchView(query); } }, label))),
-    el('div', { class: 'muted' }, plural(shown.length, 'book')),
-    pagedGrid(shown, syncLine, searchShown),
+    libraryCatalog('search/' + query, list, filters, match),
     !list.length ? el('p', {}, 'Nothing in the library matches.  ', el('a', { href: `#/wanted/ask/${enc(query)}`, style: 'color:var(--accent);font-weight:500' }, 'Ask for it ›')) : null);
 }
 
@@ -666,16 +1235,21 @@ const facets = new Map();
 // Kept until the works are read again: whatever invalidates the works (a pairing, a rescan, an edit) starts these over too.
 const facet = (path, fmt) => { if (!cache.works) facets.clear(); const key = `${path}|${fmt}`; return facets.has(key) ? Promise.resolve(facets.get(key)) : api(`${path}?format=${fmt}`).then(r => (facets.set(key, r), r)); };
 async function seriesView(sec) {
+  const epoch = routeEpoch;
   setTab(sec);
   const [head, list] = await Promise.all([sectionHead(sec, 'series'), facet('/api/series', SECTIONS[sec].fmt)]);
+  if (epoch !== routeEpoch) return;
+  const grid = el('div', { class: 'list' }, list.map(s => listRow(secHref(sec, 'series', s.name), s.cover ? coverUrl(s.cover) : null, s.name,
+      [s.authors.join(', ') || 'Various authors', plural(s.works, 'book'), s.ready ? `${s.ready} synced` : null, s.duration ? fmtHours(s.duration) + ' of audio' : null].filter(Boolean).join('  ·  '))));
   show(head, el('div', { class: 'muted', style: 'margin-top:14px' }, `${list.length} series`),
-    el('div', { class: 'list' }, list.map(s => listRow(secHref(sec, 'series', s.name), s.cover ? coverUrl(s.cover) : null, s.name,
-      [s.authors.join(', ') || 'Various authors', plural(s.works, 'book'), s.ready ? `${s.ready} synced` : null, s.duration ? fmtHours(s.duration) + ' of audio' : null].filter(Boolean).join('  ·  ')))));
+    letterPicker(grid, list.map(s => s.name)), grid);
 }
 async function seriesPage(sec, name) {
+  const epoch = routeEpoch;
   setTab(sec);
   const fmt = SECTIONS[sec].fmt;
   const [list, mine, progress, also] = await Promise.all([api(`/api/series/${enc(name)}?format=${fmt}`).then(rows), shelf(), api('/api/me/series').catch(() => []), alsoLine(sec, 'series', name, `/api/series/${enc(name)}`)]);
+  if (epoch !== routeEpoch) return;
   const p = progress.find(x => x.name.toLowerCase() === name.toLowerCase());
   const finished = new Set(mine.filter(e => e.state === 'finished').map(e => e.work));
   const entry = id => mine.find(e => e.work === id);
@@ -692,17 +1266,22 @@ async function seriesPage(sec, name) {
 }
 // Authors and narrators share one shape: a list of people with counts, and a person's books grouped by series.
 async function peopleView(sec, kind) {
+  const epoch = routeEpoch;
   setTab(sec);
   const [head, list] = await Promise.all([sectionHead(sec, kind), facet(`/api/${kind}`, SECTIONS[sec].fmt)]);
+  if (epoch !== routeEpoch) return;
   const last = n => n.trim().split(/\s+/).pop().toLowerCase();
   const sorted = [...list].sort((a, b) => last(a.name).localeCompare(last(b.name)));
   const one = kind === 'authors' ? 'author' : 'narrator';
+  const grid = el('div', { class: 'list' }, sorted.map(p => listRow(secHref(sec, one, p.name), null, p.name, `${plural(p.works, 'book')}${p.ready ? '  ·  ' + p.ready + ' synced' : ''}`)));
   show(head, el('div', { class: 'muted', style: 'margin-top:14px' }, `${sorted.length} ${kind}`),
-    el('div', { class: 'list' }, sorted.map(p => listRow(secHref(sec, one, p.name), null, p.name, `${plural(p.works, 'book')}${p.ready ? '  ·  ' + p.ready + ' synced' : ''}`))));
+    letterPicker(grid, sorted.map(p => last(p.name))), grid);
 }
 async function personPage(sec, kind, name) {
+  const epoch = routeEpoch;
   setTab(sec);
   const [list, also] = await Promise.all([api(`/api/${kind}/${enc(name)}?format=${SECTIONS[sec].fmt}`).then(rows), kind === 'authors' ? alsoLine(sec, 'author', name, `/api/authors/${enc(name)}`) : null]);
+  if (epoch !== routeEpoch) return;
   const groups = new Map();
   for (const w of list) { const k = w.series?.[0]?.name || ''; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(w); }
   const nodes = [el('a', { class: 'muted', href: `#/${sec}/${kind}` }, kind === 'authors' ? '‹ Authors' : '‹ Narrators'), el('h1', { style: 'margin-top:10px' }, name), el('div', { class: 'muted' }, `${plural(list.length, 'book')}${kind === 'narrators' ? ' narrated' : ''}`), also];
@@ -712,22 +1291,26 @@ async function personPage(sec, kind, name) {
   }
   show(nodes);
 }
-// Genres: the main ones as a list of rows; the rest on request, alphabetically.
+// Genres
 async function genresView(sec) {
+  const epoch = routeEpoch;
   setTab(sec);
   const [head, list] = await Promise.all([sectionHead(sec, 'genres'), api(`/api/genres?format=${SECTIONS[sec].fmt}`)]);
-  const main = list.filter(g => g.main), rest = list.filter(g => !g.main).sort((a, b) => a.name.localeCompare(b.name));
+  if (epoch !== routeEpoch) return;
+  list.sort((a, b) => a.name.localeCompare(b.name));
   const rowsOf = gs => el('div', { class: 'glist' }, gs.map(g => el('a', { href: secHref(sec, 'genre', g.name) }, el('span', {}, g.name), el('span', { class: 'muted' }, g.works))));
-  const more = el('div', { hidden: '' }, rowsOf(rest));
-  const toggle = rest.length ? el('button', { class: 'ghost', style: 'margin-top:18px', 'aria-expanded': 'false', onclick: e => { const open = more.hidden; more.hidden = !open; e.currentTarget.setAttribute('aria-expanded', String(open)); e.currentTarget.textContent = open ? 'Show main genres only' : `Show all ${list.length}`; } }, `Show all ${list.length}`) : null;
-  show(head, list.length ? [el('div', { class: 'muted', style: 'margin-top:14px' }, rest.length ? `${main.length} main genres` : plural(list.length, 'genre')), rowsOf(main), toggle, rest.length ? el('div', { style: 'margin-top:18px' }, more) : null]
+  const grid = rowsOf(list);
+  show(head, list.length ? [el('div', { class: 'muted', style: 'margin-top:14px' }, plural(list.length, 'genre')),
+    letterPicker(grid, list.map(g => g.name)), grid]
     : el('p', { class: 'muted', style: 'margin-top:14px' }, 'No genres are recorded for these books yet.'));
 }
 async function genrePage(sec, name) {
+  const epoch = routeEpoch;
   setTab(sec);
   const [list, also] = await Promise.all([api(`/api/genres/${enc(name)}?format=${SECTIONS[sec].fmt}`).then(rows), alsoLine(sec, 'genre', name, `/api/genres/${enc(name)}`)]);
+  if (epoch !== routeEpoch) return;
   show(el('a', { class: 'muted', href: `#/${sec}/genres` }, '‹ Genres'), el('h1', { style: 'margin-top:10px' }, name), el('div', { class: 'muted' }, plural(list.length, 'book')), also,
-    pagedGrid(list, syncLine, { n: 60 }));
+    bookGrid(list));
 }
 // Addresses from before the sections: the section last used, or the other one when it has nothing under that name.
 async function legacyDetail(kind, name) {
@@ -738,6 +1321,7 @@ async function legacyDetail(kind, name) {
 }
 async function sectionRoute(sec, [a, b]) {
   rememberSection(sec);
+  if (a === 'podcasts') return sec === 'audiobooks' ? (b ? podcastShowPage(b) : podcastsView()) : location.replace(b ? `#/audiobooks/podcasts/${enc(b)}` : '#/audiobooks/podcasts');
   if ((a === 'narrators' || a === 'narrator') && sec !== 'audiobooks') return location.replace(a === 'narrators' ? '#/audiobooks/narrators' : secHref('audiobooks', 'narrator', b || ''));
   switch (a) {
     case 'authors': return peopleView(sec, 'authors');
@@ -751,13 +1335,199 @@ async function sectionRoute(sec, [a, b]) {
   }
 }
 
+// ---------------------------------------------------------------- Podcasts
+let podcastsLoad = null;
+function podcastsList(force) {
+  if (!force && cache.podcasts) return Promise.resolve(cache.podcasts);
+  if (!podcastsLoad) {
+    const reqEpoch = authEpoch;
+    const p = api('/api/podcasts').then(r => { if (reqEpoch === authEpoch) cache.podcasts = r; return r; }).catch(() => ({ enabled: false, shows: [] })).finally(() => { if (podcastsLoad === p) podcastsLoad = null; });
+    podcastsLoad = p;
+  }
+  return podcastsLoad;
+}
+function podcastCover(showId, hasCover, title, cls = 'cover sq') {
+  const empty = () => el('div', { class: cls + ' empty' }, title);
+  if (!hasCover) return empty();
+  const img = el('img', { class: cls, src: `/api/podcasts/shows/${showId}/cover`, alt: '', loading: 'lazy' });
+  img.addEventListener('error', () => img.replaceWith(empty()));
+  return img;
+}
+async function podcastsView() {
+  const epoch = routeEpoch;
+  setTab('audiobooks');
+  const r = await podcastsList(true);
+  if (epoch !== routeEpoch) return;
+  if (!r?.enabled) return location.replace('#/audiobooks');
+  const totalEps = r.shows.reduce((a, s) => a + s.episodeCount, 0);
+  const head = [
+    el('div', { class: 'sec-head-row' }, el('h1', {}, 'Podcasts'), audioSubSwitch('podcasts')),
+    el('div', { class: 'muted' }, `${plural(r.shows.length, 'show')} · ${plural(totalEps, 'episode')}`),
+  ];
+  if (!r.shows.length) return show(...head, el('p', { class: 'muted', style: 'margin-top:20px' }, 'No podcasts found in the podcasts folder.'));
+  const grid = el('div', { class: 'grid', style: 'margin-top:22px' }, r.shows.map(s => {
+    const left = s.episodeCount - s.playedCount;
+    const status = s.playedCount > 0 || s.inProgressCount > 0 ? (left > 0 ? `${left} unplayed` : 'All played') : null;
+    return el('a', { class: 'card', href: `#/audiobooks/podcasts/${s.id}` },
+      podcastCover(s.id, s.hasCover, s.title),
+      el('div', { class: 't' }, s.title),
+      el('div', { class: 's' }, [s.author, plural(s.episodeCount, 'episode')].filter(Boolean).join(' · ')),
+      status ? el('div', { class: 's live' }, status) : null);
+  }));
+  show(...head, grid);
+}
+async function podcastShowPage(id) {
+  const epoch = routeEpoch;
+  setTab('audiobooks');
+  const d = await api(`/api/podcasts/shows/${id}`);
+  if (epoch !== routeEpoch) return;
+  const s = d.show;
+  const seasons = d.seasons || [];
+  let sortOrder = s.sortOrder || 'asc';
+  const defaultSeason = seasons.length > 1 ? (s.nextEpisode?.season || seasons[0]) : '';
+  const priorSeason = libraryNavigation.season();
+  let activeSeason = priorSeason === '' || seasons.includes(priorSeason) ? priorSeason : defaultSeason;
+  const epBox = el('div', { class: 'list', style: 'margin-top:16px' });
+  const sortBtn = el('button', { class: 'ghost', onclick: async () => {
+    sortOrder = sortOrder === 'asc' ? 'desc' : 'asc';
+    sortBtn.textContent = sortOrder === 'asc' ? 'Oldest first' : 'Newest first';
+    renderEpisodes();
+    try { await api(`/api/podcasts/shows/${id}/sort`, { method: 'PUT', body: { sortOrder } }); } catch {}
+  } }, sortOrder === 'asc' ? 'Oldest first' : 'Newest first');
+  const seasonWrap = seasons.length > 1 ? el('div', { class: 'chips', style: 'margin-top:18px' }) : null;
+  function renderSeasons() {
+    if (!seasonWrap) return;
+    const opts = [['', `All (${d.episodes.length})`], ...seasons.map(se => [se, se])];
+    seasonWrap.replaceChildren(...opts.map(([val, label]) => el('button', {
+      type: 'button', class: 'chip' + (activeSeason === val ? ' on' : ''),
+      'data-podcast-season': val, 'aria-pressed': String(activeSeason === val),
+      onclick: () => {
+        activeSeason = val;
+        for (const button of seasonWrap.children) {
+          const selected = button.dataset.podcastSeason === val;
+          button.setAttribute('aria-pressed', String(selected));
+          button.classList.toggle('on', selected);
+        }
+        renderEpisodes();
+      },
+    }, label)));
+  }
+  function renderEpisodes() {
+    let list = activeSeason ? d.episodes.filter(e => e.season === activeSeason) : d.episodes.slice();
+    if (sortOrder === 'desc') list = list.slice().reverse();
+    epBox.replaceChildren(...list.map(ep => {
+      const pct = ep.finished ? 100 : (ep.duration > 0 && ep.position > 0 ? pctOf(ep.position, ep.duration) : 0);
+      const numLabel = ep.episodeNumber != null ? (Number.isInteger(ep.episodeNumber) ? `#${ep.episodeNumber}` : `#${ep.episodeNumber}`) : '';
+      const metaParts = [
+        !activeSeason && ep.season ? ep.season : null,
+        numLabel,
+        ep.duration > 0 ? fmtLong(ep.duration) : null,
+        ep.finished ? 'Played' : (ep.position > 0 && ep.duration > 0 ? `${pct}% · ${fmtLong(Math.max(0, ep.duration - ep.position))} left` : null),
+      ].filter(Boolean);
+      const togglePlayed = el('button', {
+        type: 'button', class: 'ghost pod-check' + (ep.finished ? ' on' : ''), title: ep.finished ? 'Mark unplayed' : 'Mark played',
+        'aria-label': ep.finished ? `Mark ${ep.title} unplayed` : `Mark ${ep.title} played`,
+        onclick: async ev => {
+          ev.preventDefault(); ev.stopPropagation();
+          try {
+            const p = await api(`/api/podcasts/episodes/${ep.id}/played`, { method: ep.finished ? 'DELETE' : 'PUT' });
+            ep.finished = p.finished; ep.position = p.position; cache.podcasts = null;
+            renderEpisodes();
+          } catch (x) { toast(x.message); }
+        },
+      }, ep.finished ? '✓ Played' : 'Mark played');
+      return el('div', { class: 'row pod-ep' + (ep.finished ? ' done' : '') },
+        el('a', { class: 'grow pod-link', href: `#/podcast-listen/${ep.id}/play` },
+          el('div', { class: 't' }, ep.title),
+          el('div', { class: 's' }, metaParts.join(' · ')),
+          !ep.finished && pct > 0 ? el('div', { class: 'bar', style: 'margin-top:6px;max-width:220px' }, el('i', { style: `width:${pct}%` })) : null),
+        togglePlayed);
+    }));
+  }
+  renderSeasons();
+  renderEpisodes();
+  const next = s.nextEpisode;
+  const playLabel = next ? (next.position > 0 && !next.finished ? `Continue: ${next.title}` : `Play: ${next.title}`) : 'Play';
+  const head = el('div', { class: 'pod-head' },
+    podcastCover(s.id, s.hasCover, s.title, 'cover sq pod-art'),
+    el('div', { class: 'pod-meta' },
+      el('h1', {}, s.title),
+      s.author ? el('div', { class: 'meta', style: 'margin-top:4px' }, s.author) : null,
+      el('div', { class: 'muted', style: 'margin-top:6px;font-size:14px' }, [plural(s.episodeCount, 'episode'), s.playedCount > 0 ? `${s.playedCount} played` : null, s.totalDuration > 0 ? fmtLong(s.totalDuration) : null].filter(Boolean).join(' · ')),
+      s.genres?.length ? el('div', { class: 'chips', style: 'margin-top:10px' }, s.genres.map(g => el('span', { class: 'pill' }, g))) : null,
+      s.description ? el('p', { class: 'muted', style: 'margin-top:12px;max-width:640px;line-height:1.55' }, s.description) : null,
+      el('div', { class: 'actions', style: 'margin-top:16px' },
+        next ? el('a', { class: 'primary', href: `#/podcast-listen/${next.id}/play` }, svg('phones'), playLabel) : null,
+        sortBtn)));
+  show(el('a', { class: 'muted', href: '#/audiobooks/podcasts' }, '‹ Podcasts'), head, seasonWrap, epBox);
+}
+async function podcastListenView(epId, play) {
+  const epoch = routeEpoch;
+  setTab(null);
+  const d = await api(`/api/podcasts/episodes/${epId}`);
+  if (epoch !== routeEpoch) return;
+  const ep = d.episode;
+  if (play) {
+    history.replaceState(null, '', `#/podcast-listen/${epId}`);
+    navStack[navStack.length - 1] = location.hash;
+    await player.openPodcast(epId, { play: true });
+  }
+  else if (player.podcast?.episode?.id !== epId) await player.openPodcast(epId, { play: false });
+  if (epoch !== routeEpoch) return;
+  const h1 = el('h1', {}, ep.title);
+  const sub = el('p', { class: 'sub' }, [d.showTitle, ep.season, d.showAuthor].filter(Boolean).join(' · '));
+  const tA = el('span'), tB = el('span');
+  const { rail, setFraction } = makeAudioRail(() => ({ start: 0, end: player.total() }), ms => player.seekTo(ms));
+  const playBtn = el('button', { class: 'round play big', 'aria-label': 'Play or pause', onclick: () => player.toggle() });
+  const speedBtn = el('button', { class: 'ghost', onclick: () => { player.cycleSpeed(); speedBtn.textContent = fmtSpeed(player.speed); } }, fmtSpeed(player.speed));
+  const sleepBtn = el('button', { class: 'ghost', onclick: () => { player.cycleSleep(); sleepBtn.textContent = player.sleepLabel(); } }, player.sleepLabel());
+  let isFinished = !!ep.finished;
+  const playedBtn = el('button', { class: 'ghost', onclick: async () => {
+    try {
+      const p = await api(`/api/podcasts/episodes/${ep.id}/played`, { method: isFinished ? 'DELETE' : 'PUT' });
+      isFinished = p.finished; playedBtn.textContent = isFinished ? '✓ Played' : 'Mark played'; cache.podcasts = null;
+    } catch (x) { toast(x.message); }
+  } }, isFinished ? '✓ Played' : 'Mark played');
+  const update = ms => {
+    if (ms === null) return;
+    const tot = player.total();
+    const f = tot > 0 ? Math.min(1, Math.max(0, ms / tot)) : 0;
+    playBtn.classList.toggle('playing', player.isPlaying());
+    tA.textContent = fmtClock(ms);
+    tB.textContent = tot > 0 ? `−${fmtClock(Math.max(0, tot - ms))} · ${fmtClock(tot)}` : '';
+    setFraction(f, tot > 0 ? `${fmtClock(ms)} of ${fmtClock(tot)}` : fmtClock(ms));
+  };
+  pageTeardown = player.onTime(update);
+  update(player.globalMs());
+  const prevBtn = el('button', { class: 'round plain', 'aria-label': 'Previous episode', disabled: !d.previous, onclick: () => { if (d.previous) location.replace(`#/podcast-listen/${d.previous}/play`); } }, svg('prev'));
+  const nextBtn = el('button', { class: 'round plain', 'aria-label': 'Next episode', disabled: !d.next, onclick: () => { if (d.next) location.replace(`#/podcast-listen/${d.next}/play`); } }, svg('next'));
+  show(
+    libraryBack(`#/audiobooks/podcasts/${ep.showId}`, d.showTitle),
+    el('div', { class: 'stage', style: 'max-width:560px;margin:18px auto 0' },
+      podcastCover(ep.showId, d.hasCover, d.showTitle, 'cover sq'),
+      el('div', {}, h1, sub),
+      el('div', { class: 'seek' }, rail, el('div', { class: 'times' }, tA, tB)),
+      el('div', { class: 'controls' },
+        prevBtn,
+        el('button', { class: 'round soft big', 'aria-label': 'Back 15 seconds', onclick: () => player.seekTo(player.globalMs() - 15000) }, '−15'),
+        playBtn,
+        el('button', { class: 'round soft big', 'aria-label': 'Forward 30 seconds', onclick: () => player.seekTo(player.globalMs() + 30000) }, '+30'),
+        nextBtn),
+      el('div', { class: 'chips' }, speedBtn, sleepBtn, playedBtn),
+      el('span', { class: 'pill' }, el('span', { class: 'dot' }), 'Podcast')));
+}
+
 // ---------------------------------------------------------------- Comics
 // The server says whether it has a comics folder; the Comics tab shows only when it does. Kept once, refreshed when the section opens, dropped on sign-out.
 let comicsLoad = null;
 const drawComicsTab = () => { const a = $('#nav [data-tab="comics"]'), on = !!cache.comics?.enabled; if (a) a.hidden = !on; $('#top').classList.toggle('five', on); /* five tabs: the header's steps come earlier */ };
 function comicsList(force) {
   if (!force && cache.comics) return Promise.resolve(cache.comics);
-  if (!comicsLoad) comicsLoad = api('/api/comics').then(r => { cache.comics = r; drawComicsTab(); return r; }).finally(() => { comicsLoad = null; });
+  if (!comicsLoad) {
+    const reqEpoch = authEpoch;
+    const p = api('/api/comics').then(r => { if (reqEpoch === authEpoch) { cache.comics = r; drawComicsTab(); } return r; }).finally(() => { if (comicsLoad === p) comicsLoad = null; });
+    comicsLoad = p;
+  }
   return comicsLoad;
 }
 const comicCover = (issueId, name, cls = 'cover') => issueId ? el('img', { class: cls, src: `/api/comics/issues/${issueId}/cover`, alt: '', loading: 'lazy' }) : el('div', { class: cls + ' empty' }, name);
@@ -783,24 +1553,41 @@ function comicShelfLine(e) {
 let cardMenu = null;
 function closeCardMenu(focusButton) {
   if (!cardMenu) return;
-  const { menu, btn } = cardMenu; cardMenu = null; menu.remove(); btn.setAttribute('aria-expanded', 'false'); if (focusButton) btn.focus();
+  const { menu, btn, cleanup } = cardMenu; cardMenu = null; cleanup?.(); menu.remove(); btn.setAttribute('aria-expanded', 'false'); if (focusButton) btn.focus();
 }
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && cardMenu) closeCardMenu(true); });
-document.addEventListener('click', e => { if (cardMenu && !cardMenu.wrap.contains(e.target)) closeCardMenu(); });
+document.addEventListener('click', e => { if (cardMenu && !cardMenu.wrap.contains(e.target) && !cardMenu.menu.contains(e.target)) closeCardMenu(); });
 function withOptions(card, name, items) {
   const btn = el('button', { type: 'button', class: 'opt', 'aria-haspopup': 'menu', 'aria-expanded': 'false', 'aria-label': `Options for ${name}`, title: 'Options', html: '<span aria-hidden="true">⋯</span>' });
   const wrap = el('div', { class: 'cardwrap' }, card, btn);
   btn.onclick = () => {
     if (cardMenu?.btn === btn) return closeCardMenu(true);
     closeCardMenu();
-    const menu = el('div', { class: 'rmenu cmenu', role: 'menu' }, items.map(it => el('button', { type: 'button', role: 'menuitem', class: 'ghost', onclick: async () => { closeCardMenu(); try { await it.run(); } catch (x) { toast(x.message); } } }, it.label)));
+    const inRail = wrap.closest('.shelf-rail');
+    const menu = el('div', { class: inRail ? 'rmenu cmenu floating' : 'rmenu cmenu', role: 'menu' }, items.map(it => el('button', { type: 'button', role: 'menuitem', class: 'ghost', onclick: async () => { closeCardMenu(); try { await it.run(); } catch (x) { toast(x.message); } } }, it.label)));
     menu.addEventListener('keydown', k => {
       const bs = [...menu.querySelectorAll('button')], i = bs.indexOf(document.activeElement);
       if (k.key === 'ArrowDown') { k.preventDefault(); bs[(i + 1) % bs.length].focus(); } else if (k.key === 'ArrowUp') { k.preventDefault(); bs[(i + bs.length - 1) % bs.length].focus(); } else if (k.key === 'Tab') closeCardMenu();
     });
-    wrap.append(menu); btn.setAttribute('aria-expanded', 'true'); cardMenu = { menu, btn, wrap };
-    // The menu hangs from the button's side of the card; in the first column that would run off the page, so it hangs from the card's left edge there.
-    if (menu.getBoundingClientRect().left < 8) menu.classList.add('fromleft');
+    let cleanup = null;
+    if (inRail) {
+      document.body.append(menu);
+      const br = btn.getBoundingClientRect(), mr = menu.getBoundingClientRect();
+      const left = Math.max(8, Math.min(window.innerWidth - mr.width - 8, br.right - mr.width));
+      const below = br.bottom + 6;
+      const top = below + mr.height > window.innerHeight - 8 ? Math.max(8, br.top - mr.height - 6) : below;
+      menu.style.left = `${Math.round(left)}px`;
+      menu.style.top = `${Math.round(top)}px`;
+      const onScroll = () => closeCardMenu();
+      inRail.addEventListener('scroll', onScroll, { passive: true });
+      window.addEventListener('resize', onScroll, { passive: true });
+      cleanup = () => { inRail.removeEventListener('scroll', onScroll); window.removeEventListener('resize', onScroll); };
+    } else {
+      wrap.append(menu);
+      // The menu hangs from the button's side of the card; in the first column that would run off the page, so it hangs from the card's left edge there.
+      if (menu.getBoundingClientRect().left < 8) menu.classList.add('fromleft');
+    }
+    btn.setAttribute('aria-expanded', 'true'); cardMenu = { menu, btn, wrap, cleanup };
     menu.querySelector('button').focus();
   };
   return wrap;
@@ -826,8 +1613,10 @@ function comicCard(s) {
 }
 // Series, Publishers and Unread are three views of the one list.
 async function comicsView(kind) {
+  const epoch = routeEpoch;
   setTab('comics');
   const r = await comicsList(true);
+  if (epoch !== routeEpoch) return;
   if (!r.enabled) return location.replace('#/shelf');
   const byName = (a, b) => a.name.localeCompare(b.name);
   const all = [...r.series].sort(byName);
@@ -844,8 +1633,10 @@ async function comicsView(kind) {
 }
 // One series: its cover, the button that carries on, and every issue in reading order (the main run, then each group).
 async function comicSeriesPage(id, folder = "") {
+  const epoch = routeEpoch;
   setTab('comics');
   const [data, cs] = await Promise.all([api(`/api/comics/series/${id}`), comicShelf()]);
+  if (epoch !== routeEpoch) return;
   let cshelf = cs;
   const box = el('div');
   // Add or remove one series or issue; the server answers with the whole shelf (an added series absorbs its shelved issues).
@@ -911,9 +1702,12 @@ async function comicSeriesPage(id, folder = "") {
 }
 let comicModule = null;
 async function openComic(id, at) {
-  if (!comicModule) comicModule = await import('/comic.js?v=7');
+  const epoch = routeEpoch, reqEpoch = authEpoch;
+  if (!comicModule) comicModule = await import('/comic.js?v=9');
+  if (epoch !== routeEpoch || reqEpoch !== authEpoch) return;
   const user = (store.user || (await api('/api/me').catch(() => ({}))).user)?.name || '';
-  await comicModule.open({ el, api, id, at, user, sessions, ago: places.ago, send: sendKeepalive, issueNo, issueText });
+  if (epoch !== routeEpoch || reqEpoch !== authEpoch) return;
+  await comicModule.open({ el, api, id, at, user, sessions, goBack, ago: places.ago, send: sendKeepalive, issueNo, issueText, token: () => store.token, isSuppressed: () => suppressFlush, isCurrent: () => epoch === routeEpoch && reqEpoch === authEpoch });
 }
 
 function bookMoreMenu(name, items) {
@@ -938,8 +1732,42 @@ function bookMoreMenu(name, items) {
   return wrap;
 }
 
+function libraryBack(fallback, title) {
+  const previous = navStack.at(-2);
+  const names = { shelf: 'My Shelf', search: 'Search results', ebooks: 'eBooks', audiobooks: 'Audiobooks',
+    comics: 'Comics', lists: 'Lists', stats: 'Stats', highlights: 'Highlights', book: 'Book details' };
+  const label = previous?.startsWith('#/audiobooks/podcasts/') ? title : names[previous?.split('/')[1]];
+  return el('a', { class: 'library-back', href: label ? previous : fallback,
+    onclick: e => {
+      if (label && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        goBack(fallback);
+      }
+    } }, '‹ ' + (label || title));
+}
+
+function bookSections(items) {
+  const entries = items.filter(([, content]) => content);
+  if (!entries.length) return null;
+  const saved = libraryNavigation.section();
+  const selected = entries.findIndex(([name]) => name === saved);
+  const panel = el('section', { class: 'book-panel', id: 'book-section', tabindex: -1 });
+  const options = entries.map(([name], i) => el('button', {
+    type: 'button', 'data-section': name, 'aria-controls': 'book-section', onclick: () => choose(i)
+  }, name));
+  function choose(index) {
+    options.forEach((b, i) => b.setAttribute('aria-pressed', String(index === i)));
+    panel.setAttribute('aria-label', entries[index][0]);
+    panel.replaceChildren(entries[index][1]);
+  }
+  choose(Math.max(0, selected));
+  return [el('div', { class: 'book-sections', role: 'group', 'aria-label': 'Book information' }, options), panel];
+}
+
 async function bookPage(id) {
+  const epoch = routeEpoch;
   const [d, mine, lists] = await Promise.all([detail(id, true), shelf(), collections()]);
+  if (epoch !== routeEpoch) return;
   const w = d.work; const entry = mine.find(e => e.work === id);
   const wanted = !!lists.find(c => c.kind === 'want')?.works.includes(id); const inLists = lists.filter(c => c.kind === 'list' && c.works.includes(id));
   const want = async on => { try { await api(`/api/me/collections/want/works/${id}`, { method: on ? 'PUT' : 'DELETE' }); cache.lists = null; toast(on ? 'On Want to read' : 'Off Want to read'); bookPage(id); } catch (x) { toast(x.message); } };
@@ -957,6 +1785,7 @@ async function bookPage(id) {
   };
   await loadBookChapters(d);
   const marks = await api(`/api/me/marks/${id}`).catch(() => []);
+  if (epoch !== routeEpoch) return;
   const pos = d.position; const pct = progressOf(w, pos);
   const shelve = async (state, finishedAt) => { await api(`/api/me/shelf/${id}`, { method: 'PUT', body: { state, finishedAt } }); cache.shelf = null; cache.lists = null; toast(state === 'finished' ? 'Marked as finished' : 'On your shelf'); bookPage(id); };
   const unshelve = async () => { await api(`/api/me/shelf/${id}`, { method: 'DELETE' }); cache.shelf = null; toast('Off your shelf'); bookPage(id); };
@@ -977,7 +1806,7 @@ async function bookPage(id) {
   const syncBox = (w.hasAudio && w.hasEbook) ? el('div', { class: 'box' }, el('span', { class: 'caption' }, 'Sync on the server'),
     el('div', { class: 'muted', style: 'font-size:14px' }, d.shelf === 'ready' ? 'Every chapter is measured. Sync again only if the ebook or audiobook file changed.' : failed ? (w.status.startsWith('Failed: only') ? "The server found too little of this book's text in the audiobook, so the text cannot follow the narration. The audiobook may be a different book or edition, or the book is not in English. You can still read it and listen to it." : 'The server could not finish measuring this book.') : syncing ? `${d.units.filter(u => u.done).length} of ${d.units.length} chapters measured so far. The server works through the queue on its own.` : 'Both files are here; the server has not measured this book yet.'),
     el('div', { class: 'actions', style: 'margin-top:12px' },
-      d.shelf === 'ready' || w.status.startsWith('Failed: only') ? (store.user?.role === 'admin' ? el('button', { class: 'ghost', onclick: async e => { if (!confirm('Measure the whole book again? Reading positions are kept.')) return; e.target.disabled = true; await api(`/api/works/${id}/sync?restart=true`, { method: 'POST' }).catch(x => toast(x.message)); cache.works = null; toast('Syncing again'); bookPage(id); } }, 'Sync again') : null) : el('button', { class: 'primary', style: 'padding:9px 16px', onclick: async e => { e.target.disabled = true; await api(`/api/works/${id}/sync`, { method: 'POST' }).catch(x => toast(x.message)); cache.works = null; toast('Syncing'); bookPage(id); } }, 'Sync now'),
+      d.shelf === 'ready' || w.status.startsWith('Failed: only') ? (store.user?.role === 'admin' ? el('button', { class: 'ghost', onclick: async e => { if (!await askBox('Sync again?', 'Measure the whole book again? Reading positions are kept.', 'Sync again')) return; e.target.disabled = true; await api(`/api/works/${id}/sync?restart=true`, { method: 'POST' }).catch(x => toast(x.message)); cache.works = null; toast('Syncing again'); bookPage(id); } }, 'Sync again') : null) : el('button', { class: 'primary', style: 'padding:9px 16px', onclick: async e => { e.target.disabled = true; await api(`/api/works/${id}/sync`, { method: 'POST' }).catch(x => toast(x.message)); cache.works = null; toast('Syncing'); bookPage(id); } }, 'Sync now'),
       syncing && store.user?.role === 'admin' ? el('button', { class: 'ghost', onclick: async e => { e.target.disabled = true; await api(`/api/works/${id}/sync`, { method: 'DELETE' }).catch(x => toast(x.message)); toast('Pausing after the current chapter'); setTimeout(() => bookPage(id), 1500); } }, 'Pause syncing') : null)) : null;
   let pairBox = null;
   if (w.hasAudio && !w.hasEbook && w.audioOnly) {
@@ -989,7 +1818,10 @@ async function bookPage(id) {
     const search = async () => {
       const all = await works(); const t = q.value.trim().toLowerCase();
       const hits = all.filter(x => x.hasEbook && !x.hasAudio && (!t || `${x.title} ${x.author}`.toLowerCase().includes(t))).slice(0, 12);
-      results.replaceChildren(...(hits.length ? hits.map(x => el('div', { class: 'row', role: 'button', tabindex: '0', onclick: async () => { if (!confirm(`Pair this audiobook with “${x.title}”? The server will rescan and start syncing.`)) return; try { await api(`/api/works/${id}/pair`, { method: 'PUT', body: { ebookWork: x.id } }); cache.works = null; toast('Paired · the server is rescanning'); setTimeout(() => { location.hash = '#/audiobooks'; }, 1200); } catch (e) { toast(e.message); } } }, coverOf(x), el('div', { class: 'grow' }, el('div', { class: 't' }, x.title), el('div', { class: 's' }, x.author)), el('span', { class: 'muted' }, 'Pair'))) : [el('p', { class: 'muted', style: 'margin:10px 0 0' }, t ? 'No ebook-only book matches.' : 'Type to search the ebooks that have no audiobook yet.')]));
+      results.replaceChildren(...(hits.length ? hits.map(x => {
+        const pairHit = async () => { if (!await askBox('Pair with ebook?', `Pair this audiobook with “${x.title}”? The server will rescan and start syncing.`, 'Pair')) return; try { await api(`/api/works/${id}/pair`, { method: 'PUT', body: { ebookWork: x.id } }); cache.works = null; toast('Paired · the server is rescanning'); setTimeout(() => { location.hash = '#/audiobooks'; }, 1200); } catch (e) { toast(e.message); } };
+        return el('div', { class: 'row', role: 'button', tabindex: '0', onclick: pairHit, onkeydown: btnKey(pairHit) }, coverOf(x), el('div', { class: 'grow' }, el('div', { class: 't' }, x.title), el('div', { class: 's' }, x.author)), el('span', { class: 'muted' }, 'Pair'));
+      }) : [el('p', { class: 'muted', style: 'margin:10px 0 0' }, t ? 'No ebook-only book matches.' : 'Type to search the ebooks that have no audiobook yet.')]));
     };
     q.addEventListener('input', search);
     pairBox = el('div', { class: 'box' }, el('span', { class: 'caption' }, 'Pair with an ebook'), el('p', { class: 'muted', style: 'margin:0 0 10px;font-size:14px' }, 'The scanner could not find this audiobook’s ebook by title and author. Pick it here and the server will pair them and sync.'), el('div', { class: 'inline' }, q), results);
@@ -999,8 +1831,6 @@ async function bookPage(id) {
   if (!entry) {
     menuItems.push({ label: wanted ? '✓ Want to read' : 'Want to read', on: wanted, run: () => want(!wanted) });
     menuItems.push({ label: inLists.length ? `Collections · ${inLists.length}` : 'Collections', run: () => collectionsBox(w, lists, () => bookPage(id)) });
-    if (w.hasEbook) menuItems.push({ label: pos?.passage > 0 ? 'Continue reading' : 'Read now', href: `#/read/${id}` });
-    if (w.hasAudio) menuItems.push({ label: pos?.audio > 0 ? 'Continue listening' : 'Listen now', href: `#/listen/${id}/play` });
   } else {
     if (entry.state !== 'finished') menuItems.push({ label: 'Mark as finished', run: () => shelve('finished', Date.now()) });
     else menuItems.push({ label: 'Mark as unfinished', run: () => shelve('reading') });
@@ -1013,38 +1843,55 @@ async function bookPage(id) {
       ? el('a', { class: 'ghost on req-done', href: '#/wanted', title: 'View on the wanted list' }, missingKind === 'audiobook' ? '✓ Audiobook requested' : '✓ Ebook requested')
       : el('button', { type: 'button', class: 'outline', onclick: e => requestCompanion(e.currentTarget) }, svg(missingKind === 'audiobook' ? 'phones' : 'book'), missingKind === 'audiobook' ? 'Request audiobook' : 'Request ebook'))
     : null;
+  const backSec = sectionFor(w);
+  setTab(backSec);
   show(
-    el('div', { class: 'hero' }, coverOf(w),
+    el('div', { class: 'hero library-detail' }, libraryArt(w.cover && coverUrl(w.id)), coverOf(w),
       el('div', {},
+        libraryBack(`#/${backSec}`, SECTIONS[backSec].label),
+        el('div', { class: 'caption' }, entry ? (entry.state === 'finished' ? 'Finished' : '✓ On my shelf') : 'In the library'),
         el('h1', {}, w.title), w.subtitle ? el('div', { class: 'meta' }, w.subtitle) : null,
         el('div', { class: 'meta', style: 'font-size:16px' }, ...(w.authors?.length ? w.authors : [w.author]).flatMap((a, i) => [i ? ', ' : '', el('a', { href: secHref(sectionFor(w), 'author', a) }, a)])),
         ...meta,
         pos && (pos.passage > 0 || pos.audio > 0) ? el('div', { class: 'progress' }, el('div', { class: 'l' }, el('span', {}, [here ? chapterName(here) : null, pos.audio ? fmtClock(pos.audio) : null].filter(Boolean).join(' · ') || 'Where you are'), el('span', {}, `${pct}% through your story`)), el('div', { class: 'bar' }, el('i', { style: `width:${pct}%` }))) : null,
         el('div', { class: 'actions' },
-          !entry ? el('button', { type: 'button', class: 'primary', onclick: () => shelve('reading') }, 'Add to my shelf') : null,
-          entry && w.hasEbook ? el('a', { class: 'primary', href: `#/read/${id}` }, svg('book'), pos?.passage > 0 ? 'Continue reading' : 'Read') : null,
-          entry && w.hasAudio ? el('a', { class: w.hasEbook ? 'outline' : 'primary', href: `#/listen/${id}/play` }, svg('phones'), pos?.audio > 0 ? 'Continue listening' : 'Listen') : null,
+          w.hasEbook ? el('a', { class: 'primary', href: `#/read/${id}` }, svg('book'), pos?.passage > 0 ? 'Continue reading' : 'Read') : null,
+          w.hasAudio ? el('a', { class: w.hasEbook ? 'outline' : 'primary', href: `#/listen/${id}/play` }, svg('phones'), pos?.audio > 0 ? 'Continue listening' : 'Listen') : null,
+          !entry ? el('button', { type: 'button', class: 'outline', onclick: () => shelve('reading') }, 'Add to my shelf') : null,
           reqBtn,
           bookMoreMenu(w.title, menuItems)))),
-    w.description ? el('div', { class: 'desc' }, el('div', { class: 'caption' }, 'About'), el('p', { style: 'margin-top:8px' }, w.description.replace(/<[^>]+>/g, ''))) : null,
-    chapters.length > 1 ? el('div', { class: 'desc', style: 'max-width:640px;font-family:var(--sans);font-size:15px' }, el('div', { class: 'caption' }, `${chapters.length} chapters`),
-      el('div', { class: 'list' }, chapters.map((c, i) => el('div', { class: 'row' + (here && here.index === i ? ' on' : ''), role: 'button', tabindex: '0', onclick: () => { location.hash = `#/listen/${id}`; player.open(id, { play: true, at: c.start }); } }, el('span', { class: 'n' }, i + 1), el('div', { class: 'grow' }, chapterName(c)), el('span', { class: 's' }, fmtClock(c.start)))))) : null,
-    syncBox, pairBox);
+    bookSections([
+    ['About', w.description ? el('div', { class: 'desc' }, el('p', { style: 'margin-top:8px' }, w.description.replace(/<[^>]+>/g, ''))) : null],
+    ['Chapters', chapters.length > 1 ? el('div', { class: 'desc', style: 'max-width:640px;font-family:var(--sans);font-size:15px' }, el('div', { class: 'caption' }, `${chapters.length} chapters`),
+      el('div', { class: 'list' }, chapters.map((c, i) => {
+        const openChapter = () => { pendingListen = { id, play: true, at: c.start }; location.hash = `#/listen/${id}`; };
+        return el('div', { class: 'row' + (here && here.index === i ? ' on' : ''), role: 'button', tabindex: '0', onclick: openChapter, onkeydown: btnKey(openChapter) }, el('span', { class: 'n' }, i + 1), el('div', { class: 'grow' }, chapterName(c)), el('span', { class: 's' }, fmtClock(c.start)));
+      }))) : null],
+    ['Sync', syncBox], ['Pairing', pairBox]]));
 }
 
 // Listening: the cover, one big button, and the chapters beside it.
 async function listenView(id, play) {
+  const epoch = routeEpoch;
   setTab(null);
   const d = await detail(id, true); const w = d.work;
+  if (epoch !== routeEpoch) return;
   if (!d.tracks.length) return show(el('p', { class: 'err' }, 'This book has no audio.'));
   // Listen from the shelf or a book page lands here and starts playing; the address then drops the /play so a reload stays quiet.
-  if (play) { history.replaceState(null, '', `#/listen/${id}`); await player.open(id, { play: true }); }
+  const pending = pendingListen?.id === id ? pendingListen : null;
+  pendingListen = null;
+  if (pending) await player.open(id, { play: pending.play, at: pending.at });
+  else if (play) {
+    history.replaceState(null, '', `#/listen/${id}`);
+    navStack[navStack.length - 1] = location.hash;
+    await player.open(id, { play: true });
+  }
   else if (player.work?.id !== id) await player.open(id, { play: false });
+  if (epoch !== routeEpoch) return;
   const chapters = player.chapters();
   const h1 = el('h1', {}, w.title); const sub = el('p', { class: 'sub' }, '');
   const tA = el('span'), tB = el('span');
-  const fill = el('i'), knob = el('b');
-  const rail = el('div', { class: 'rail', onclick: e => { const r = rail.getBoundingClientRect(); const ch = player.chapterAt(player.globalMs()); if (!ch) return; player.seekTo(ch.start + (e.clientX - r.left) / r.width * (ch.end - ch.start)); } }, fill, knob);
+  const { rail, setFraction } = makeAudioRail(() => { const ch = player.chapterAt(player.globalMs()); return ch ? { start: ch.start, end: ch.end } : null; }, ms => player.seekTo(ms));
   const playBtn = el('button', { class: 'round play big', 'aria-label': 'Play or pause', onclick: () => player.toggle() });
   const sleepBtn = el('button', { class: 'ghost', onclick: () => { player.cycleSleep(); sleepBtn.textContent = player.sleepLabel(); } }, player.sleepLabel());
   const speedBtn = el('button', { class: 'ghost', onclick: () => { player.cycleSpeed(); speedBtn.textContent = fmtSpeed(player.speed); } }, fmtSpeed(player.speed));
@@ -1052,11 +1899,20 @@ async function listenView(id, play) {
   let shown = Math.min(chapters.length, 12);
   const list = el('div', { class: 'chapters' });
   const renderChapters = () => {
+    const hadFocus = list.contains(document.activeElement);
+    const focusedChapter = document.activeElement?.dataset?.chapter;
     const ch = player.chapterAt(player.globalMs());
     const from = ch && ch.index >= shown ? Math.max(0, ch.index - 4) : 0;
     list.replaceChildren(el('div', { class: 'head' }, el('h2', {}, 'Chapters'), el('span', { class: 'muted', style: 'font-size:13px' }, `${chapters.length} · ${fmtLong(player.total())}`)),
-      ...chapters.slice(from, from + shown).map(c => el('div', { class: 'ch' + (ch && ch.index === c.index ? ' on' : ''), role: 'button', tabindex: '0', onclick: () => player.seekTo(c.start) }, el('span', { class: 'n' }, c.index + 1), el('span', { class: 'grow' }, chapterName(c)), el('span', { class: 's' }, fmtClock(c.end - c.start)))),
+      ...chapters.slice(from, from + shown).map(c => {
+        const go = () => player.seekTo(c.start);
+        return el('div', { class: 'ch' + (ch && ch.index === c.index ? ' on' : ''), 'data-chapter': c.index, role: 'button', tabindex: '0', onclick: go, onkeydown: btnKey(go) }, el('span', { class: 'n' }, c.index + 1), el('span', { class: 'grow' }, chapterName(c)), el('span', { class: 's' }, fmtClock(c.end - c.start)));
+      }),
       shown < chapters.length ? el('button', { class: 'ghost more', onclick: () => { shown = chapters.length; renderChapters(); } }, `All ${chapters.length} chapters`) : document.createDocumentFragment());
+    if (hadFocus) {
+      const chapter = [...list.querySelectorAll('.ch')].find(n => n.dataset.chapter === focusedChapter);
+      (chapter || list.querySelector('.ch.on') || list.querySelector('.ch'))?.focus();
+    }
   };
   let lastIdx = -2;
   const update = ms => {
@@ -1067,12 +1923,12 @@ async function listenView(id, play) {
       const f = Math.min(1, Math.max(0, (ms - ch.start) / Math.max(1, ch.end - ch.start)));
       sub.textContent = `${chapterName(ch)} · ${w.author}${w.narrators?.length ? ' · read by ' + w.narrators.join(', ') : ''}`;
       tA.textContent = fmtClock(ms - ch.start); tB.textContent = `−${fmtClock(ch.end - ms)} in chapter · ${fmtClock(ms)} of ${fmtClock(player.total())} · ${fmtLong(Math.max(0, player.total() - ms) / (player.speed || 1))} left${player.speed && player.speed !== 1 ? ' at ' + fmtSpeed(player.speed) : ''}`;
-      fill.style.width = `${f * 100}%`; knob.style.left = `${f * 100}%`;
+      setFraction(f, `${fmtClock(ms - ch.start)} of ${fmtClock(ch.end - ch.start)}`);
       if (ch.index !== lastIdx) { lastIdx = ch.index; renderChapters(); }
     }
   };
   pageTeardown = player.onTime(update); update(player.globalMs());
-  show(el('a', { class: 'muted', href: `#/book/${id}` }, '‹ ' + w.title),
+  show(libraryBack(`#/book/${id}`, w.title),
     el('div', { class: 'listening' },
       el('div', { class: 'stage' }, coverOf(w),
         el('div', {}, h1, sub),
@@ -1104,8 +1960,10 @@ function download(name, text) {
   document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 async function highlightsView() {
+  const epoch = routeEpoch;
   setTab('journal');
   const books = await api('/api/me/marks');
+  if (epoch !== routeEpoch) return;
   const count = k => books.reduce((n, b) => n + b.marks.filter(m => m.kind === k).length, 0);
   const md = b => marksMarkdown(b.title, b.author, b.passages, b.marks);
   const nodes = await sectionHead('journal', 'highlights');
@@ -1176,10 +2034,14 @@ async function drawPoster(canvas, r, name) {
   x.fillStyle = teal; x.fillRect(0, H - 8, W, 8);
 }
 async function yearView(year) {
+  const epoch = routeEpoch, reqEpoch = authEpoch;
   setTab('journal');
   await sessions.flush(false);
+  if (epoch !== routeEpoch || reqEpoch !== authEpoch) return;
   const r = await api('/api/me/year' + (/^\d{4}$/.test(year || '') ? '/' + year : ''));
+  if (epoch !== routeEpoch || reqEpoch !== authEpoch) return;
   const name = store.user?.name || (await api('/api/me')).user.name;
+  if (epoch !== routeEpoch || reqEpoch !== authEpoch) return;
   const stat = (label, value, cls) => el('div', { class: 'stat' }, el('b', cls ? { class: cls } : {}, value), el('span', { class: 'muted' }, label));
   const canvas = el('canvas', { class: 'poster', 'aria-label': `Your ${r.year} in review, as an image` });
   const file = `Unison ${r.year} - ${name}.png`;
@@ -1204,16 +2066,20 @@ async function yearView(year) {
     r.finished.length ? [el('div', { class: 'section' }, el('h2', {}, `Finished in ${r.year}`), el('span', { class: 'muted' }, r.finished.length)),
       el('div', { class: 'list' }, r.finished.map(b => listRow(`#/book/${b.work}`, coverUrl(b.work), b.title, `${b.author}  ·  ${new Date(b.finishedAt).toLocaleDateString(undefined, { month: 'long', day: 'numeric' })}`)))] : [],
     r.books.length ? [el('div', { class: 'section' }, el('h2', {}, 'Most time with')),
-      el('div', { class: 'list' }, r.books.map(b => listRow(statHref(b.work), b.work.startsWith('comic:') ? null : coverUrl(b.work), b.title, [b.author, `${fmtHours(b.listenMs)} listening · ${fmtHours(b.readMs)} reading`].filter(Boolean).join('  ·  '))))] : [],
+      el('div', { class: 'list' }, r.books.map(b => listRow(statHref(b.work), b.work.startsWith('comic:') || b.work.startsWith('podcast:') ? null : coverUrl(b.work), b.title, [b.author, `${fmtHours(b.listenMs)} listening · ${fmtHours(b.readMs)} reading`].filter(Boolean).join('  ·  '))))] : [],
     el('div', { class: 'section' }, el('h2', {}, 'Every day, every year'), el('span', { class: 'muted' }, 'a square per day; darker is longer')),
     r.years.slice().sort((a, b) => b - a).map(y => el('div', { class: 'heatyear' }, el('a', { class: 'muted', href: `#/stats/year/${y}` }, String(y)), heatmap(y, byDate))));
   await drawPoster(canvas, r, name);
 }
 
 async function statsView() {
+  const epoch = routeEpoch, reqEpoch = authEpoch;
   setTab('journal');
   await sessions.flush(false);
-  const r = cache.stats = await api('/api/me/stats');
+  if (epoch !== routeEpoch || reqEpoch !== authEpoch) return;
+  const r = await api('/api/me/stats');
+  if (epoch !== routeEpoch || reqEpoch !== authEpoch) return;
+  cache.stats = r;
   const stat = (label, value) => el('div', { class: 'stat' }, el('b', {}, value), el('span', { class: 'muted' }, label));
   const tot = t => `${fmtHours(t.listenMs)} listening · ${fmtHours(t.readMs)} reading`;
   const days = r.days.slice(-28); const max = Math.max(1, ...days.map(d => d.listenMs + d.readMs));
@@ -1226,19 +2092,45 @@ async function statsView() {
 }
 
 // Account: who I am, my password, my signed-in devices, the site's look; the household for admins.
-async function accountView() {
+async function signOutHere() {
+  try {
+    if (player.work || player.podcast) await player.close(true);
+    else { sessions.end(); await sessions.flush(false); }
+    const tok = store.token;
+    if (tok) await api('/api/me/tokens/' + tok.slice(0, 8), { method: 'DELETE' });
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    if (player.work || player.podcast) await player.close(false).catch(() => {});
+    resetAuthState();
+    clearWatch(true);
+    route();
+  }
+}
+
+async function accountView(target, section) {
+  const epoch = routeEpoch, reqEpoch = authEpoch;
   setTab(null);
-  const me = await api('/api/me'); store.user = me.user;
+  const me = await api('/api/me');
+  if (reqEpoch !== authEpoch || epoch !== routeEpoch) return;
+  store.user = me.user;
   if (me.appearance) applyServerAppearance(me.appearance);
   appearanceSynced = true;
-  const isAdmin = me.user.role === 'admin';
+  drawWho();
   const p0 = el('input', { type: 'password', autocomplete: 'current-password' }), p1 = el('input', { type: 'password', autocomplete: 'new-password' }), p2 = el('input', { type: 'password', autocomplete: 'new-password' });
   const pwMsg = el('div', { class: 'muted', style: 'margin-top:10px;font-size:13px' });
   const pwForm = el('form', { onsubmit: async e => { e.preventDefault(); if (!p0.value) return pwMsg.textContent = 'Your current password is needed too.'; if (p1.value.length < 8) return pwMsg.textContent = 'Eight characters at least.'; if (p1.value !== p2.value) return pwMsg.textContent = 'The two new entries do not match.'; try { await api('/api/me/password', { method: 'POST', body: { current: p0.value, password: p1.value } }); p0.value = p1.value = p2.value = ''; pwMsg.textContent = 'Password changed. Your other devices were signed out.'; } catch (x) { pwMsg.textContent = x.message; } } },
     el('label', { class: 'field' }, 'Current password', p0), el('label', { class: 'field' }, 'New password', p1), el('label', { class: 'field' }, 'Again', p2), pwMsg, el('button', { class: 'primary', type: 'submit', style: 'margin-top:14px' }, 'Change password'));
   const mine = store.token.slice(0, 8);
   const devices = el('div', { class: 'list devices' }, me.devices.sort((a, b) => b.lastSeen - a.lastSeen).map(t => el('div', { class: 'row' }, el('div', { class: 'grow' }, el('div', { class: 't' }, t.device || 'A device', t.token.startsWith(mine) ? el('span', { class: 'good', style: 'font-size:12px;margin-left:8px' }, 'this browser') : null), el('div', { class: 's' }, `Last seen ${fmtWhen(t.lastSeen)} · signed in ${fmtDate(t.created)}`)),
-    el('button', { class: 'ghost danger', onclick: async e => { if (!confirm(`Sign out ${t.device || 'this device'}?`)) return; await api('/api/me/tokens/' + t.token.slice(0, 8), { method: 'DELETE' }); if (t.token.startsWith(mine)) { store.token = ''; store.user = null; player.close(); route(); } else { toast('Signed out'); accountView(); } } }, t.token.startsWith(mine) ? 'Sign out here' : 'Sign out'))));
+    el('button', { class: 'ghost danger', onclick: async e => { const action = e.currentTarget;
+      if (action.dataset.confirm !== 'yes') { action.dataset.confirm = 'yes'; action.textContent = 'Confirm sign-out'; return; }
+      if (t.token.startsWith(mine)) return signOutHere();
+      try {
+        await api('/api/me/tokens/' + t.token.slice(0, 8), { method: 'DELETE' });
+        toast('Signed out');
+        await accountView(target, section);
+      } catch (error) { toast(error.message); } } }, t.token.startsWith(mine) ? 'Sign out here' : 'Sign out'))));
   const seg = el('div', { class: 'seg' }, THEMES.map(t => el('button', { class: theme.get() === t ? 'on' : '', onclick: e => { theme.set(t, true); for (const b of seg.children) b.classList.toggle('on', b === e.currentTarget); } }, { system: 'System', light: 'Light', dark: 'Dark' }[t])));
   const styleGrid = el('div', { class: 'style-grid' }, UI_STYLES.map(s => el('button', {
     type: 'button',
@@ -1267,27 +2159,49 @@ async function accountView() {
     el('div', { class: 'panel wide' },
       el('h2', {}, 'Appearance'),
       el('p', { class: 'muted', style: 'margin:0;font-size:14px' }, 'Saved to your account and synced across all your devices. The ebook reader keeps its own reading papers; video playback always uses a pure black stage.'),
-      el('div', { class: 'caption', style: 'margin-top:4px' }, 'COLOR MODE'),
-      seg,
-      el('div', { class: 'caption', style: 'margin-top:8px' }, 'THEME & LAYOUT'),
-      styleGrid,
+      el('div', { class: 'appearance-group', 'data-setting-id': 'appearance-color' },
+        el('div', { class: 'caption', style: 'margin-top:4px' }, 'COLOR MODE'),
+        seg,
+      ),
+      el('div', { class: 'appearance-group', 'data-setting-id': 'appearance-style' },
+        el('div', { class: 'caption', style: 'margin-top:8px' }, 'THEME & LAYOUT'),
+        styleGrid,
+      ),
     ),
-    el('div', { class: 'panel' }, el('h2', {}, 'Password'), el('p', { class: 'muted', style: 'margin:0;font-size:14px' }, `Signed in as ${me.user.name} (${me.user.role}).`), pwForm),
-    el('div', { class: 'panel' }, el('h2', {}, 'Signed-in devices'), el('p', { class: 'muted', style: 'margin:0;font-size:14px' }, 'Each device keeps its own key. Signing one out only affects that device.'), devices),
+    activeHousehold?.ownAccount === false ? null : el('div', { class: 'panel', 'data-setting-id': 'account-password' }, el('h2', {}, 'Password'), el('p', { class: 'muted', style: 'margin:0;font-size:14px' }, `Signed in as ${me.user.name} (${me.user.role}).`), pwForm),
+    el('div', { class: 'panel', 'data-setting-id': 'account-devices' }, el('h2', {}, 'Signed-in devices'), el('p', { class: 'muted', style: 'margin:0;font-size:14px' }, 'Each device keeps its own key. Signing one out only affects that device.'), devices),
   ];
-  if (isAdmin) cols.push(el('div', { class: 'panel' }, el('h2', {}, 'Household'), el('p', { class: 'muted', style: 'margin:0;font-size:14px' }, 'People, roles, passwords, devices and the server live on the Admin page.'), el('a', { class: 'primary', href: '#/admin', style: 'align-self:flex-start' }, 'Open Admin')));
-  show(el('h1', {}, 'Account'), el('div', { class: 'cols' }, cols));
+  if (target) {
+    const cards = section === 'appearance' ? cols.slice(0,1) : cols.slice(1);
+    if (section === 'account' && activeHousehold?.activeId) {
+      const h = activeHousehold;
+      const current = h.profiles.find(u => u.id === h.activeId);
+      cards.unshift(el('section', { class: 'panel hh-identity', 'data-setting-id': h.profiles.length > 1 ? 'account-switch' : 'account-identity' },
+        el('div', { class: 'wp-avatar ' + current.avatar, 'aria-hidden': 'true' }, Array.from(current.name)[0].toUpperCase()),
+        el('div', {}, el('h2', {}, current.name), el('p', { class: 'muted' },
+          h.activeId === h.accountId ? me.user.name + ' · ' + me.user.role : 'Shared device · Only this session is shown')),
+        h.profiles.length > 1 ? el('a', { class: 'ghost', href: '#/watch/switch' }, 'Switch user') : null));
+    }
+    target.replaceChildren(el('div', { class: 'cols' }, cards));
+    return;
+  }
+  show(activeHousehold?.activeId ? el('a', { class: 'wp-back', href: '#/watch' }, '← Theater') : null, el('h1', {}, 'Account & devices'), el('div', { class: 'cols' }, cols));
 }
 
 /* Admin: the household's accounts with what each person has been doing, and the server. */
-async function adminView() {
+async function adminView(target) {
+  const epoch = routeEpoch;
   setTab(null);
   const me = store.user || (await api('/api/me')).user;
+  if (epoch !== routeEpoch) return;
   if (me.role !== 'admin') { location.hash = '#/shelf'; return; }
-  const [people, health, audit] = await Promise.all([api('/api/users/overview'), api('/api/health'), api('/api/users/audit').catch(() => [])]);
+  const [people, health, audit] = await Promise.all([
+    target ? [] : api('/api/users/overview'), api('/api/health'), target ? [] : api('/api/users/audit').catch(() => []),
+  ]);
+  if (epoch !== routeEpoch) return;
   const hours = ms => ms >= 3600000 ? (ms / 3600000).toFixed(ms >= 36000000 ? 0 : 1) + ' h' : ms > 0 ? Math.round(ms / 60000) + ' min' : '—';
   const act = (label, fn, cls = 'ghost') => el('button', { class: cls, onclick: fn }, label);
-  const refresh = () => adminView();
+  const refresh = () => adminView(target);
   const rowsEl = people.map(o => {
     const u = o.user; const self = u.id === me.id;
     const role = el('select', { disabled: self || u.id === 1 ? '' : null, onchange: async e => { try { await api(`/api/users/${u.id}/role`, { method: 'PUT', body: { role: e.target.value } }); toast(`${u.name} is now ${e.target.value}`); } catch (x) { toast(x.message); e.target.value = u.role; } } },
@@ -1300,9 +2214,9 @@ async function adminView() {
       el('td', {}, o.devices ? `${o.devices} ${o.devices === 1 ? 'device' : 'devices'}` : 'none', el('div', { class: 'muted', style: 'font-size:12px' }, o.lastActive ? `active ${fmtWhen(o.lastActive)}` : 'never signed in')),
       el('td', {}, el('div', { class: 'acts' },
         act('Set password', async () => { const p = await askBox(`New password for ${u.name}`, 'Eight characters or more.', 'Set password', '', true); if (!p) return; if (p.length < 8) return toast('Eight characters at least'); try { await api(`/api/users/${u.id}/password`, { method: 'POST', body: { password: p } }); toast(`Password set for ${u.name}`); } catch (x) { toast(x.message); } }),
-        o.devices ? act(self ? 'Sign out other devices' : 'Sign out everywhere', async () => { if (!confirm(`Sign ${u.name} out of ${o.devices} ${o.devices === 1 ? 'device' : 'devices'}? They sign in again with their password.`)) return; try { const r = await api(`/api/users/${u.id}/tokens`, { method: 'DELETE' }); toast(r.message); if (self) { store.token = ''; store.user = null; route(); return; } refresh(); } catch (x) { toast(x.message); } }) : null,
-        act('Reset progress', async () => { if (!confirm(`Reset ${u.name}? Their shelf, finished list, positions, bookmarks and statistics are wiped on the server; the account and its devices stay. This cannot be undone.`)) return; try { const r = await api(`/api/users/${u.id}/data`, { method: 'DELETE' }); toast(r.message); refresh(); } catch (x) { toast(x.message); } }, 'ghost danger'),
-        !self && u.id !== 1 ? act('Remove', async () => { if (!confirm(`Remove ${u.name}? Their shelf, positions, marks and statistics go with them. This cannot be undone.`)) return; try { await api(`/api/users/${u.id}`, { method: 'DELETE' }); toast(`${u.name} removed`); refresh(); } catch (x) { toast(x.message); } }, 'ghost danger') : null)));
+        o.devices ? act(self ? 'Sign out other devices' : 'Sign out everywhere', async () => { if (!await askBox(self ? 'Sign out other devices?' : `Sign ${u.name} out everywhere?`, `Sign ${u.name} out of ${o.devices} ${o.devices === 1 ? 'device' : 'devices'}? They sign in again with their password.`, 'Sign out')) return; try { const r = await api(`/api/users/${u.id}/tokens`, { method: 'DELETE' }); toast(r.message); if (self) { resetAuthState(); route(); return; } refresh(); } catch (x) { toast(x.message); } }) : null,
+        act('Reset progress', async () => { if (!await askBox(`Reset ${u.name}?`, 'Their shelf, finished list, positions, bookmarks and statistics are wiped on the server; the account and its devices stay. This cannot be undone.', 'Reset progress')) return; try { const r = await api(`/api/users/${u.id}/data`, { method: 'DELETE' }); toast(r.message); refresh(); } catch (x) { toast(x.message); } }, 'ghost danger'),
+        !self && u.id !== 1 ? act('Remove', async () => { if (!await askBox(`Remove ${u.name}?`, 'Their shelf, positions, marks and statistics go with them. This cannot be undone.', 'Remove')) return; try { await api(`/api/users/${u.id}`, { method: 'DELETE' }); toast(`${u.name} removed`); refresh(); } catch (x) { toast(x.message); } }, 'ghost danger') : null)));
   });
   const nName = el('input', { placeholder: 'Name', autocomplete: 'off', required: '' }), nPass = el('input', { type: 'password', placeholder: 'Password (eight characters or more)', autocomplete: 'new-password', minlength: 8, required: '' }), nRole = el('select', {}, el('option', { value: 'member' }, 'Member'), el('option', { value: 'admin' }, 'Admin'));
   const addForm = el('form', { class: 'inline', onsubmit: async e => { e.preventDefault(); try { await api('/api/users', { method: 'POST', body: { name: nName.value.trim(), password: nPass.value, role: nRole.value } }); toast(`${nName.value.trim()} added`); refresh(); } catch (x) { toast(x.message); } } }, nName, nPass, nRole, el('button', { class: 'primary', type: 'submit', style: 'padding:10px 16px' }, 'Add person'));
@@ -1317,21 +2231,26 @@ async function adminView() {
       // Each note says which library it is about; the button must accept that one (books' and comics' held-back passes can wait together).
       const partial = waiting.includes('partial') && n.includes('books the server knows were not found at the last check');
       const comicsPartial = waiting.includes('comics-partial') && n.includes('comics the server knows were not found at the last check');
-      const lib = partial ? 'partial' : comicsPartial ? 'comics-partial' : waiting.find(l => n.startsWith(`The ${l} folder is empty`));
+      const podcastsPartial = waiting.includes('podcasts-partial') && n.includes('podcast episodes the server knows were not found at the last check');
+      const lib = partial ? 'partial' : comicsPartial ? 'comics-partial' : podcastsPartial ? 'podcasts-partial' : waiting.find(l => n.startsWith(`The ${l} folder is empty`));
       return el('div', { class: 'inline', style: 'font-size:14px;color:var(--warn);align-items:center;gap:10px;flex-wrap:wrap' }, el('span', {}, n),
         lib ? el('button', { class: 'ghost', onclick: async ev => {
           const b = ev.currentTarget;
-          if (!b.dataset.sure) { b.dataset.sure = '1'; b.textContent = partial ? 'Yes, hide the books that were not found' : comicsPartial ? 'Yes, hide the comics that were not found' : `Yes, the ${lib} folder is empty on purpose`; return; }
+          if (!b.dataset.sure) { b.dataset.sure = '1'; b.textContent = partial ? 'Yes, hide the books that were not found' : comicsPartial ? 'Yes, hide the comics that were not found' : podcastsPartial ? 'Yes, hide the podcast episodes that were not found' : `Yes, the ${lib} folder is empty on purpose`; return; }
           try { await api('/api/scan/accept-empty?library=' + lib, { method: 'POST' }); toast('Scanning the library'); setTimeout(refresh, 2500); } catch (x) { toast(x.message); }
-        } }, partial ? 'They were removed on purpose' : comicsPartial ? 'The comics were removed on purpose' : lib === 'comics' ? 'The comics folder is empty on purpose' : 'It is empty on purpose') : null);
+        } }, partial ? 'They were removed on purpose' : comicsPartial ? 'The comics were removed on purpose' : podcastsPartial ? 'The podcasts were removed on purpose' : lib === 'comics' ? 'The comics folder is empty on purpose' : lib === 'podcasts' ? 'The podcasts folder is empty on purpose' : 'It is empty on purpose') : null);
     }),
     syncing.length ? el('div', { class: 'muted', style: 'font-size:13px' }, 'Syncing now: ' + syncing.map(sx => `${sx.title} (${sx.unitsDone}/${sx.units})`).join(', ')) : el('div', { class: 'muted', style: 'font-size:13px' }, 'Nothing syncing right now.'),
     el('div', { style: 'display:flex;gap:10px;flex-wrap:wrap' },
-      act('Rescan the library', async () => { try { await api('/api/scan', { method: 'POST' }); toast('Scanning the library; new books appear as the scan finds them'); } catch (x) { toast(x.message); } }, 'primary'),
-      el('a', { class: 'ghost', href: '#/admin/pairing' }, `Pairing (${health.missing} to look at)`),
-      act('Back up the database now', async () => { try { const b = await api('/api/users/backup', { method: 'POST' }); toast(`Backup written: ${b.name}`); refresh(); } catch (x) { toast(x.message); } }),
+      el('button', { class: 'primary', 'data-setting-id': 'server-rescan', onclick: async () => { try { await api('/api/scan', { method: 'POST' }); toast('Scanning the library; new books appear as the scan finds them'); } catch (x) { toast(x.message); } } }, 'Rescan the library'),
+      el('a', { class: 'ghost', 'data-setting-id': 'server-pairing', href: '#/admin/pairing' }, `Pairing (${health.missing} to look at)`),
+      el('button', { class: 'ghost', 'data-setting-id': 'server-backup', onclick: async () => { try { const b = await api('/api/users/backup', { method: 'POST' }); toast(`Backup written: ${b.name}`); refresh(); } catch (x) { toast(x.message); } } }, 'Back up the database now'),
       el('span', { class: 'muted', style: 'font-size:13px;align-self:center' }, 'A rescan reads the Calibre and audiobook folders again; nothing there is changed.')),
     backupLine);
+  if (target) {
+    target.replaceChildren(serverPanel);
+    return;
+  }
   show(el('h1', {}, 'Admin'),
     el('div', { class: 'cols' },
       el('div', { class: 'panel wide' }, el('h2', {}, 'People'), el('p', { class: 'muted', style: 'margin:0;font-size:14px' }, 'Everyone has their own shelf, positions, marks and statistics. Admins can manage people and the server.'),
@@ -1345,14 +2264,17 @@ async function adminView() {
 /* Admin → Pairing: every audiobook still waiting for an ebook, with the ebooks by the same author
    offered first; ebooks waiting for audio; and the audiobooks marked audio-only. */
 async function pairingView() {
+  const epoch = routeEpoch;
   setTab(null);
   const me = store.user || (await api('/api/me')).user;
+  if (epoch !== routeEpoch) return;
   if (me.role !== 'admin') { location.hash = '#/shelf'; return; }
   const o = await api('/api/pairing');
+  if (epoch !== routeEpoch) return;
   [...o.audioOnly, ...o.unpairedAudio, ...o.ebookOnly].forEach(norm);
   const ebookById = new Map(o.ebookOnly.map(w => [w.id, w]));
   const refresh = () => pairingView();
-  const pair = async (audio, ebook) => { if (!confirm(`Pair “${audio.title}” with the ebook “${ebook.title}”? The server rescans and starts syncing.`)) return; try { await api(`/api/works/${audio.id}/pair`, { method: 'PUT', body: { ebookWork: ebook.id } }); toast('Paired; the sync starts shortly'); cache.works = null; setTimeout(refresh, 1500); } catch (x) { toast(x.message); } };
+  const pair = async (audio, ebook) => { if (!await askBox('Pair books?', `Pair “${audio.title}” with the ebook “${ebook.title}”? The server rescans and starts syncing.`, 'Pair')) return; try { await api(`/api/works/${audio.id}/pair`, { method: 'PUT', body: { ebookWork: ebook.id } }); toast('Paired; the sync starts shortly'); cache.works = null; setTimeout(refresh, 1500); } catch (x) { toast(x.message); } };
   const audioOnly = async w => { try { await api(`/api/works/${w.id}/audio-only`, { method: 'PUT' }); toast(`${w.title} is audio-only`); cache.works = null; refresh(); } catch (x) { toast(x.message); } };
   const unAudioOnly = async w => { try { await api(`/api/works/${w.id}/audio-only`, { method: 'DELETE' }); toast(`${w.title} waits for an ebook again`); cache.works = null; refresh(); } catch (x) { toast(x.message); } };
   const rowFor = w => {
@@ -1368,7 +2290,9 @@ async function pairingView() {
         el('div', { style: 'margin-top:8px' }, sug.length ? el('div', { class: 'muted', style: 'font-size:12px' }, `${sug.length} ${sug.length === 1 ? 'ebook' : 'ebooks'} by this author without audio:`) : el('div', { class: 'muted', style: 'font-size:12px' }, 'No ebook by this author is waiting; search the ebooks:'), hits, el('div', { style: 'margin-top:8px' }, q))),
       el('div', { class: 'acts' }, el('button', { class: 'ghost', onclick: () => audioOnly(w) }, 'Audio only')));
   };
-  show(el('a', { class: 'muted', href: '#/admin' }, '‹ Admin'), el('h1', { style: 'margin-top:10px' }, 'Pairing'),
+  const backHref = cache.video?.backend === 'preview' ? '#/watch/settings/server' : '#/admin';
+  const backLabel = cache.video?.backend === 'preview' ? '‹ Server settings' : '‹ Admin';
+  show(el('a', { class: 'muted', href: backHref }, backLabel), el('h1', { style: 'margin-top:10px' }, 'Pairing'),
     el('p', { class: 'muted', style: 'margin:6px 0 0;font-size:14px' }, 'An audiobook and an ebook become one book when they are paired; the server then measures every sentence so the two stay in step. The scanner pairs by title and author, and by series and sequence; what it could not pair is here.'),
     el('div', { class: 'cols' },
       el('div', { class: 'panel wide' }, el('h2', {}, `Audiobooks waiting for an ebook`), el('span', { class: 'muted' }, `${o.unpairedAudio.length}`),
@@ -1380,35 +2304,46 @@ async function pairingView() {
 }
 
 async function openReader(id, at) {
-  if (!reader.module) reader.module = await import('/reader.js?v=19');
+  const epoch = routeEpoch, reqEpoch = authEpoch;
+  if (!reader.module) reader.module = await import('/reader.js?v=22');
+  if (epoch !== routeEpoch || reqEpoch !== authEpoch) return;
   const d = await detail(id, true);
+  if (epoch !== routeEpoch || reqEpoch !== authEpoch) return;
   await loadBookChapters(d);
+  if (epoch !== routeEpoch || reqEpoch !== authEpoch) return;
   // A link to a sentence (#/read/<book>/<sentence>, from the highlights page) opens there, then becomes the plain address so a reload does not jump back.
   const openAt = /^\d+$/.test(at || '') ? Number(at) : null;
   if (openAt !== null) history.replaceState(null, '', `#/read/${id}`);
-  await reader.module.open({ el, api, detail: d, token: store.token, openAt, marksMarkdown, download, player, chapterName, fmtClock, sessions, beacon, places, savePlace, onPassageForAudio: fn => { reader.passageForAudio = fn; }, close: () => { reader.passageForAudio = null; history.length > 1 ? history.back() : (location.hash = `#/book/${id}`); } });
+  await reader.module.open({ el, api, detail: d, token: store.token, getToken: () => store.token, isSuppressed: () => suppressFlush, openAt, marksMarkdown, download, player, chapterName, fmtClock, sessions, beacon, places, savePlace, askBox, onPassageForAudio: fn => { reader.passageForAudio = fn; }, close: () => { reader.passageForAudio = null; goBack(`#/book/${id}`); } });
 }
 
 // ---------------------------------------------------------------- Lists: Want to read, collections, the wanted list
 const plural = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
-async function collections(force) { if (force || !cache.lists) cache.lists = await api('/api/me/collections'); return cache.lists; }
-// A question in the page's own dialog. `input`: a text field with that value; resolves its text, true, or null when dismissed.
+async function collections(force) { if (!force && cache.lists) return cache.lists; const reqEpoch = authEpoch; const l = await api('/api/me/collections'); if (reqEpoch === authEpoch) cache.lists = l; return l; }
+const openAskClosers = new Set();
+function closeAskDialogs() { for (const close of [...openAskClosers]) close(); }
+// A question in the page's own dialog. `input`: a text field with that value; resolves its text, true, `cancelValue` on secondary button, or null when dismissed via Escape.
 // `secret`: the field is a password field (hidden as typed, never offered to a password manager as a sign-in).
-function askBox(title, text, okLabel, input, secret) {
+function askBox(title, text, okLabel, input, secret, cancelLabel = 'Cancel', maxLength = 60, cancelValue = null) {
   return new Promise(resolve => {
     const dlg = el('dialog', { class: 'ask' });
-    const field = input !== undefined ? (secret ? el('input', { type: 'password', autocomplete: 'new-password', 'aria-label': title }) : el('input', { type: 'text', value: input, maxlength: '60', 'aria-label': title })) : null;
-    const done = v => { dlg.close(); dlg.remove(); resolve(v); };
+    const field = input !== undefined ? (secret ? el('input', { type: 'password', autocomplete: 'new-password', 'aria-label': title }) : el('input', { type: 'text', value: input, maxlength: String(maxLength), 'aria-label': title })) : null;
+    let settled = false;
+    const cancel = () => done(null);
+    const done = v => { if (settled) return; settled = true; openAskClosers.delete(cancel); dlg.close(); dlg.remove(); resolve(v); };
+    openAskClosers.add(cancel);
     dlg.append(el('form', { onsubmit: e => { e.preventDefault(); done(field ? field.value : true); } }, el('h2', {}, title), text ? el('p', {}, text) : null, field ? el('label', { class: 'field', style: 'margin-top:0' }, field) : null,
-      el('div', { class: 'acts' }, el('button', { class: 'ghost', type: 'button', onclick: () => done(null) }, 'Cancel'), el('button', { class: 'primary', type: 'submit', style: 'padding:9px 18px' }, okLabel))));
+      el('div', { class: 'acts' }, el('button', { class: 'ghost', type: 'button', onclick: () => done(cancelValue) }, cancelLabel), el('button', { class: 'primary', type: 'submit', style: 'padding:9px 18px' }, okLabel))));
     dlg.addEventListener('cancel', e => { e.preventDefault(); done(null); });
     document.body.append(dlg); dlg.showModal(); if (field) field.select();
   });
 }
 const listHref = c => `#/lists/${c.kind === 'want' ? 'want' : c.id}`;
 async function listsView() {
+  const epoch = routeEpoch;
   setTab('journal');
   const [all, lists] = await Promise.all([works(), collections(true)]);
+  if (epoch !== routeEpoch) return;
   const byId = new Map(all.map(w => [w.id, w]));
   const name = el('input', { type: 'text', maxlength: '60', placeholder: 'A new collection', 'aria-label': 'Name of a new collection' });
   const form = el('form', { class: 'inline', style: 'margin-top:18px;max-width:520px', onsubmit: async e => { e.preventDefault(); if (!name.value.trim()) return name.focus(); try { const c = await api('/api/me/collections', { method: 'POST', body: { name: name.value } }); cache.lists = null; location.hash = `#/lists/${c.id}`; } catch (x) { toast(x.message); } } },
@@ -1421,8 +2356,10 @@ async function listsView() {
     })));
 }
 async function listPage(key) {
+  const epoch = routeEpoch;
   setTab('journal');
   const [all, lists, mine] = await Promise.all([works(), collections(true), shelf()]);
+  if (epoch !== routeEpoch) return;
   const c = lists.find(x => key === 'want' ? x.kind === 'want' : String(x.id) === key);
   const back = el('a', { class: 'muted', href: '#/lists' }, '‹ Your lists');
   if (!c) { show(back, el('p', { class: 'err' }, 'That collection is gone.')); return; }
@@ -1462,9 +2399,10 @@ const KINDS = { both: 'Ebook and audiobook', ebook: 'Ebook', audiobook: 'Audiobo
 const lookup = { words: '', found: [], errors: [] };
 // A cover the lookup offered comes through the server, which wants the sign-in in a header: fetched, then shown.
 const lookupCover = url => {
+  const epoch = routeEpoch;
   const img = el('img', { class: 'cover', alt: '' });
   if (url) fetch(`/api/lookup/image?url=${encodeURIComponent(url)}`, { headers: { Authorization: 'Bearer ' + store.token, 'X-Device': deviceId() } })
-    .then(r => r.ok ? r.blob() : null).then(b => { if (b) img.src = URL.createObjectURL(b); }).catch(() => {});
+    .then(r => r.ok ? r.blob() : null).then(b => { if (b && epoch === routeEpoch) img.src = trackBlobUrl(b); }).catch(() => {});
   return img;
 };
 const haveLine = f => f.work ? `On your server · ${f.hasEbook && f.hasAudio ? 'ebook and audiobook' : f.hasEbook ? 'ebook only' : 'audiobook only'}` : f.wanted ? 'Not on your server · already on the wanted list' : 'Not on your server';
@@ -1519,9 +2457,11 @@ async function announceArrivals() {
 
 // The wanted list: books the library does not have yet. Anyone asks; an admin settles; the scanner notices arrivals.
 async function wantedView(prefill) {
+  const epoch = routeEpoch;
   setTab('journal');
   const me = store.user || (await api('/api/me')).user; const isAdmin = me.role === 'admin';
   const [r, all] = await Promise.all([api('/api/requests'), works()]);
+  if (epoch !== routeEpoch) return;
   const byId = new Map(all.map(w => [w.id, w]));
   const title = el('input', { type: 'text', maxlength: '200', value: prefill || '', placeholder: 'Title', 'aria-label': 'Title' }), author = el('input', { type: 'text', maxlength: '120', placeholder: 'Author', 'aria-label': 'Author' });
   const kind = el('select', { 'aria-label': 'Which form' }, Object.entries(KINDS).map(([k, v]) => el('option', { value: k }, v)));
@@ -1571,10 +2511,13 @@ async function wantedView(prefill) {
 
 // The metadata overlay (admins): corrections kept in Unison's catalogue, over what Calibre and the audiobook folders say.
 async function metaView(id) {
+  const epoch = routeEpoch;
   setTab(null);
   const me = store.user || (await api('/api/me')).user;
+  if (epoch !== routeEpoch) return;
   if (me.role !== 'admin') { location.hash = `#/book/${id}`; return; }
   const v = await api(`/api/works/${id}/meta`); const w = norm(v.current), src = v.source;
+  if (epoch !== routeEpoch) return;
   const seriesText = l => l.map(s => s.name + (s.sequence !== null && s.sequence !== undefined ? ` #${+s.sequence}` : '')).join('\n');
   const parseSeries = t => lines(t).map(x => { const m = x.match(/^(.*?)\s*#\s*(\d+(?:\.\d+)?)$/); return m ? { name: m[1].trim(), sequence: +m[2] } : { name: x, sequence: null }; });
   const lines = t => t.split('\n').map(x => x.trim()).filter(Boolean);
@@ -1589,7 +2532,7 @@ async function metaView(id) {
     w.edited.includes(key) ? el('span', { class: 'was' }, `The library says: ${said[key] || 'nothing'}  `, el('button', { type: 'button', class: 'link', onclick: () => reset(key) }, 'Put that back')) : null);
   let cover = null;
   const coverBox = el('div', { class: 'coverBox' }, coverOf(w));
-  const image = async url => URL.createObjectURL(await (await api(`/api/works/${id}/meta/image?url=${encodeURIComponent(url)}`)).blob());
+  const image = async url => trackBlobUrl(await (await api(`/api/works/${id}/meta/image?url=${encodeURIComponent(url)}`)).blob());
   const save = async e => {
     e.preventDefault();
     const body = { title: F.title.value, subtitle: F.subtitle.value, authors: lines(F.authors.value), narrators: lines(F.narrators.value), series: parseSeries(F.series.value), publishedYear: F.publishedYear.value, publisher: F.publisher.value, language: F.language.value,
@@ -1631,12 +2574,35 @@ async function metaView(id) {
           el('form', { class: 'inline', onsubmit: look }, lt, la, el('button', { class: 'ghost', type: 'submit' }, 'Look up')), results))));
 }
 
-// ---------------------------------------------------------------- The name button: a link to Account, or for an admin a small menu
+// One identity control across Theater and the wider account area.
+let activeHousehold;
 function drawWho() {
-  const u = store.user; const name = u?.name || '…'; const admin = u?.role === 'admin';
-  for (const b of [$('#who'), $('#whoBtn')]) { $('span', b).textContent = name; $('i', b).textContent = name[0].toUpperCase(); }
-  $('#who').hidden = admin; $('#whoBtn').hidden = !admin;
-  if (!admin) closeWhoMenu();
+  const h = activeHousehold;
+  const profile = h?.profiles.find(p => p.id === h.activeId);
+  const name = profile?.name || store.user?.name || '…';
+  const button = $('#whoBtn'), menu = $('#whoMenu');
+  button.hidden = false;
+  $('span', button).textContent = name;
+  $('i', button).textContent = Array.from(name)[0].toUpperCase();
+  button.dataset.avatar = profile?.avatar || 'teal';
+  button.setAttribute('aria-label', name + ' · User and settings');
+  const links = [];
+  function item(href, label, group = '') {
+    links.push(el('a', { role: 'menuitem', href, class: group }, label));
+  }
+  if (profile) {
+    if (h.profiles.length > 1) item('#/watch/switch', 'Switch user');
+    else if (profile.locked) item('#/watch/switch', 'Lock device');
+    item('#/watch/settings', 'Settings');
+  } else if (h) {
+    item('#/watch/switch', 'Choose user');
+  } else {
+    item('#/account', 'Account & devices');
+    if (store.user?.role === 'admin') item('#/admin', 'Users & server');
+  }
+  const focus = menu.contains(document.activeElement) ? document.activeElement.getAttribute('href') : null;
+  menu.replaceChildren(...links);
+  if (focus) (links.find(a => a.getAttribute('href') === focus) || links[0]).focus();
 }
 function closeWhoMenu(focusButton) { const m = $('#whoMenu'); if (m.hidden) return; m.hidden = true; $('#whoBtn').setAttribute('aria-expanded', 'false'); if (focusButton) $('#whoBtn').focus(); }
 function openWhoMenu() { $('#whoMenu').hidden = false; $('#whoBtn').setAttribute('aria-expanded', 'true'); $('#whoMenu a').focus(); }
@@ -1654,68 +2620,255 @@ document.addEventListener('click', e => { if (!$('#whoBox').contains(e.target)) 
 // ---------------------------------------------------------------- Video (Stage 1C)
 let videoLoad = null, videoModule = null;
 const drawVideoSwitch = (inWatch = location.hash.startsWith('#/watch')) => {
-  const on = !!cache.video?.enabled;
+  const on = !!(cache.video?.enabled || cache.video?.acquisition);
   const sw = $('#modeSwitch'), lNav = $('#nav'), wNav = $('#watchNav');
+  const hashParts = location.hash.replace(/^#\/?/, '').split('/').map(safeDecode);
+  const wTab = inWatch ? (hashParts[1] || '') : '';
+  const isSettings = inWatch && ['settings', 'profile', 'manage', 'household', 'admin', 'switch'].includes(wTab);
+  const isPreview = cache.video?.backend === 'preview';
   if (sw) {
     sw.hidden = !on;
-    sw.querySelectorAll('[data-mode]').forEach(a => a.classList.toggle('on', a.dataset.mode === (inWatch ? 'watch' : 'library')));
+    sw.querySelectorAll('[data-mode]').forEach(a => {
+      const active = !isSettings && a.dataset.mode === (inWatch ? 'watch' : 'library');
+      a.classList.toggle('on', active);
+      if (active) a.setAttribute('aria-current', 'true'); else a.removeAttribute('aria-current');
+    });
   }
   if (lNav) lNav.hidden = on && inWatch;
-  if (wNav) wNav.hidden = !(on && inWatch);
+  if (wNav) wNav.hidden = !(on && inWatch && !isSettings && !isPreview);
+  $('#watchNav [data-wtab="discover"]').hidden = !cache.video?.acquisition;
+  const playback = cache.video?.enabled && (!cache.video.acquisition || cache.video.libraries?.length);
+  wNav.querySelectorAll('[data-wtab]:not([data-wtab="discover"])').forEach(a => { a.hidden = !playback; });
+  const preview = playback && isPreview;
+  wNav.querySelector('[data-wtab="collections"]').hidden = !playback || preview;
+  wNav.querySelectorAll('[data-wtab="list"]').forEach(a => { a.hidden = !preview; });
+  $('#searchForm').hidden = inWatch && on && (isSettings || isPreview || !playback || /^#\/watch\/(discover|requests)/.test(location.hash));
   const nowChip = $('#now');
-  if (nowChip && on && inWatch) nowChip.hidden = true;
+  if (nowChip) {
+    if (on && inWatch) nowChip.hidden = true;
+    else { nowChip.hidden = !(player.work || player.podcast); if (player.work || player.podcast) player.line(); }
+  }
   const searchEl = $('#search');
   if (searchEl) searchEl.placeholder = on && inWatch ? 'Search movies and TV shows' : 'Search titles, authors, series, narrators';
 };
 function videoStatus(force) {
   if (!force && cache.video) return Promise.resolve(cache.video);
-  if (!videoLoad) videoLoad = api('/api/video').then(r => { cache.video = r; drawVideoSwitch(); return r; }).catch(() => ({ enabled: false })).finally(() => { videoLoad = null; });
+  if (!videoLoad) {
+    const reqEpoch = authEpoch;
+    const p = api('/api/video').then(r => { if (reqEpoch === authEpoch) { cache.video = r; drawVideoSwitch(); } return r; }).catch(() => ({ enabled: false })).finally(() => { if (videoLoad === p) videoLoad = null; });
+    videoLoad = p;
+  }
   return videoLoad;
 }
+// Finish the current document before a different profile can make a request.
+let watchEpoch = 0, viewerId, switching = false;
+function clearWatch(skipSave = false) {
+  watchEpoch++;
+  closeAskDialogs();
+  videoModule?.closeIfOpen(skipSave);
+  pageTeardown?.();
+  pageTeardown = null;
+  if (cache.video) delete cache.video.discoverFilters;
+  document.body.classList.remove('theater-browse', 'theater-detail', 'settings-browse', 'library-browse', 'reading');
+  $('#search').value = '';
+  show();
+}
+function viewerChanged(selected = false) {
+  // The marker is consumed by this tab on its first route after a successful selection.
+  // The server still resolves the active profile and every permission from the session.
+  if (selected) sessionStorage.setItem('unison.justSelected', String(Date.now()));
+  suppressFlush = true;
+  sessions.end();
+  sessions.open = null;
+  authEpoch++;
+  switching = true;
+  cache.libraryChoices = null;
+  navStack.length = 0;
+  libraryNavigation.reset();
+  clearWatch(true);
+  store.user = null;
+  localStorage.setItem('unison.viewerChanged', String(Date.now()));
+  history.replaceState(null, '', '#/watch');
+  location.reload();
+}
+window.addEventListener('storage', event => {
+  if (event.key === 'unison.viewerChanged' || event.key === 'unison.token') {
+    suppressFlush = true;
+    authEpoch++;
+    sessions.open = null;
+    clearWatch(true);
+    comicModule?.closeIfOpen(true);
+    reader.module?.closeIfOpen(true);
+    player.close(false);
+    location.reload();
+  }
+});
+window.addEventListener('pageshow', event => {
+  if (event.persisted && viewerId !== undefined) { clearWatch(true); location.reload(); }
+});
+
 async function openWatch(parts) {
+  const epoch = ++watchEpoch;
   const st = await videoStatus();
-  if (!st?.enabled) { location.replace('#/shelf'); return; }
+  if (epoch !== watchEpoch || switching) return;
+  let household;
+  if (st.backend === 'preview') {
+    household = await api('/api/household').catch(error => {
+      if (error.status !== 404) throw error;
+    });
+    if (epoch !== watchEpoch) return;
+    if (household) {
+      if (viewerId !== undefined && viewerId !== household.activeId) return viewerChanged();
+      const fresh = viewerId === undefined;
+      const selectedAt = Number(sessionStorage.getItem('unison.justSelected'));
+      sessionStorage.removeItem('unison.justSelected');
+      viewerId = household.activeId;
+      activeHousehold = household;
+      drawWho();
+      if (household.activeId && (parts[1] === 'switch' || (fresh && Date.now() - selectedAt > 10000 && !household.remember &&
+          household.profiles.length > 1))) {
+        if (player.work || player.podcast) await player.close(true);
+        else { sessions.end(); await sessions.flush(false).catch(() => {}); }
+        if (epoch !== watchEpoch || switching) return;
+        clearWatch(false);
+        const locked = await api('/api/household/select', { method: 'POST', body: { id: 0 } });
+        if (locked.activeId !== 0) throw new Error('Could not lock this device.');
+        return viewerChanged();
+      }
+      if (!household.activeId) {
+        if (parts[1] !== 'switch') { location.replace('#/watch/switch'); return; }
+        $('#top').hidden = true;
+      }
+    }
+  }
+  if (!st.enabled && !st.acquisition) { location.replace('#/shelf'); return; }
+  if (st.acquisition && !st.libraries?.length && !['discover', 'requests', 'switch', 'profile', 'settings', 'household', 'manage', 'admin'].includes(parts[1])) { location.replace('#/watch/discover'); return; }
+  const wTab = parts[1] || '';
+  document.body.classList.toggle('theater-detail', st.backend === 'preview' && wTab === 'item');
+  document.body.classList.toggle('settings-browse', ['settings', 'profile', 'manage', 'household', 'admin'].includes(wTab));
   drawVideoSwitch(true);
-  if (!videoModule) videoModule = await import('/video.js?v=7');
+  if (!videoModule) videoModule = await import('/video.js?v=38');
+  if (epoch !== watchEpoch) return;
   const setWatchTab = key => {
     $('#watchNav')?.querySelectorAll('[data-wtab]').forEach(a => a.classList.toggle('on', a.dataset.wtab === key));
   };
+  const cleanups = new Set();
+  let left = false;
+  pageTeardown = () => {
+    left = true;
+    for (const fn of cleanups) fn();
+    cleanups.clear();
+  };
   await videoModule.renderWatch(parts, {
-    api, show, setWatchTab, sendKeepalive, token: () => store.token,
+    api, household, changed: viewerChanged, accountView, adminView, signOut: signOutHere, goBack, settingsOrigin,
+    watchParent: navStack.at(-2)?.startsWith('#/watch') ? navStack.at(-2) : null,
+    advanceEpisode(raw) {
+      if (left || epoch !== watchEpoch || !location.hash.startsWith('#/watch/play/')) return false;
+      const hash = '#/watch/play/' + raw;
+      history.replaceState(history.state, '', hash);
+      navStack[navStack.length - 1] = hash;
+      return true;
+    },
+    updateHousehold: state => { if (!left && epoch === watchEpoch) { activeHousehold = state; drawWho(); } },
+    show: (...content) => { if (!left && epoch === watchEpoch) show(...content); },
+    setWatchTab, letterPicker, sendKeepalive, token: () => store.token, isSuppressed: () => suppressFlush, closeConflict: closeAskDialogs, acquisition: !!st.acquisition, preview: st.backend === 'preview',
+    discoverFilters: st.discoverFilters ??= {},
+    onLeave: cleanup => {
+      if (left) cleanup();
+      else cleanups.add(cleanup);
+      return () => cleanups.delete(cleanup);
+    },
     askConflict: async (title, remoteAt, localAt, by) => {
       const where = by ? ` on ${by}` : '';
-      return await askBox({ title: `Two places in ${title}`, body: `Another device${where} is at ${remoteAt}. This browser is at ${localAt}.`, ok: 'Go there', cancel: 'Stay here' });
+      return await askBox(`Two places in ${title}`, `Another device${where} is at ${remoteAt}. This browser is at ${localAt}.`, 'Go there', undefined, false, 'Stay here', 60, false);
     },
   });
 }
 
 // ---------------------------------------------------------------- Routing
+const safeDecode = s => { try { return decodeURIComponent(s); } catch { return s; } };
+let mediaAuth = null;
 async function route() {
-  if (!store.token) { cache.comics = null; cache.video = null; appearanceSynced = false; drawComicsTab(); drawVideoSwitch(false); return signIn(); }
-  // Browsers signed in before the cookie existed get one now, so covers and audio keep loading.
-  if (!localStorage.getItem('unison.cookie')) { try { await api('/api/me/cookie', { method: 'POST' }); localStorage.setItem('unison.cookie', '1'); } catch {} }
+  const epoch = ++routeEpoch;
+  watchEpoch++;
+  if (switching) return;
+  if (!store.token) {
+    if (pageTeardown) { pageTeardown(); pageTeardown = null; }
+    reader.module?.closeIfOpen();
+    comicModule?.closeIfOpen();
+    videoModule?.closeIfOpen();
+    player.close(false);
+    revokeBlobUrls();
+    document.body.classList.remove('reading', 'theater-browse', 'theater-detail', 'settings-browse', 'library-browse');
+    clearUserCaches();
+    drawComicsTab(); drawVideoSwitch(false); return signIn();
+  }
+  // The browser can expire its HttpOnly cookie independently of localStorage.
+  // Refresh once per page load and session, before any media elements render.
+  const token = store.token;
+  if (mediaAuth?.token !== token) {
+    mediaAuth = { token, ready: api('/api/me/cookie', { method: 'POST', cache: 'no-store' }) };
+  }
+  const pending = mediaAuth;
+  try { await pending.ready; }
+  catch { if (mediaAuth === pending) mediaAuth = null; }
+  if (!store.token || store.token !== token || epoch !== routeEpoch) return;
   $('#top').hidden = false;
   drawWho();
   if (!store.user || !appearanceSynced) {
+    const reqEpoch = authEpoch;
     appearanceSynced = true;
     api('/api/me').then(m => {
+      if (reqEpoch !== authEpoch) return;
       store.user = m.user;
       drawWho();
-      if (m.appearance && applyServerAppearance(m.appearance)) route();
-    }).catch(() => { appearanceSynced = false; });
+      if (m.appearance) applyServerAppearance(m.appearance);
+    }).catch(() => { if (reqEpoch === authEpoch) appearanceSynced = false; });
   }
   closeWhoMenu(); closeCardMenu();
   comicsList().catch(x => console.warn('The comics list could not be loaded; the Comics tab stays as it was', x));
-  videoStatus().catch(() => {});
-  const parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
+  podcastsList().catch(() => {});
+  const rawHash = location.hash || '#/shelf';
+  libraryNavigation.begin(rawHash, authEpoch, navStack);
+  if (navStack.length >= 2 && navStack[navStack.length - 2] === rawHash) navStack.pop();
+  else if (navStack[navStack.length - 1] !== rawHash) {
+    if (['#/watch/play/', '#/podcast-listen/', '#/comic/'].some(prefix =>
+        navStack.at(-1)?.startsWith(prefix) && rawHash.startsWith(prefix))) {
+      navStack[navStack.length - 1] = rawHash;
+    } else navStack.push(rawHash);
+  }
+  const parts = location.hash.replace(/^#\/?/, '').split('/').map(safeDecode);
   const inWatch = parts[0] === 'watch';
+  const isSettingsRoute = inWatch && ['settings', 'profile', 'manage', 'household', 'admin', 'switch'].includes(parts[1] || '');
+  if (!isSettingsRoute) {
+    settingsOrigin = inWatch ? 'watch' : 'library';
+    try { sessionStorage.setItem('unison.settingsOrigin', settingsOrigin); } catch {}
+  }
+  if (!inWatch && parts[0] !== 'account') {
+    const wEpoch = watchEpoch;
+    const reqEpoch = authEpoch;
+    videoStatus().then(async st => {
+      if (st.backend !== 'preview' || activeHousehold || wEpoch !== watchEpoch || reqEpoch !== authEpoch) return;
+      const h = await api('/api/household');
+      if (wEpoch !== watchEpoch || reqEpoch !== authEpoch) return;
+      activeHousehold = h;
+      drawWho();
+    }).catch(() => {});
+  }
   drawVideoSwitch(inWatch);
+  document.body.classList.toggle('library-browse', !inWatch && !['read', 'comic'].includes(parts[0]));
   document.body.classList.toggle('reading', parts[0] === 'read' || parts[0] === 'comic' || (inWatch && parts[1] === 'play'));
   if (parts[0] !== 'read' && parts[0] !== 'comic' && !inWatch) announceArrivals();
   if (parts[0] !== 'comic' && comicModule) comicModule.closeIfOpen();
   if (!inWatch && videoModule) videoModule.closeIfOpen();
   if (parts[0] !== 'read' && reader.module) reader.module.closeIfOpen();
   if (pageTeardown) { pageTeardown(); pageTeardown = null; }
+  // Keep the same header and palette during async imports between browse tabs.
+  const tab = parts[1] || '';
+  document.body.classList.toggle('theater-browse', inWatch && cache.video?.backend === 'preview' &&
+    (['', 'list', 'movies', 'tv', 'search'].includes(tab) || (cache.video.acquisition && ['discover', 'requests'].includes(tab))));
+  document.body.classList.toggle('theater-detail', inWatch && cache.video?.backend === 'preview' && tab === 'item');
+  document.body.classList.toggle('settings-browse', isSettingsRoute && tab !== 'switch');
   try {
     switch (parts[0]) {
       case 'watch': return await openWatch(parts);
@@ -1735,14 +2888,31 @@ async function route() {
       case 'lists': return parts[1] ? await listPage(parts[1]) : await listsView();
       case 'wanted': return parts[1] === 'found' ? await foundPage(+parts[2]) : await wantedView(parts[1] === 'ask' ? parts[2] : '');
       case 'listen': return await listenView(parts[1], parts[2] === 'play');
+      case 'podcast-listen': return await podcastListenView(parts[1], parts[2] === 'play');
       case 'read': return await openReader(parts[1], parts[2]);
       case 'highlights': return await highlightsView();
       case 'stats': return parts[1] === 'year' ? await yearView(parts[2]) : await statsView();
-      case 'account': return await accountView();
-      case 'admin': return parts[1] === 'pairing' ? await pairingView() : await adminView();
+      case 'account':
+        if ((await videoStatus()).backend === 'preview') {
+          const h = await api('/api/household').catch(() => null);
+          if (h?.activeId) return location.replace('#/watch/settings/account');
+          activeHousehold = h;
+        }
+        return await accountView();
+      case 'admin':
+        if (parts[1] === 'pairing') return await pairingView();
+        if ((await videoStatus()).backend === 'preview') return location.replace('#/watch/settings/users');
+        return await adminView();
       default: return await shelfView();
     }
-  } catch (x) { show(el('p', { class: 'err' }, x.message)); }
+  } catch (x) {
+    if (epoch !== routeEpoch) return;
+    if (x?.status === 403 && /choose a user first/i.test(x.message || '')) {
+      location.replace('#/watch/switch');
+      return;
+    }
+    show(el('p', { class: 'err' }, x.message));
+  }
 }
 window.addEventListener('hashchange', route);
 $('#searchForm').onsubmit = e => { e.preventDefault(); const q = $('#search').value.trim(); const inWatch = location.hash.startsWith('#/watch'); location.hash = inWatch ? (q ? `#/watch/search/${encodeURIComponent(q)}` : '#/watch') : (q ? `#/search/${encodeURIComponent(q)}` : `#/${lastSection}`); };

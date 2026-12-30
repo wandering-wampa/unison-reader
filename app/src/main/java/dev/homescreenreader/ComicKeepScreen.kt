@@ -17,13 +17,14 @@ class ComicKeepScreen(private val a: MainActivity) {
     fun show() {
         a.arrive("comicKept"); a.leaveBook()
         val body = a.screen("")
-        a.pageHeader(body, "COMICS ON THIS PHONE") { a.open(if (a.openedFromComicsTab()) "comics" else "settings") }
+        val deviceWord = if (BuildConfig.TV_BUILD) "this TV" else "this phone"
+        a.pageHeader(body, "COMICS ON ${deviceWord.uppercase()}") { a.goBack { a.open(if (a.openedFromComicsTab()) "comics" else "settings") } }
         val content = ui.column(); body.addView(content)
         fun render() {
             content.removeAllViews()
             val list = ComicKeep.kept()
-            content.addView(ui.text("Comics on this phone", 30f, true)); ui.space(content, 8)
-            content.addView(ui.text(if (list.isEmpty()) "Nothing is kept on this phone." else "${list.size} ${if (list.size == 1) "issue" else "issues"} · ${ComicKeep.mb(list.sumOf { it.bytes })}", 15f).apply { setTextColor(ui.muted) })
+            content.addView(ui.text("Comics on $deviceWord", if (BuildConfig.TV_BUILD) 26f else 30f, true)); ui.space(content, 8)
+            content.addView(ui.text(if (list.isEmpty()) "Nothing is kept on $deviceWord." else "${list.size} ${if (list.size == 1) "issue" else "issues"} · ${ComicKeep.mb(list.sumOf { it.bytes })}", 15f).apply { setTextColor(ui.muted) })
             if (list.isEmpty()) return
             ui.space(content, 6)
             content.addView(ui.text("Kept issues read without a connection. Removing one leaves it on your server and keeps your place in it.", 13f).apply { setTextColor(ui.muted); setLineSpacing(dp(3).toFloat(), 1f) })
@@ -39,7 +40,9 @@ class ComicKeepScreen(private val a: MainActivity) {
                     val row = ui.row().apply {
                         minimumHeight = dp(52)
                         isClickable = true
-                        contentDescription = "Open $name ${m.text}, on this phone"
+                        isFocusable = true
+                        ui.remoteFocus(this)
+                        contentDescription = "Open $name ${m.text}, on $deviceWord"
                         setOnClickListener { a.open("comic:${m.issue}") }
                     }
                     val words = ui.column()
@@ -48,19 +51,19 @@ class ComicKeepScreen(private val a: MainActivity) {
                     row.addView(words, LinearLayout.LayoutParams(0, -2, 1f))
                     row.addView(ui.button("Remove", false) {
                         ComicKeep.remove(m.issue)
-                        a.note("${m.text} is off this phone")
-                    }.apply { textSize = 12f; minHeight = dp(40); contentDescription = "Remove ${name} ${m.text} from this phone, ${ComicKeep.mb(m.bytes)}" })
+                        a.note("${m.text} is off $deviceWord")
+                    }.apply { textSize = 12f; minHeight = dp(40); contentDescription = "Remove ${name} ${m.text} from $deviceWord, ${ComicKeep.mb(m.bytes)}" })
                     content.addView(row)
                 }
             }
             ui.space(content, 28)
             content.addView(ui.button("Remove all", false) {
                 UnisonDialogBuilder(a)
-                    .setTitle("Remove all comics from this phone?")
+                    .setTitle("Remove all comics from $deviceWord?")
                     .setMessage("${list.size} ${if (list.size == 1) "issue" else "issues"} (${ComicKeep.mb(list.sumOf { it.bytes })}) go. They stay on your server, and your places in them are kept.")
-                    .setPositiveButton("Remove all") { _, _ -> ComicKeep.removeAll(); a.note("Comics are off this phone") }
+                    .setPositiveButton("Remove all") { _, _ -> ComicKeep.removeAll(); a.note("Comics are off $deviceWord") }
                     .setNegativeButton("Cancel", null).show()
-            }.apply { contentDescription = "Remove all comics from this phone" }, LinearLayout.LayoutParams(-1, -2))
+            }.apply { contentDescription = "Remove all comics from $deviceWord" }, LinearLayout.LayoutParams(-1, -2))
             ui.space(content, 30)
         }
         render()

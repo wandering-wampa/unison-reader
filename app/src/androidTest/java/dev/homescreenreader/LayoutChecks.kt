@@ -75,7 +75,6 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
         @Volatile var comicShelf: List<ServerClient.ComicShelfEntry>? = null
         @Volatile var wanted = false
         @Volatile var wantRefresh: (() -> Unit)? = null
-        @Volatile var homeFit: ContinueFit? = null
         override fun homeCards(books: List<Book>): List<TestCard>? {
             val n = cardCount.takeIf { it > 0 } ?: return null
             val first = books.firstOrNull() ?: return emptyList()
@@ -87,7 +86,6 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
         override fun comicShelf() = comicShelf
         override fun wanted() = wanted
         override fun wantRefresh(refresh: () -> Unit) { wantRefresh = refresh }
-        override fun homeFit(fit: ContinueFit?) { homeFit = fit }
     }
     private val hook = AuditHook()
 
@@ -315,7 +313,7 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
     // ---- the walk ----
     private val screens: List<Screen> = listOf(
         Screen("home") { auditComics(false); go("library"); clickDescription("Home") },
-        // Home with one, two and three continue cards, at scroll zero (the books are two of those on this phone and the comic is made up). With three, the last card must end above the bottom bar (rule home-fit in `homeFit`).
+        // All Continue cards are displayed together, including long and short issue titles.
         Screen("home-cards-1") { homeCards(1) },
         Screen("home-cards-2") { homeCards(2) },
         Screen("home-cards-3") { homeCards(3) },
@@ -440,48 +438,33 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
         auditComics(false)
         hook.shortCards = short; hook.cardCount = n
         go("library"); clickDescription("Home")
-        waitFor("Home did not show $n continue cards", 10) { main { all(act.window.decorView).count { it is CoverSlot && it.contentDescription?.toString()?.startsWith("Open ") == true && it.isShown } == n } }
+        waitFor("Home did not offer $n features", 10) { main { all(act.window.decorView).filterIsInstance<ShelfFeature>().singleOrNull()?.cards?.size == n } }
         main { act.screenScroll?.scrollTo(0, 0) }
         Thread.sleep(600)
     }
 
-    /**
-     * Rule `home-fit`: on Home with three cards at scroll zero, either the gap under the third card is within 2 dp of the gap
-     * between the cards and nothing else shows between it and the bottom bar (the mini player when it shows), or the next block
-     * (the statistics line) is shown whole above the bar. Where the layout says three cards cannot fit whole (a short screen: the
-     * page scrolls) the rule is a NOTE.
-     */
-    private fun homeFit(setting: String, screen: String) {
-        val r = main {
-            val covers = all(act.window.decorView).filter { it is CoverSlot && it.contentDescription?.toString()?.startsWith("Open ") == true && it.isShown }.sortedBy { val xy = IntArray(2); it.getLocationOnScreen(xy); xy[1] }
-            if (covers.size != 3) return@main "three cards were expected, ${covers.size} showing"
-            val cards = covers.map { it.parent.parent as View }
-            fun top(v: View) = IntArray(2).also { v.getLocationOnScreen(it) }[1]
-            val bar = act.bottomBox() ?: return@main "no bottom bar"
-            val d = act.resources.displayMetrics.density
-            val bottom = top(cards[2]) + cards[2].height
-            val barTop = top(bar)
-            val between = (top(cards[1]) - (top(cards[0]) + cards[0].height) + top(cards[2]) - (top(cards[1]) + cards[1].height)) / 2f
-            val under = barTop - bottom
-            val fit = hook.homeFit
-            val next = fit?.next
-            val nextTop = next?.let { top(it) }; val nextBottom = next?.let { top(it) + it.height }
-            val line = "third card ends at %.1f dp, the bottom bar starts at %.1f dp, space under it %.1f dp, between the cards %.1f dp, next block %s to %s dp, spacing %s (natural overrun %.1f dp)".format(bottom / d, barTop / d, under / d, between / d, nextTop?.let { "%.1f".format(it / d) }, nextBottom?.let { "%.1f".format(it / d) }, if (fit == null) "none" else if (fit.engaged) "changed t=%.3f".format(fit.chosen) else if (fit.cannotFit) "cannot fit" else "natural", (fit?.naturalOverrunPx ?: 0) / d)
-            report("HOMEFIT $setting $screen: $line")
-            when {
-                fit == null -> "no fit was made for three cards"
-                fit.cannotFit && bottom > barTop -> { notes.add("$setting $screen: three cards cannot fit whole here, the page scrolls ($line)"); null }
-                bottom > barTop -> "the third card is cut by the bottom bar: $line"
-                fit.engaged -> when {
-                    Math.abs(under - between) > 2 * d + 1 -> "space under the third card differs from the space between the cards: $line"
-                    nextTop != null && nextTop < barTop - d -> "the next block shows at the bar: $line"
-                    else -> null
+    private fun homeFeature(setting: String, screen: String) {
+        val error = main {
+            val feature = all(act.window.decorView).filterIsInstance<ShelfFeature>().singleOrNull()
+                ?: return@main "Expected a single featured shelf"
+            if (feature.cards.size != 3) return@main "Expected three Continue cards"
+            if (feature.cards.map { it.width to it.height }.distinct().size != 1) return@main "Continue card sizes differ"
+            val barTop = all(act.window.decorView).firstOrNull { it.contentDescription == "Home" && it.isShown }?.let {
+                val xy = IntArray(2); (it.parent as View).getLocationOnScreen(xy); xy[1]
+            } ?: act.window.decorView.height
+            for ((i, card) in feature.cards.withIndex()) {
+                if (!card.isShown || card.height <= 0) return@main "Card $i is hidden"
+                val btn = all(card).firstOrNull { it is android.widget.Button && it.isShown && it.isClickable && it.height >= act.ui.dp(48) }
+                    ?: return@main "Card $i needs a visible, tappable resume action"
+                if (all(card).none { it is android.widget.ProgressBar && it.isShown }) return@main "Card $i needs progress"
+                val xy = IntArray(2); btn.getLocationOnScreen(xy)
+                if (xy[0] in 0 until act.window.decorView.width && xy[1] + btn.height > barTop + act.ui.dp(2)) {
+                    return@main "Card $i primary action is clipped by bottom bar (${xy[1] + btn.height} > $barTop)"
                 }
-                nextBottom != null && nextBottom > barTop + 1 -> "the next block is half shown at the bar (natural spacing): $line"
-                else -> null
             }
+            null
         }
-        if (r != null) fail(setting, screen, "home-fit", r)
+        if (error != null) fail(setting, screen, "home-feature", error)
     }
 
     /** The comic reader on a ready issue with at least 14 pages, opened at a page in the middle by its route (nothing is turned, so no place is saved), controls hidden or shown. In landscape it shows two pages and the counter reads "13-14 / 24". */
@@ -646,7 +629,7 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
                 shot(File(dir, "$label.png"))
                 val (found, excused) = auditNow(sc.dialog)
                 found.forEach { fail(st.name, sc.name, it.rule, it.what) }
-                if (sc.name.startsWith("home-cards-3")) homeFit(st.name, sc.name)
+                if (sc.name.startsWith("home-cards-3")) homeFeature(st.name, sc.name)
                 excused.forEach { (reason, n) -> excusedTotal[reason] = (excusedTotal[reason] ?: 0) + n }
                 done++; audited++
                 hideKeyboard()
@@ -720,7 +703,7 @@ class LayoutChecks(private val test: ReaderInstrumentation, private val args: Bu
             runCatching { if (wantSize != null) shell("wm size reset"); if (wantDensity != null) shell("wm density reset") }
             runCatching { shell("cmd uimode night $originalNight") }
             runCatching { restoreScale(originalScale) }
-            runCatching { TestHooks.current = null; hook.wanted = false; hook.wantRefresh = null; hook.cardCount = 0; hook.shortCards = false; hook.comicShelf = null; hook.homeFit = null }
+            runCatching { TestHooks.current = null; hook.wanted = false; hook.wantRefresh = null; hook.cardCount = 0; hook.shortCards = false; hook.comicShelf = null }
             runCatching { main { auditShelvedIssues.forEach { act.comicScreens.store.setShelved("issue", it, false) } } }
             runCatching { main { if (s.appTheme != originalTheme) s.appTheme = originalTheme; ReaderApplication.applyTheme(originalTheme) } }
             runCatching { Thread.sleep(1500) }

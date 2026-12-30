@@ -1,0 +1,13 @@
+<manifest xmlns:tools="http://schemas.android.com/tools" xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.screen.portrait" android:required="false" />
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+    <application android:label="@string/launcher_name" tools:replace="android:icon,android:roundIcon,android:label" android:icon="@drawable/unison_fire_icon" android:roundIcon="@drawable/unison_fire_icon" android:networkSecurityConfig="@xml/household_network" android:logo="@drawable/unison_wide_launcher" android:banner="@drawable/unison_wide_launcher">
+        <activity android:icon="@drawable/unison_fire_icon" android:name=".MainActivity" android:launchMode="singleTop" android:screenOrientation="landscape" android:exported="true" android:logo="@drawable/unison_wide_launcher" android:banner="@drawable/unison_wide_launcher">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

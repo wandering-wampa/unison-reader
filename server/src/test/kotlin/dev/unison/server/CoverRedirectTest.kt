@@ -59,4 +59,9 @@ class CoverRedirectTest {
     @Test fun `a redirect with no address is refused`() {
         assertFailsWith<IllegalArgumentException> { chain("https://archive.org/a.jpg" to MetaLookup.CoverResponse(302, null, ByteArray(0)), start = "https://archive.org/a.jpg") }
     }
+
+    @Test fun `non-443 ports are refused and uppercase scheme or host is normalized`() {
+        assertFailsWith<IllegalArgumentException> { chain(start = "https://archive.org:8443/a.jpg") }
+        assertContentEquals(image, chain("HTTPS://ARCHIVE.ORG:443/a.jpg" to ok, start = "HTTPS://ARCHIVE.ORG:443/a.jpg"))
+    }
 }

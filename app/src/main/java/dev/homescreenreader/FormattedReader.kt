@@ -339,13 +339,14 @@ class FormattedReader(
         evaluateJavascript("window.readerToc()") { result ->
             runCatching {
                 val labels = JSONArray(JSONTokener(result).nextValue().toString())
-                UnisonDialogBuilder(context)
-                    .setTitle("Contents")
-                    .setItems(Array(labels.length()) { labels.getString(it) }) { _, index ->
+                val builder = UnisonDialogBuilder(context).setTitle("Contents").setNegativeButton("Cancel", null)
+                if (labels.length() == 0) {
+                    builder.setMessage("This book has no table of contents.").show()
+                } else {
+                    builder.setItems(Array(labels.length()) { labels.getString(it) }) { _, index ->
                         evaluateJavascript("window.readerTocGo($index)", null)
-                    }
-                    .setNegativeButton("Cancel", null)
-                    .show()
+                    }.show()
+                }
             }
         }
     }

@@ -23,7 +23,42 @@ class PlaybackService : MediaLibraryService() {
     private lateinit var db: Library
     private lateinit var state: ReadingState
     private val handler = Handler(Looper.getMainLooper())
+    data class PodcastPlayback(
+        val episodeId: String,
+        val showId: String,
+        val showTitle: String,
+        val showAuthor: String,
+        val episodeTitle: String,
+        val season: String,
+        val audioUrl: String,
+        val coverPath: String,
+        val duration: Long,
+        val hasCover: Boolean,
+        val nextEpisodeId: String?,
+        val prevEpisodeId: String?,
+        val initialUpdated: Long = 0L,
+    )
+
+    data class PodcastConflict(
+        val episodeId: String,
+        val episodeTitle: String,
+        val localPosition: Long,
+        val remotePosition: Long,
+        val remoteFinished: Boolean,
+        val remoteUpdated: Long,
+        val remoteBy: String,
+    )
+
     private var book: Book? = null
+    @Volatile private var podcast: PodcastPlayback? = null
+    @Volatile private var podcastPosSnapshot = 0L
+    @Volatile private var podcastDurSnapshot = 0L
+    @Volatile private var podcastServerUpdated = 0L
+    @Volatile private var podcastBaselineKnown = false
+    @Volatile private var podcastConflict = false
+    @Volatile private var pendingPodcastConflict: PodcastConflict? = null
+    @Volatile private var serviceEpoch = 0L
+    private val podcastSaveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "podcast-save").apply { isDaemon = true } }
     /** The book that has played on this device since the service started; one paused after that is started from where it stopped. */
     @Volatile private var playedHere: String? = null
     @Volatile private var lastPlayedAt = 0L
@@ -127,7 +162,9 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun buzz() = runCatching {
-        getSystemService(VibratorManager::class.java).defaultVibrator.vibrate(VibrationEffect.createOneShot(90, VibrationEffect.DEFAULT_AMPLITUDE))
+        val vibrator = if (android.os.Build.VERSION.SDK_INT >= 31) getSystemService(VibratorManager::class.java)?.defaultVibrator
+            else getSystemService(android.os.Vibrator::class.java)
+        vibrator?.vibrate(VibrationEffect.createOneShot(90, VibrationEffect.DEFAULT_AMPLITUDE))
     }
 
     private fun listenForShake(on: Boolean) {
@@ -170,6 +207,14 @@ class PlaybackService : MediaLibraryService() {
                         object : Player.Listener {
                             override fun onIsPlayingChanged(isPlaying: Boolean) {
                                 isPlayingSnapshot = isPlaying
+                                val pod = podcast
+                                if (pod != null) {
+                                    lastPlayedAt = SystemClock.elapsedRealtime()
+                                    if (isPlaying) { if (listenStart == 0L) listenStart = System.currentTimeMillis() }
+                                    else { closeListening(); persistPodcastLocal(false); pushPodcastPlace(null) }
+                                    if (isPlaying && !sleepActive() && sleepEndedAt > 0) { sleepEndedAt = 0; listenForShake(false) }
+                                    return
+                                }
                                 if (isPlaying) playedHere = book?.id
                                 lastPlayedAt = SystemClock.elapsedRealtime()
                                 if (isPlaying) { if (listenStart == 0L) listenStart = System.currentTimeMillis(); book?.id?.let { state.listened(it, System.currentTimeMillis()); state.playedAt(it, System.currentTimeMillis()) } } else { closeListening(); persist(); sendPlace() }
@@ -179,14 +224,54 @@ class PlaybackService : MediaLibraryService() {
                                 UnisonWidget.refresh(this@PlaybackService)
                             }
 
+                            override fun onPlaybackStateChanged(playbackState: Int) {
+                                val pod = podcast ?: return
+                                if (playbackState == Player.STATE_ENDED) {
+                                    closeListening()
+                                    persistPodcastLocal(true)
+                                    pushPodcastPlace(true)
+                                    val nextId = pod.nextEpisodeId ?: return
+                                    val expectedId = pod.episodeId
+                                    val expectedEpoch = serviceEpoch
+                                    val client = Server.client(state) ?: return
+                                    kotlin.concurrent.thread {
+                                        if (!PodcastSyncRules.isEpochCurrent(expectedEpoch, serviceEpoch)) return@thread
+                                        val next = runCatching { client.podcastEpisode(nextId) }.getOrNull() ?: return@thread
+                                        if (!PodcastSyncRules.isEpochCurrent(expectedEpoch, serviceEpoch)) return@thread
+                                        val cover = PodcastStore.of(this@PlaybackService).coverFile(next.episode.showId)
+                                        if (next.hasCover && !cover.isFile) runCatching { client.download(client.podcastCoverPath(next.episode.showId), cover) }
+                                        val startPos = PodcastSyncRules.autoAdvanceStartPos(next.place.position, next.place.finished)
+                                        handler.post {
+                                            if (PodcastSyncRules.isEpochCurrent(expectedEpoch, serviceEpoch) && podcast?.episodeId == expectedId) {
+                                                loadPodcast(
+                                                    PodcastPlayback(
+                                                        episodeId = next.episode.id, showId = next.episode.showId,
+                                                        showTitle = next.showTitle, showAuthor = next.showAuthor,
+                                                        episodeTitle = next.episode.title, season = next.episode.season,
+                                                        audioUrl = client.podcastAudioUrl(next.episode.id),
+                                                        coverPath = if (cover.isFile) cover.path else "",
+                                                        duration = next.episode.duration, hasCover = next.hasCover,
+                                                        nextEpisodeId = next.next, prevEpisodeId = next.previous,
+                                                        initialUpdated = next.place.updated,
+                                                    ),
+                                                    startPos = startPos,
+                                                    autoPlay = true,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             // Told to play and not sounding yet (the book is opening, the stream is filling): the play
                             // buttons show that. Held back by the system (a call, say), the player is ready, not this.
-                            override fun onEvents(player: Player, events: Player.Events) { val was = startingSnapshot; startingSnapshot = startingNow(); if (was != startingSnapshot) UnisonWidget.refresh(this@PlaybackService) }
+                            override fun onEvents(player: Player, events: Player.Events) { val was = startingSnapshot; startingSnapshot = startingNow(); if (was != startingSnapshot && podcast == null) UnisonWidget.refresh(this@PlaybackService) }
 
                             override fun onPlayerError(error: PlaybackException) {
                                 android.util.Log.e("ReaderAudio", "Playback failed", error)
                                 val network = error.errorCode in 2000..2999
-                                failure = if (network) "Couldn't reach the audiobook. Check your connection and try again." else "The audiobook couldn't be played (${error.errorCodeName})."
+                                val what = if (podcast != null) "podcast episode" else "audiobook"
+                                failure = if (network) "Couldn't reach the $what. Check your connection and try again." else "The $what couldn't be played (${error.errorCodeName})."
                             }
                         }
                     )
@@ -230,8 +315,8 @@ class PlaybackService : MediaLibraryService() {
                         }
                         override fun onCustomCommand(session: MediaSession, controller: MediaSession.ControllerInfo, customCommand: SessionCommand, args: Bundle): com.google.common.util.concurrent.ListenableFuture<SessionResult> {
                             when (customCommand.customAction) {
-                                "unison.skip_back" -> seek(position() - 15000)
-                                "unison.skip_forward" -> seek(position() + 30000)
+                                "unison.skip_back" -> if (podcast != null) seekPodcast(podcastPos() - 15000) else seek(position() - 15000)
+                                "unison.skip_forward" -> if (podcast != null) seekPodcast(podcastPos() + 30000) else seek(position() + 30000)
                                 else -> return com.google.common.util.concurrent.Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
                             }
                             return com.google.common.util.concurrent.Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
@@ -435,18 +520,27 @@ class PlaybackService : MediaLibraryService() {
         manager.createNotificationChannel(
             NotificationChannel("playback", getString(R.string.playback_channel), NotificationManager.IMPORTANCE_LOW)
         )
+        val isPodcastCmd = command.startsWith("podcast_")
         // Android needs a foreground notification at once; this one is already a media notification, so
         // the shade shows controls even before the player reports a state and Media3 replaces it.
         startForeground(
             10,
             androidx.core.app.NotificationCompat.Builder(this, "playback")
                 .setSmallIcon(R.drawable.ic_unison_notification)
-                .setContentTitle(db.load(intent.getStringExtra("book") ?: state.active)?.title ?: "UnisonReader")
-                .setContentText("Audiobook")
+                .setContentTitle(if (isPodcastCmd) (intent.getStringExtra("podEpisodeTitle") ?: podcast?.episodeTitle ?: "Podcast") else (db.load(intent.getStringExtra("book") ?: state.active)?.title ?: "UnisonReader"))
+                .setContentText(if (isPodcastCmd) (intent.getStringExtra("podShowTitle") ?: podcast?.showTitle ?: "Podcast") else "Audiobook")
                 .setStyle(MediaStyleNotificationHelper.MediaStyle(session))
                 .setOnlyAlertOnce(true)
                 .build(),
         )
+        if (isPodcastCmd) {
+            handlePodcastCommand(command, intent)
+            return START_NOT_STICKY
+        }
+        if (podcast != null) {
+            if (command == "pause") { player.pause(); persistPodcastLocal(false); return START_NOT_STICKY }
+            closePodcast()
+        }
         val selected = db.load(intent.getStringExtra("book") ?: state.active)
         // A second press (or a pause) while the book waits for the server's answer takes the first press back.
         if (selected != null && waitingBook == selected.id && (command == "toggle" || command == "pause")) { cancelWait(); startingSnapshot = false; askedAt = 0; return START_NOT_STICKY }
@@ -547,9 +641,224 @@ class PlaybackService : MediaLibraryService() {
     // The wall-clock stretch the player has been playing; queued as one listening session when it stops.
     private var listenStart = 0L
     private fun closeListening() {
+        val pod = podcast
+        if (pod != null) {
+            if (listenStart > 0) state.queueSession("podcast:${pod.episodeId}", "listen", listenStart, System.currentTimeMillis())
+            listenStart = 0
+            return
+        }
         val b = book ?: run { listenStart = 0; return }
         if (listenStart > 0) { state.serverWork(b.id)?.let { state.queueSession(it, "listen", listenStart, System.currentTimeMillis()) } }
         listenStart = 0
+    }
+
+    private fun handlePodcastCommand(command: String, intent: Intent) {
+        when (command) {
+            "podcast_play" -> {
+                val epId = intent.getStringExtra("podEpisodeId")
+                val pos = intent.getLongExtra("position", -1L)
+                val autoPlay = intent.getBooleanExtra("autoPlay", true)
+                if (epId != null) {
+                    val pod = PodcastPlayback(
+                        episodeId = epId,
+                        showId = intent.getStringExtra("podShowId").orEmpty(),
+                        showTitle = intent.getStringExtra("podShowTitle").orEmpty(),
+                        showAuthor = intent.getStringExtra("podShowAuthor").orEmpty(),
+                        episodeTitle = intent.getStringExtra("podEpisodeTitle").orEmpty(),
+                        season = intent.getStringExtra("podSeason").orEmpty(),
+                        audioUrl = intent.getStringExtra("podAudioUrl").orEmpty(),
+                        coverPath = intent.getStringExtra("podCoverPath").orEmpty(),
+                        duration = intent.getLongExtra("podDuration", 0L),
+                        hasCover = intent.getBooleanExtra("podHasCover", false),
+                        nextEpisodeId = intent.getStringExtra("podNextId")?.takeIf { it.isNotBlank() },
+                        prevEpisodeId = intent.getStringExtra("podPrevId")?.takeIf { it.isNotBlank() },
+                        initialUpdated = intent.getLongExtra("podUpdated", 0L),
+                    )
+                    if (podcast?.episodeId != epId) {
+                        loadPodcast(pod, if (pos >= 0L) pos else 0L, autoPlay)
+                    } else {
+                        if (pos >= 0L) seekPodcast(pos)
+                        if (autoPlay) start()
+                    }
+                } else if (podcast != null) {
+                    if (pos >= 0L) seekPodcast(pos)
+                    if (autoPlay) start()
+                }
+            }
+            "podcast_toggle" -> if (podcast != null) {
+                if (player.isPlaying || startingNow()) player.pause()
+                else {
+                    val conflict = pendingPodcastConflict
+                    if (podcastConflict && conflict != null && conflict.episodeId == podcast?.episodeId) {
+                        podcastConflictAsker?.invoke(conflict)
+                    } else {
+                        start()
+                    }
+                }
+            }
+            "podcast_pause" -> player.pause()
+            "podcast_back" -> seekPodcast(podcastPos() - 15000)
+            "podcast_forward" -> seekPodcast(podcastPos() + 30000)
+            "podcast_seek" -> seekPodcast(intent.getLongExtra("position", 0L))
+            "podcast_speed" -> player.setPlaybackSpeed(state.podcastSpeed)
+            "podcast_sleep" -> intent.getLongExtra("sleepMs", 0).let { ms ->
+                val target = if (ms > 0) ms else intent.getLongExtra("minutes", 0).let { if (it > 0) it * 60000 else it }
+                if (target < 0) {
+                    // End of episode
+                    val left = (podcastDur() - podcastPos()).coerceAtLeast(1000L)
+                    setSleep((left / player.playbackParameters.speed.coerceAtLeast(0.1f)).toLong())
+                } else setSleep(target)
+            }
+        }
+        startingSnapshot = startingNow(); askedAt = 0
+    }
+
+    private fun loadPodcast(pod: PodcastPlayback, startPos: Long, autoPlay: Boolean) {
+        if (book != null) { closeListening(); persist(); book = null }
+        if (podcast != null) { closeListening(); persistPodcastLocal(false); pushPodcastPlace(null) }
+        podcast = pod
+        podcastServerUpdated = pod.initialUpdated
+        podcastBaselineKnown = true
+        podcastConflict = false
+        pendingPodcastConflict = null
+        val dur = pod.duration.coerceAtLeast(0L)
+        val clamped = if (dur > 1000L) startPos.coerceIn(0L, dur - 500L) else startPos.coerceAtLeast(0L)
+        podcastPosSnapshot = clamped
+        podcastDurSnapshot = dur
+        val meta = MediaMetadata.Builder()
+            .setTitle(pod.episodeTitle)
+            .setArtist(pod.showTitle)
+            .setAlbumTitle(pod.showTitle)
+            .setMediaType(MediaMetadata.MEDIA_TYPE_PODCAST_EPISODE)
+            .apply {
+                val f = pod.coverPath.takeIf { it.isNotBlank() }?.let { path -> java.io.File(path) }?.takeIf { it.isFile }
+                if (f != null) runCatching {
+                    val bmp = coverBitmap(f.path, 512)
+                    val bytes = if (bmp != null) java.io.ByteArrayOutputStream().also { bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, it) }.toByteArray() else if (f.length() <= 256_000L) f.readBytes() else null
+                    if (bytes != null) setArtworkData(bytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                }
+            }
+            .build()
+        val item = MediaItem.Builder().setUri(pod.audioUrl).setMediaId("podcast:${pod.episodeId}").setMediaMetadata(meta).build()
+        player.setMediaItems(listOf(item), 0, clamped)
+        player.prepare()
+        player.setPlaybackSpeed(state.podcastSpeed)
+        if (autoPlay) start()
+    }
+
+    private fun closePodcast() {
+        if (podcast == null) return
+        closeListening()
+        persistPodcastLocal(false)
+        pushPodcastPlace(null)
+        podcast = null
+        podcastPosSnapshot = 0L
+        podcastDurSnapshot = 0L
+        podcastServerUpdated = 0L
+        podcastBaselineKnown = false
+        podcastConflict = false
+        pendingPodcastConflict = null
+    }
+
+    private fun podcastPos(): Long {
+        if (podcast == null) return 0L
+        val cur = player.currentPosition.coerceAtLeast(0L)
+        podcastPosSnapshot = cur
+        return cur
+    }
+
+    private fun podcastDur(): Long {
+        val pod = podcast ?: return 0L
+        val pDur = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: pod.duration
+        podcastDurSnapshot = pDur.coerceAtLeast(0L)
+        return podcastDurSnapshot
+    }
+
+    private fun seekPodcast(position: Long) {
+        if (podcast == null) return
+        val dur = podcastDur()
+        val target = if (dur > 500L) position.coerceIn(0L, dur - 500L) else position.coerceAtLeast(0L)
+        player.seekTo(0, target)
+        podcastPosSnapshot = target
+    }
+
+    private fun persistPodcastLocal(finished: Boolean) {
+        val pod = podcast ?: return
+        val dur = podcastDur()
+        val pos = if (finished && dur > 0L) dur else podcastPos()
+        PodcastStore.of(this).noteLocalProgress(
+            showId = pod.showId, showTitle = pod.showTitle, showAuthor = pod.showAuthor,
+            episodeId = pod.episodeId, episodeTitle = pod.episodeTitle, season = pod.season,
+            position = pos, duration = dur, finished = finished, hasCover = pod.hasCover,
+        )
+    }
+
+    private fun pushPodcastPlace(finished: Boolean?, force: Boolean = false) {
+        val pod = podcast ?: return
+        if (!force && podcastConflict) return
+        val client = Server.client(state) ?: return
+        val dur = podcastDur()
+        val pos = if (finished == true && dur > 0L) dur else podcastPos()
+        val snap = PodcastSyncRules.snapshot(
+            episodeId = pod.episodeId,
+            position = pos,
+            finished = finished,
+            serverUpdated = podcastServerUpdated,
+            baselineKnown = podcastBaselineKnown,
+            epoch = serviceEpoch,
+            force = force,
+        )
+        lastSent = SystemClock.elapsedRealtime()
+        podcastSaveExecutor.execute {
+            if (!PodcastSyncRules.isEpochCurrent(snap.epoch, serviceEpoch)) return@execute
+            val saved = runCatching { client.savePodcastPosition(snap.episodeId, snap.position, snap.finished, snap.base) }.getOrNull()
+            if (!PodcastSyncRules.isEpochCurrent(snap.epoch, serviceEpoch)) return@execute
+            if (saved != null) {
+                if (saved.saved) {
+                    if (podcast?.episodeId == snap.episodeId) {
+                        podcastServerUpdated = saved.place.updated
+                        podcastBaselineKnown = true
+                        podcastConflict = false
+                        if (pendingPodcastConflict?.episodeId == snap.episodeId) pendingPodcastConflict = null
+                    }
+                } else {
+                    // 409 Conflict: another device saved newer progress; never silently overwrite it.
+                    PodcastStore.of(this).noteLocalProgress(
+                        showId = pod.showId, showTitle = pod.showTitle, showAuthor = pod.showAuthor,
+                        episodeId = snap.episodeId, episodeTitle = pod.episodeTitle, season = pod.season,
+                        position = saved.place.position, duration = dur, finished = saved.place.finished, hasCover = pod.hasCover,
+                    )
+                    if (podcast?.episodeId == snap.episodeId) {
+                        val far = PodcastSyncRules.isFarConflict(snap.position, saved.place.position, saved.place.finished)
+                        if (far) {
+                            val conflict = PodcastConflict(
+                                episodeId = snap.episodeId,
+                                episodeTitle = pod.episodeTitle,
+                                localPosition = snap.position,
+                                remotePosition = saved.place.position,
+                                remoteFinished = saved.place.finished,
+                                remoteUpdated = saved.place.updated,
+                                remoteBy = saved.place.by,
+                            )
+                            podcastConflict = true
+                            pendingPodcastConflict = conflict
+                            handler.post {
+                                if (PodcastSyncRules.isEpochCurrent(snap.epoch, serviceEpoch) && podcast?.episodeId == snap.episodeId) {
+                                    player.pause()
+                                    podcastConflictAsker?.invoke(conflict)
+                                }
+                            }
+                        } else {
+                            podcastServerUpdated = saved.place.updated
+                            podcastBaselineKnown = true
+                            podcastConflict = false
+                            if (pendingPodcastConflict?.episodeId == snap.episodeId) pendingPodcastConflict = null
+                        }
+                    }
+                }
+            }
+            if (PodcastSyncRules.isEpochCurrent(snap.epoch, serviceEpoch)) Server.flushSessions(this)
+        }
     }
 
     fun position(): Long {
@@ -624,9 +933,17 @@ class PlaybackService : MediaLibraryService() {
                     if (left <= 0) endSleep() else player.volume = if (left < FADE_MS) (left.toFloat() / FADE_MS).coerceIn(.05f, 1f) else 1f
                 }
                 if (player.isPlaying) {
-                    persist(); if (SystemClock.elapsedRealtime() - lastSent > 20_000) sendPlace()
-                    // The widget's progress line moves with the save, a few times a minute.
-                    if (SystemClock.elapsedRealtime() - lastWidget > 15_000) { lastWidget = SystemClock.elapsedRealtime(); UnisonWidget.refresh(this@PlaybackService, progressOnly = true) }
+                    if (podcast != null) {
+                        podcastPos(); podcastDur()
+                        if (SystemClock.elapsedRealtime() - lastSent > 20_000) {
+                            persistPodcastLocal(false)
+                            pushPodcastPlace(null)
+                        }
+                    } else {
+                        persist(); if (SystemClock.elapsedRealtime() - lastSent > 20_000) sendPlace()
+                        // The widget's progress line moves with the save, a few times a minute.
+                        if (SystemClock.elapsedRealtime() - lastWidget > 15_000) { lastWidget = SystemClock.elapsedRealtime(); UnisonWidget.refresh(this@PlaybackService, progressOnly = true) }
+                    }
                 }
                 showSleep()
                 // Quarter-second steps while a timer runs, so a chapter end is met within a word or two.
@@ -635,8 +952,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
     override fun onDestroy() {
-        closeListening()
-        persist()
+        if (podcast != null) closePodcast() else { closeListening(); persist() }
         listenForShake(false)
         handler.removeCallbacksAndMessages(null)
         session.release()
@@ -656,6 +972,12 @@ class PlaybackService : MediaLibraryService() {
 
         fun playingBook() = instance?.book?.id
 
+        fun playingPodcast(): PodcastPlayback? = instance?.podcast
+        fun podcastPosition(): Long = instance?.podcastPosSnapshot ?: 0L
+        fun podcastDuration(): Long = instance?.podcastDurSnapshot ?: 0L
+        fun podcastStarting(episodeId: String): Boolean =
+            (askedAt > 0 && askedBook == "podcast:$episodeId" && SystemClock.elapsedRealtime() - askedAt < 5000) || (instance?.podcast?.episodeId == episodeId && startingSnapshot)
+
         @Volatile private var startingSnapshot = false
         @Volatile private var askedAt = 0L
         @Volatile private var askedBook: String? = null
@@ -667,6 +989,38 @@ class PlaybackService : MediaLibraryService() {
 
         /** Set by the screen while it is open (see [PlaceAsker]). */
         @Volatile var placeAsker: PlaceAsker? = null
+
+        /** Set by MainActivity to prompt the user when a podcast episode hits a far 409 conflict. */
+        @Volatile var podcastConflictAsker: ((PodcastConflict) -> Unit)? = null
+
+        fun pendingPodcastConflict(): PodcastConflict? = instance?.pendingPodcastConflict
+
+        /** Resolves a pending far 409 conflict on the active podcast episode and clears the save wedge. */
+        fun resolvePodcastConflict(episodeId: String, goRemote: Boolean, resume: Boolean = true) {
+            val s = instance ?: return
+            s.handler.post {
+                val pod = s.podcast ?: return@post
+                if (pod.episodeId != episodeId) return@post
+                val conflict = s.pendingPodcastConflict ?: return@post
+                s.pendingPodcastConflict = null
+                s.podcastConflict = false
+                s.podcastServerUpdated = conflict.remoteUpdated
+                s.podcastBaselineKnown = true
+                if (goRemote) {
+                    if (conflict.remoteFinished) {
+                        s.player.pause()
+                        val dur = s.podcastDur()
+                        if (dur > 0L) s.seekPodcast(dur)
+                    } else {
+                        s.seekPodcast(conflict.remotePosition)
+                        if (resume) s.start()
+                    }
+                } else {
+                    s.pushPodcastPlace(null, force = true)
+                    if (resume) s.start()
+                }
+            }
+        }
 
         /**
          * True from the press that asks this book to play until sound comes, the start is taken back, or it fails: the
@@ -695,9 +1049,17 @@ class PlaybackService : MediaLibraryService() {
          */
         fun forget() {
             val s = instance ?: return
+            s.serviceEpoch++
             s.listenStart = 0
             s.cancelWait()
             s.book = null
+            s.podcast = null
+            s.podcastPosSnapshot = 0L
+            s.podcastDurSnapshot = 0L
+            s.podcastServerUpdated = 0L
+            s.podcastBaselineKnown = false
+            s.podcastConflict = false
+            s.pendingPodcastConflict = null
             runCatching { s.player.stop(); s.player.clearMediaItems() }
             isPlayingSnapshot = false
             UnisonWidget.refresh(s)
@@ -728,6 +1090,48 @@ class PlaybackService : MediaLibraryService() {
 
         /** The player's current position in book milliseconds, or -1 when no book is loaded. */
         fun livePosition(): Long = instance?.let { if (it.book == null) -1L else it.position() } ?: -1L
+
+        fun sendPodcast(
+            context: Context,
+            command: String,
+            detail: ServerClient.PodcastEpisodeDetail? = null,
+            audioUrl: String = "",
+            coverPath: String = "",
+            position: Long = -1L,
+            autoPlay: Boolean = true,
+            minutes: Long = 0L,
+            sleepMs: Long = 0L,
+        ) {
+            if (command == "podcast_play" && detail != null && autoPlay) {
+                askedBook = "podcast:${detail.episode.id}"
+                askedAt = SystemClock.elapsedRealtime()
+            } else if (command == "podcast_pause") {
+                askedAt = 0
+            }
+            val i = Intent(context, PlaybackService::class.java)
+                .putExtra("command", command)
+                .putExtra("position", position)
+                .putExtra("autoPlay", autoPlay)
+                .putExtra("minutes", minutes)
+                .putExtra("sleepMs", sleepMs)
+            if (detail != null) {
+                val ep = detail.episode
+                i.putExtra("podEpisodeId", ep.id)
+                    .putExtra("podShowId", ep.showId)
+                    .putExtra("podShowTitle", detail.showTitle)
+                    .putExtra("podShowAuthor", detail.showAuthor)
+                    .putExtra("podEpisodeTitle", ep.title)
+                    .putExtra("podSeason", ep.season)
+                    .putExtra("podAudioUrl", audioUrl)
+                    .putExtra("podCoverPath", coverPath)
+                    .putExtra("podDuration", ep.duration)
+                    .putExtra("podHasCover", detail.hasCover)
+                    .putExtra("podNextId", detail.next.orEmpty())
+                    .putExtra("podPrevId", detail.previous.orEmpty())
+                    .putExtra("podUpdated", detail.place.updated)
+            }
+            context.startForegroundService(i)
+        }
 
         fun send(
             context: Context,

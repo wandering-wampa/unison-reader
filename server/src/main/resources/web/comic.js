@@ -3,7 +3,8 @@
    another device is asked about, never taken. The place is saved after a turn; the issue is read at its last page. */
 import { stops as sceneStops, step, arrive, nearest, fit, findStop, TURN } from '/comic-panels.js?v=1';
 let current = null;
-export function closeIfOpen() { if (current) { current.teardown(); current = null; } }
+let openSeq = 0;
+export function closeIfOpen(skipSave = false) { openSeq++; if (current) { current.teardown(skipSave); current = null; } }
 const panelCache = new Map(); // issue id -> the last complete answer about its panels, kept in memory for the next opening
 const PAN_MS = 220, PAN_WAIT = 300, PAN_EASE = 'cubic-bezier(.2, .8, .2, 1)', PAN_RETRY = [1000, 1000, 1000, 2000, 3000, 5000];
 
@@ -16,12 +17,20 @@ const ICONS = {
 
 export async function open(ctx) {
   const { el, api, id, sessions } = ctx;
+  const seq = ++openSeq;
+  const openedToken = ctx.token ? ctx.token() : '';
   const d = await api(`/api/comics/issues/${id}`);
+  if (seq !== openSeq || (ctx.isCurrent && !ctx.isCurrent())) return;
   closeIfOpen(); // after the fetch: going to the next issue keeps the old reader up until the new one's data is here, so the site header does not flash
+  openSeq = seq;
   const n = d.issue.pages;
   const lab = ctx.issueNo(d.issue), issueName = ctx.issueText(d.issue);
   const longName = `${d.seriesName}${lab ? ' ' + lab : ''}`;
-  const leave = () => { location.hash = `#/comics/series/${d.series}`; };
+  const leave = () => {
+    const series = `#/comics/series/${d.series}`;
+    if (ctx.goBack) ctx.goBack(series);
+    else location.hash = series;
+  };
   const root = el('div', { class: 'cr' });
   document.querySelector('#view').replaceChildren(root);
   document.body.classList.add('reading');
@@ -81,7 +90,15 @@ export async function open(ctx) {
     panG.hidden = !(S.pan && S.pan.enabled); panBtn.setAttribute('aria-pressed', String(S.mode));
     range.dir = S.dir;
   }
-  function toggleMenu(on = !S.menu) { S.menu = on; root.classList.toggle('menu', on); more.setAttribute('aria-expanded', String(on)); if (on) poke(); }
+  function toggleMenu(on = !S.menu) {
+    S.menu = on;
+    root.classList.toggle('menu', on);
+    more.setAttribute('aria-expanded', String(on));
+    if (on) {
+      poke();
+      (opts.querySelector('button[aria-pressed="true"]:not(:disabled)') || opts.querySelector('button'))?.focus();
+    }
+  }
   async function setDir(v) {
     if (v === S.dir) return;
     const old = S.dir; S.dir = v; syncOpts(); restop();
@@ -195,8 +212,10 @@ export async function open(ctx) {
   function showEnd() {
     S.end = true; touchSession(); queueSave(n - 1);
     const next = d.next;
-    const nextBtn = next ? el('a', { class: 'cr-btn primary', href: `#/comic/${next}` }, `Next: ${S.nextLabel || 'next issue'}`) : null;
-    endPanel.replaceChildren(el('h2', {}, issueName), nextBtn, el('a', { class: 'cr-btn', href: `#/comics/series/${d.series}` }, `Back to ${d.seriesName}`));
+    const nextBtn = next ? el('a', { class: 'cr-btn primary', href: `#/comic/${next}`, onclick: e => {
+      if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) { e.preventDefault(); location.replace(`#/comic/${next}`); }
+    } }, `Next: ${S.nextLabel || 'next issue'}`) : null;
+    endPanel.replaceChildren(el('h2', {}, issueName), ...(nextBtn ? [nextBtn] : []), el('a', { class: 'cr-btn', href: `#/comics/series/${d.series}` }, `Back to ${d.seriesName}`));
     endPanel.hidden = false; sr.textContent = 'End of the issue';
     (nextBtn || endPanel.querySelector('a')).focus();
   }
@@ -307,9 +326,10 @@ export async function open(ctx) {
   function queueSave(page) { S.want = page; clearTimeout(S.saveT); S.saveT = setTimeout(() => flush(), 1000); }
   async function flush(keepalive) {
     if (S.want === null) return;
+    if (ctx.isSuppressed?.() || (ctx.token && ctx.token() !== openedToken)) return;
     const page = S.want, path = `/api/comics/issues/${id}/position?base=${S.base}`;
     // As the page goes away: a request the browser finishes by itself. Kept wanted, so a failed one is tried again.
-    if (keepalive) { ctx.send(path, { method: 'PUT', body: JSON.stringify({ page }) }); return; }
+    if (keepalive) { ctx.send(path, { method: 'PUT', body: JSON.stringify({ page }) }, openedToken); return; }
     if (S.saving) { S.again = true; return; }
     S.saving = true;
     try { const r = await api(path, { method: 'PUT', body: { page } }); S.base = r.updated; S.placePage = page; if (S.want === page) S.want = null; }
@@ -397,6 +417,16 @@ export async function open(ctx) {
     // Tab from the stage shows the controls first, then goes to the back button (Shift+Tab: the scrubber); inside the controls or the end panel the browser's own order applies.
     if (e.key === 'Tab') { poke(); if (!bars.some(b => b.contains(document.activeElement)) && !endPanel.contains(document.activeElement)) { e.preventDefault(); (e.shiftKey ? range : backBtn).focus(); } return; }
     if (e.key === 'Escape') { e.preventDefault(); if (S.menu) { toggleMenu(false); more.focus(); } else if (S.pv) setMode(false); else leave(); return; }
+    const scope = S.menu ? opts : S.end && endPanel.contains(e.target) ? endPanel : null;
+    if (scope && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
+      e.preventDefault();
+      const choices = [...scope.querySelectorAll('button, a')].filter(n => !n.disabled && n.getClientRects().length);
+      const dir = e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 1;
+      const index = e.key === 'Home' ? 0 : e.key === 'End' ? choices.length - 1 :
+        (choices.indexOf(e.target) + dir + choices.length) % choices.length;
+      choices[index]?.focus();
+      return;
+    }
     if (e.target === range && NATIVE_RANGE.has(e.key)) return;
     const fwd = S.dir === 'rtl' ? 'ArrowLeft' : 'ArrowRight', back = S.dir === 'rtl' ? 'ArrowRight' : 'ArrowLeft';
     let act = null;
@@ -411,7 +441,10 @@ export async function open(ctx) {
     if (document.visibilityState === 'hidden') { flush(true); endSession(); }
     else { checkRemote().then(() => flush()); if (S.panDue) { S.panDue = false; askPanels(S.anchor); } }
   };
-  const onHide = () => flush(true);
+  const onHide = () => {
+    if (ctx.isSuppressed?.() || (ctx.token && ctx.token() !== openedToken)) return;
+    flush(true);
+  };
   const onOnline = () => flush();
   let rz = 0;
   const onResize = () => { clearTimeout(rz); rz = setTimeout(() => { syncOpts(); if (twoOn() !== S.lastTwo && S.painted >= 0) repaint(); else if (S.pv) drawView(false); }, 150); };
@@ -420,13 +453,13 @@ export async function open(ctx) {
   addEventListener('pagehide', onHide); addEventListener('online', onOnline); addEventListener('resize', onResize);
 
   current = {
-    teardown() {
+    teardown(skipSave = false) {
       S.dead = true;
       for (const t of ['hideT', 'saveT', 'loadT', 'idleT', 'panT', 'clickT', 'animT']) clearTimeout(S[t]);
       clearTimeout(rz); clearTimeout(say.t);
       document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVis);
       removeEventListener('pagehide', onHide); removeEventListener('online', onOnline); removeEventListener('resize', onResize);
-      if (S.want !== null) flush(true);
+      if (!skipSave && S.want !== null && !ctx.isSuppressed?.() && (!ctx.token || ctx.token() === openedToken)) flush(true);
       S.dlg?.done('later');
       endSession(); S.loads.clear();
       document.body.classList.remove('reading'); root.remove();
@@ -437,6 +470,7 @@ export async function open(ctx) {
   const asked = /^\d+$/.test(ctx.at || '') ? Number(ctx.at) - 1 : null;
   const p = d.position || {};
   const start = await snap(asked ?? (p.done ? 0 : p.page || 0));
+  if (S.dead || seq !== openSeq || (ctx.isCurrent && !ctx.isCurrent())) return;
   syncOpts(); poke(); touchSession();
   stage.focus({ preventScroll: true });
   S.first = askPanels(start);

@@ -14,8 +14,6 @@ interface TestHook {
     fun wanted(): Boolean = false
     /** Receives the function that draws a book page's Want to read label again. */
     fun wantRefresh(refresh: () -> Unit) {}
-    /** Receives the fit of Home's three cards (null with fewer cards). */
-    fun homeFit(fit: ContinueFit?) {}
 }
 
 /** One continue card given by a [TestHook]: a book with its kind, or a comic. */

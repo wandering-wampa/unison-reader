@@ -39,7 +39,27 @@ class FolderVideoBackend(
         val subtitles: List<Pair<String, File>> = emptyList(),
     )
 
-    private fun scan(): Triple<List<LocalItem>, Map<String, List<LocalItem>>, Map<String, File>> {
+    private data class ScanSnapshot(
+        val atMs: Long,
+        val movies: List<LocalItem>,
+        val tv: Map<String, List<LocalItem>>,
+        val files: Map<String, File>,
+    )
+
+    @Volatile private var cachedScan: ScanSnapshot? = null
+    private val scanLock = Any()
+
+    private fun scan(): ScanSnapshot {
+        val now = System.currentTimeMillis()
+        cachedScan?.takeIf { now - it.atMs < 2_000L }?.let { return it }
+        return synchronized(scanLock) {
+            val freshNow = System.currentTimeMillis()
+            cachedScan?.takeIf { freshNow - it.atMs < 2_000L }?.let { return it }
+            scanDisk(freshNow).also { cachedScan = it }
+        }
+    }
+
+    private fun scanDisk(atMs: Long): ScanSnapshot {
         val movies = ArrayList<LocalItem>()
         val tvByShow = LinkedHashMap<String, MutableList<LocalItem>>()
         val filesById = HashMap<String, File>()
@@ -93,62 +113,73 @@ class FolderVideoBackend(
                 eps.add(LocalItem(cid, "episode", eTitle, 0, f, showId = showId, showTitle = showTitle, seasonNum = sNum, episodeNum = eNum, posterFile = poster ?: showPoster, subtitles = subs))
             }
         }
-        return Triple(movies, tvByShow, filesById)
+        return ScanSnapshot(atMs, movies, tvByShow, filesById)
     }
 
     override fun health() = if (root.isDirectory) VideoBackendHealth(true, "Folder ready") else VideoBackendHealth(false, "Folder missing")
 
     override fun libraries(): List<VideoLibrary> {
-        val (movies, tv, _) = scan()
+        val snap = scan()
         val libs = ArrayList<VideoLibrary>()
-        if (movies.isNotEmpty() || File(root, "Movies").isDirectory) libs.add(VideoLibrary("movies", "Movies", "movie", movies.size))
-        if (tv.isNotEmpty() || File(root, "TV").isDirectory) libs.add(VideoLibrary("tv", "TV Shows", "show", tv.size))
+        if (snap.movies.isNotEmpty() || File(root, "Movies").isDirectory) libs.add(VideoLibrary("movies", "Movies", "movie", snap.movies.size))
+        if (snap.tv.isNotEmpty() || File(root, "TV").isDirectory) libs.add(VideoLibrary("tv", "TV Shows", "show", snap.tv.size))
         return libs
     }
 
+    private fun showSummaries(tv: Map<String, List<LocalItem>>): List<VideoSummary> =
+        tv.entries.map { (showId, eps) ->
+            val first = eps.firstOrNull()
+            VideoSummary(
+                id = showId,
+                backendId = showId,
+                kind = "show",
+                libraryId = "tv",
+                title = first?.showTitle ?: showId,
+                subtitle = "${eps.mapNotNull { it.seasonNum }.distinct().size} seasons",
+                poster = first?.posterFile?.let { "/api/video/art/${VideoHelpers.shortHash("art:${it.absolutePath}")}" },
+                seasonCount = eps.mapNotNull { it.seasonNum }.distinct().size,
+                episodeCount = eps.size,
+                addedAt = eps.maxOfOrNull { it.file.lastModified() } ?: 0L,
+            )
+        }
+
     override fun listItems(kind: String, query: VideoListQuery): VideoPage {
-        val (movies, tv, _) = scan()
-        val list = if (kind == "movie") {
-            movies.map { toSummary(it) }
-        } else {
-            tv.entries.map { (showId, eps) ->
-                val first = eps.firstOrNull()
-                VideoSummary(
-                    id = showId,
-                    backendId = showId,
-                    kind = "show",
-                    libraryId = "tv",
-                    title = first?.showTitle ?: showId,
-                    subtitle = "${eps.mapNotNull { it.seasonNum }.distinct().size} seasons",
-                    poster = first?.posterFile?.let { "/api/video/art/${VideoHelpers.shortHash("art:${it.absolutePath}")}" },
-                    seasonCount = eps.mapNotNull { it.seasonNum }.distinct().size,
-                    episodeCount = eps.size,
-                    addedAt = eps.maxOfOrNull { it.file.lastModified() } ?: 0L,
-                )
-            }
-        }.filter { query.query.isBlank() || it.title.contains(query.query, ignoreCase = true) }
+        val snap = scan()
+        val list = (if (kind == "movie") snap.movies.map { toSummary(it) } else showSummaries(snap.tv))
+            .filter { query.query.isBlank() || it.title.contains(query.query, ignoreCase = true) }
         val start = query.offset.coerceIn(0, list.size)
         val end = (start + query.limit.coerceIn(1, 200)).coerceAtMost(list.size)
         return VideoPage(list.subList(start, end), list.size, start, query.limit)
     }
 
     override fun recentlyAdded(limit: Int): List<VideoSummary> {
-        val (movies, shows, _) = scan()
-        return (movies + shows.values.flatten()).sortedByDescending { it.file.lastModified() }.take(limit).map(::toSummary)
+        val snap = scan()
+        return (snap.movies + snap.tv.values.flatten()).sortedByDescending { it.file.lastModified() }.take(limit).map(::toSummary)
     }
 
     override fun listCollections(libraryId: String?) = emptyList<VideoCollection>()
     override fun collectionItems(collectionId: String): VideoCollectionDetail? = null
 
-    override fun search(query: String, limit: Int): List<VideoSummary> =
-        (listItems("movie", VideoListQuery(query = query, limit = limit)).items +
-            listItems("show", VideoListQuery(query = query, limit = limit)).items).take(limit)
+    override fun search(query: String, limit: Int): List<VideoSummary> {
+        val snap = scan()
+        val max = limit.coerceIn(1, 200)
+        val matches = (snap.movies.map { toSummary(it) } + showSummaries(snap.tv))
+            .filter { query.isBlank() || it.title.contains(query, ignoreCase = true) }
+        return matches.take(max)
+    }
+
+    private fun seasonsFrom(tv: Map<String, List<LocalItem>>, showIdOrKey: String): List<VideoSeason> {
+        val eps = tv[showIdOrKey] ?: return emptyList()
+        return eps.groupBy { it.seasonNum ?: 1 }.entries.sortedBy { it.key }.map { (num, list) ->
+            VideoSeason("$showIdOrKey:s$num", showIdOrKey, num, "Season $num", list.size)
+        }
+    }
 
     override fun itemDetail(idOrBackendKey: String): VideoDetail? {
-        val (movies, tv, _) = scan()
-        tv[idOrBackendKey]?.let { eps ->
+        val snap = scan()
+        snap.tv[idOrBackendKey]?.let { eps ->
             val first = eps.firstOrNull() ?: return null
-            val seasonList = seasons(idOrBackendKey)
+            val seasonList = seasonsFrom(snap.tv, idOrBackendKey)
             return VideoDetail(
                 id = idOrBackendKey,
                 backendId = idOrBackendKey,
@@ -161,7 +192,7 @@ class FolderVideoBackend(
                 seasons = seasonList,
             )
         }
-        val item = (movies + tv.values.flatten()).firstOrNull { it.canonicalId == idOrBackendKey } ?: return null
+        val item = (snap.movies + snap.tv.values.flatten()).firstOrNull { it.canonicalId == idOrBackendKey } ?: return null
         val partId = VideoHelpers.shortHash("part:${item.file.absolutePath}")
         val subTracks = item.subtitles.map { (sid, sf) ->
             VideoStreamTrack(sid, "subtitle", sf.extension.lowercase(), sf.nameWithoutExtension, "eng", externalUrl = "/api/video/subtitles/$sid", canDirectRenderWeb = true)
@@ -199,16 +230,10 @@ class FolderVideoBackend(
         )
     }
 
-    override fun seasons(showIdOrKey: String): List<VideoSeason> {
-        val (_, tv, _) = scan()
-        val eps = tv[showIdOrKey] ?: return emptyList()
-        return eps.groupBy { it.seasonNum ?: 1 }.entries.sortedBy { it.key }.map { (num, list) ->
-            VideoSeason("$showIdOrKey:s$num", showIdOrKey, num, "Season $num", list.size)
-        }
-    }
+    override fun seasons(showIdOrKey: String): List<VideoSeason> = seasonsFrom(scan().tv, showIdOrKey)
 
     override fun episodes(showIdOrKey: String, seasonNum: Int): List<VideoEpisode> {
-        val (_, tv, _) = scan()
+        val tv = scan().tv
         return tv[showIdOrKey].orEmpty().filter { (it.seasonNum ?: 1) == seasonNum }.sortedBy { it.episodeNum ?: 0 }.map { ep ->
             VideoEpisode(ep.canonicalId, ep.canonicalId, showIdOrKey, ep.showTitle.orEmpty(), seasonNum, ep.episodeNum ?: 0, ep.title)
         }
@@ -249,8 +274,7 @@ class FolderVideoBackend(
     override fun closePlayback(sessionId: String, userId: Long) {}
 
     override fun openDirectStream(partId: String, rangeHeader: String?): ProxiedStream? {
-        val (_, _, files) = scan()
-        val f = files[partId] ?: return null
+        val f = scan().files[partId] ?: return null
         if (!f.isFile) return null
         val len = f.length()
         val mime = when (f.extension.lowercase()) {
@@ -263,7 +287,12 @@ class FolderVideoBackend(
             val (start, end) = range
             val count = end - start + 1
             val fis = FileInputStream(f)
-            fis.skip(start)
+            try {
+                fis.skipNBytes(start)
+            } catch (t: Throwable) {
+                runCatching { fis.close() }
+                throw t
+            }
             return ProxiedStream(206, mime, count, "bytes $start-$end/$len", "bytes", LimitedInputStream(fis, count))
         }
         return ProxiedStream(200, mime, len, null, "bytes", FileInputStream(f))
@@ -272,16 +301,14 @@ class FolderVideoBackend(
     override fun openHlsAsset(sessionId: String, userId: Long, subpath: String): ProxiedStream? = null
 
     override fun fetchSubtitle(streamId: String): VideoSubtitlePayload? {
-        val (_, _, files) = scan()
-        val f = files[streamId] ?: return null
+        val f = scan().files[streamId] ?: return null
         val text = f.readText(Charsets.UTF_8)
         return if (f.extension.equals("ass", true)) VideoSubtitlePayload("text/x-ssa; charset=utf-8", f.readBytes())
         else VideoSubtitlePayload("text/vtt; charset=utf-8", VideoHelpers.srtToVtt(text).toByteArray(Charsets.UTF_8))
     }
 
     override fun fetchArtwork(artRef: String, width: Int): VideoArtworkPayload? {
-        val (_, _, files) = scan()
-        val f = files[artRef] ?: return null
+        val f = scan().files[artRef] ?: return null
         val ct = if (f.extension.equals("png", true)) "image/png" else "image/jpeg"
         return VideoArtworkPayload(ct, f.readBytes(), "\"${f.lastModified()}-${f.length()}\"")
     }

@@ -39,12 +39,13 @@ const ICONS = {
   player: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 13a8 8 0 0 1 16 0"/><rect x="3" y="13" width="4" height="7" rx="1.5"/><rect x="17" y="13" width="4" height="7" rx="1.5"/></svg>',
 };
 
-export function closeIfOpen() { if (current) { current.teardown(); current = null; } }
+export function closeIfOpen(skipSave = false) { if (current) { current.teardown(skipSave); current = null; } }
 export function beacon() { current?.beacon?.(); }
 
 export async function open(ctx) {
   closeIfOpen();
   const { el, api, detail, player, onPassageForAudio, sessions, places } = ctx;
+  const openedToken = ctx.token || '';
   places?.known.set(detail.work.id, detail.position?.updated || 0);
   const work = detail.work;
   const fmt = ms => { const s = Math.round(ms / 1000); return `${Math.floor(s / 3600)}:${String(Math.floor(s % 3600 / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
@@ -85,9 +86,32 @@ export async function open(ctx) {
   const state = { passages: [], toc: [], anchors: [], byPassage: new Map(), maps: new WeakMap(), marks: [], passage: detail.position?.passage || 0, lastPushed: '', highlighted: -1, unsub: null, timer: null, destroyed: false, following: false, navigating: 0, busy: false, chapterLabel: '', visible: null, wasPlaying: false, lastFirst: -1, found: -1, query: '', folded: null };
   const narrating = () => player.work?.id === work.id;
   const audioNow = () => narrating() ? player.globalMs() : (detail.position?.audio || 0);
+  let keysAttached = false;
+  let selBar = null;
+  const hideSel = () => { selBar?.remove(); selBar = null; };
   current = {
-    teardown() { state.destroyed = true; document.removeEventListener('visibilitychange', checkElsewhere); window.removeEventListener('online', retryPush); state.unsub?.(); clearInterval(state.timer); push(false); if (sessions.open?.kind === 'read') sessions.end(); onPassageForAudio(null); document.body.classList.remove('reading'); try { view.close?.(); } catch {} },
-    beacon() { if (`${state.passage}:${audioNow()}` !== state.lastPushed) ctx.beacon(`/api/works/${work.id}/position`, { passage: state.passage, audio: audioNow() }, narrating() && player.isPlaying() ? undefined : places?.known.get(work.id)); },
+    teardown(skipSave = false) {
+      state.destroyed = true;
+      places?.cancelAsk?.(work.id);
+      if (keysAttached) { document.removeEventListener('keydown', keys); keysAttached = false; }
+      window.removeEventListener('resize', fitNav);
+      document.removeEventListener('visibilitychange', checkElsewhere);
+      window.removeEventListener('online', retryPush);
+      hideSel();
+      state.unsub?.();
+      clearInterval(state.timer);
+      const tokenMatches = !ctx.getToken || ctx.getToken() === openedToken;
+      if (!skipSave && !ctx.isSuppressed?.() && tokenMatches) push(false);
+      if (sessions.open?.kind === 'read') sessions.end();
+      onPassageForAudio(null);
+      document.body.classList.remove('reading');
+      try { view.close?.(); } catch {}
+    },
+    beacon() {
+      const tokenMatches = !ctx.getToken || ctx.getToken() === openedToken;
+      if (ctx.isSuppressed?.() || !tokenMatches) return;
+      if (`${state.passage}:${audioNow()}` !== state.lastPushed) ctx.beacon(`/api/works/${work.id}/position`, { passage: state.passage, audio: audioNow() }, narrating() && player.isPlaying() ? undefined : places?.known.get(work.id));
+    },
   };
   // Reading time counts while the page is open and the narrator is quiet.
   if (!(narrating() && player.isPlaying())) sessions.start(work.id, 'read');
@@ -123,8 +147,32 @@ export async function open(ctx) {
     for (const n of body.querySelectorAll('.rnav')) n.style.width = side + 'px';
   }
   window.addEventListener('resize', fitNav);
-  const closeMenu = () => root.querySelector('.rmenu')?.remove();
-  const menu = (kind, ...content) => { const old = root.querySelector('.rmenu'); if (old) { old.remove(); if (old.dataset.kind === kind) return null; } const m = el('div', { class: 'rmenu' }, ...content); m.dataset.kind = kind; root.append(m); return m; };
+  const openers = { toc: tocBtn, settings: settingsBtn, marks: marksBtn, search: searchBtn };
+  const closeMenu = (restore = true) => {
+    const panel = root.querySelector('.rmenu');
+    if (!panel) return;
+    const opener = openers[panel.dataset.kind];
+    panel.remove();
+    opener?.setAttribute('aria-expanded', 'false');
+    if (restore) opener?.focus({ preventScroll: true });
+  };
+  const menu = (kind, ...content) => {
+    const old = root.querySelector('.rmenu');
+    if (old) {
+      const toggle = old.dataset.kind === kind;
+      closeMenu(toggle);
+      if (toggle) return null;
+    }
+    const opener = openers[kind];
+    const panel = el('div', { class: 'rmenu', role: 'region', tabindex: -1,
+      'aria-label': opener?.getAttribute('aria-label') || 'Keyboard shortcuts' }, ...content);
+    panel.dataset.kind = kind;
+    root.append(panel);
+    opener?.setAttribute('aria-expanded', 'true');
+    const entry = panel.querySelector('.toc a.on') || panel.querySelector('input, button, a, [role="button"]') || panel;
+    entry.focus({ preventScroll: true });
+    return panel;
+  };
   settingsBtn.onclick = () => {
     const size = el('input', { type: 'range', min: SIZES.min, max: SIZES.max, value: prefs.size, oninput: e => { prefs.size = Number(e.target.value); applyStyle(); } });
     const themes = el('div', { class: 'themes' }, Object.entries(THEMES).map(([k, t]) => el('button', { title: t.label, 'aria-label': t.label, class: prefs.theme === k ? 'on' : '', style: `background:${t.bg}`, onclick: e => { prefs.theme = k; applyStyle(); for (const b of themes.children) b.classList.toggle('on', b === e.currentTarget); } })));
@@ -144,12 +192,18 @@ export async function open(ctx) {
 
   // ---- The book, its sentences, and my marks on it.
   const headers = { Authorization: 'Bearer ' + ctx.token };
-  const [epub, stored, anchors, marks] = await Promise.all([
-    fetch(`/api/works/${work.id}/ebook`, { headers }).then(r => r.blob()),
-    fetch(`/api/works/${work.id}/passages`, { headers }).then(r => r.ok ? r.json() : { passages: [], toc: [] }),
-    work.hasAudio ? fetch(`/api/works/${work.id}/alignment`, { headers }).then(r => r.ok ? r.json() : []) : Promise.resolve([]),
-    api(`/api/me/marks/${work.id}`).catch(() => []),
-  ]);
+  let epub, stored, anchors, marks;
+  try {
+    [epub, stored, anchors, marks] = await Promise.all([
+      fetch(`/api/works/${work.id}/ebook`, { headers }).then(r => r.blob()),
+      fetch(`/api/works/${work.id}/passages`, { headers }).then(r => r.ok ? r.json() : { passages: [], toc: [] }),
+      work.hasAudio ? fetch(`/api/works/${work.id}/alignment`, { headers }).then(r => r.ok ? r.json() : []) : Promise.resolve([]),
+      api(`/api/me/marks/${work.id}`).catch(() => []),
+    ]);
+  } catch (err) {
+    closeIfOpen();
+    throw err;
+  }
   if (state.destroyed) return;
   state.passages = stored.passages.map((p, id) => Object.assign(p, { id }));
   state.toc = stored.toc || [];
@@ -237,9 +291,11 @@ export async function open(ctx) {
   // one is offered (Go there / Stay here); a close one, or any while narrating here, is left as it is.
   // Resolves 'there', 'here', 'kept' or 'later' (dismissed).
   async function resolveElsewhere(remote) {
+    if (state.destroyed) return 'later';
     const here = { passage: state.passage, audio: audioNow() };
     if (!places.apart(here, remote) || (narrating() && player.isPlaying())) { places.known.set(work.id, remote.updated); return 'kept'; }
     const choice = await places.ask(detail, remote, here);
+    if (state.destroyed) return 'later';
     if (choice === 'there') {
       places.known.set(work.id, remote.updated);
       const p = remote.passage > 0 || !(remote.audio > 0) ? remote.passage : passageForAudio(remote.audio);
@@ -248,10 +304,10 @@ export async function open(ctx) {
       // A place without a listening time leaves the audio where it is.
       const at = remote.audio;
       if (at > 0) {
-        if (narrating()) { await player.seekTo(at, true); player.pushed = `${work.id}:${player.globalMs()}`; }
+        if (narrating()) { await player.seekTo(at, true); if (state.destroyed) return choice; player.pushed = `${work.id}:${player.globalMs()}`; }
         else detail.position = { ...(detail.position || {}), audio: at };
       }
-      if (state.passages[p]) { state.passage = p; await navigate(() => goTo(p)); }
+      if (state.passages[p]) { state.passage = p; await navigate(() => goTo(p)); if (state.destroyed) return choice; }
       state.lastPushed = `${state.passage}:${audioNow()}`;
     } else if (choice === 'here') { places.known.set(work.id, remote.updated); push(true); }
     return choice;
@@ -292,7 +348,7 @@ export async function open(ctx) {
     if (has) { await removeMark('bookmark', has.passage); ctxToast('Bookmark removed'); }
     else { await setMark({ passage: v.first, kind: 'bookmark', note: '', text: markText(v.first), created: Date.now() }); ctxToast('Page bookmarked'); }
   };
-  const noteFor = async m => { const n = prompt(m.note ? 'Edit the note:' : 'Add a note:', m.note || ''); if (n === null) return; await setMark(Object.assign({}, m, { note: n.trim() })); if (root.querySelector('.rmenu[data-kind=marks]')) { closeMenu(); marksBtn.click(); } };
+  const noteFor = async m => { const n = await ctx.askBox(m.note ? 'Edit note' : 'Add a note', '', 'Save', m.note || '', false, 'Cancel', 500); if (n === null) return; await setMark(Object.assign({}, m, { note: n.trim() })); if (root.querySelector('.rmenu[data-kind=marks]')) { closeMenu(); marksBtn.click(); } };
   marksBtn.onclick = () => {
     const sorted = [...state.marks].sort((a, b) => a.passage - b.passage);
     const narratedId = narrating() ? passageForAudio(player.globalMs()) : -1;
@@ -300,13 +356,16 @@ export async function open(ctx) {
       narratedId >= 0 ? el('button', { class: 'ghost', onclick: async () => { const has = state.marks.find(m => m.kind === 'highlight' && m.passage === narratedId); if (has) await removeMark('highlight', narratedId); else await setMark({ passage: narratedId, kind: 'highlight', note: '', text: markText(narratedId), created: Date.now() }); closeMenu(); marksBtn.click(); } }, state.marks.some(m => m.kind === 'highlight' && m.passage === narratedId) ? 'Remove highlight on the narrated sentence' : 'Highlight the narrated sentence') : null,
       sorted.length ? el('button', { class: 'ghost', onclick: () => ctx.download(`${work.title} - highlights.md`, ctx.marksMarkdown(work.title, work.author, state.passages.length, state.marks, chapterTitleOf)) }, 'Export as Markdown') : null,
       el('span', { class: 'muted', style: 'font-size:13px;align-self:center' }, 'Select text on the page to highlight it.'));
-    const rows = sorted.map(m => el('div', { class: 'mk' },
-      el('div', { class: 'grow', onclick: () => { closeMenu(); navigate(() => goTo(m.passage)); } },
-        el('div', { class: 'q' + (m.kind === 'highlight' ? ' hl' : '') }, m.kind === 'bookmark' ? el('span', { html: ICONS.bookmark, style: 'display:inline-flex;vertical-align:-3px;margin-right:6px' }) : null, m.text || markText(m.passage) || '…'),
-        el('div', { class: 's' }, [chapterTitleOf(m.passage), state.passages.length ? Math.round(m.passage * 100 / state.passages.length) + '%' : null, m.created ? fmtDate(m.created) : null].filter(Boolean).join(' · ')),
-        m.note ? el('div', { class: 'note' }, m.note) : null),
-      el('button', { class: 'x', title: m.note ? 'Edit note' : 'Add note', 'aria-label': m.note ? 'Edit note' : 'Add note', onclick: () => noteFor(m) }, '✎'),
-      el('button', { class: 'x', title: 'Remove', 'aria-label': 'Remove', onclick: async () => { await removeMark(m.kind, m.passage); closeMenu(); marksBtn.click(); } }, '✕')));
+    const rows = sorted.map(m => {
+      const go = () => { closeMenu(); navigate(() => goTo(m.passage)); };
+      return el('div', { class: 'mk' },
+        el('div', { class: 'grow', role: 'button', tabindex: '0', onclick: go, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } } },
+          el('div', { class: 'q' + (m.kind === 'highlight' ? ' hl' : '') }, m.kind === 'bookmark' ? el('span', { html: ICONS.bookmark, style: 'display:inline-flex;vertical-align:-3px;margin-right:6px' }) : null, m.text || markText(m.passage) || '…'),
+          el('div', { class: 's' }, [chapterTitleOf(m.passage), state.passages.length ? Math.round(m.passage * 100 / state.passages.length) + '%' : null, m.created ? fmtDate(m.created) : null].filter(Boolean).join(' · ')),
+          m.note ? el('div', { class: 'note' }, m.note) : null),
+        el('button', { class: 'x', title: m.note ? 'Edit note' : 'Add note', 'aria-label': m.note ? 'Edit note' : 'Add note', onclick: () => noteFor(m) }, '✎'),
+        el('button', { class: 'x', title: 'Remove', 'aria-label': 'Remove', onclick: async () => { await removeMark(m.kind, m.passage); closeMenu(); marksBtn.click(); } }, '✕'));
+    });
     menu('marks', el('div', { class: 'caption', style: 'margin-bottom:4px' }, `Bookmarks & highlights · ${sorted.length}`), actions, rows.length ? el('div', {}, rows) : el('p', { class: 'muted', style: 'margin:6px 0 0;font-size:14px' }, 'None yet. Bookmark a page with the ribbon, or select text and choose Highlight.'));
   };
   // ---- Search: every sentence with the words, in reading order; a result opens its page with the sentence marked.
@@ -345,7 +404,7 @@ export async function open(ctx) {
           closeMenu(); state.found = id; state.following = false;
           await navigate(() => goTo(id)); drawFound(); updateParity();
         };
-        return el('div', { class: 'mk' }, el('div', { class: 'grow', role: 'button', tabindex: '0', onclick: go, onkeydown: e => { if (e.key === 'Enter') { e.preventDefault(); go(); } } }, el('div', { class: 's', style: 'margin:0 0 2px' }, [chapterTitleOf(id), Math.round(words[id] * 100 / total) + '%'].filter(Boolean).join(' · ')), el('div', { class: 'q found' }, parts)));
+        return el('div', { class: 'mk' }, el('div', { class: 'grow', role: 'button', tabindex: '0', onclick: go, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } } }, el('div', { class: 's', style: 'margin:0 0 2px' }, [chapterTitleOf(id), Math.round(words[id] * 100 / total) + '%'].filter(Boolean).join(' · ')), el('div', { class: 'q found' }, parts)));
       });
       if (hits.length > shown) rows.push(el('button', { class: 'ghost', style: 'margin-top:6px', onclick: () => { shown += 100; render(); } }, 'Show more'));
       list.replaceChildren(...rows);
@@ -355,8 +414,6 @@ export async function open(ctx) {
   };
 
   // A toolbar over a text selection: highlight it, add a note, or narrate from it.
-  let selBar = null;
-  const hideSel = () => { selBar?.remove(); selBar = null; };
   function showSel(doc) {
     const sel = doc.getSelection(); if (!sel || sel.isCollapsed || !sel.toString().trim()) return hideSel();
     const range = sel.getRangeAt(0); const map = mapDocument(doc, view.renderer.getContents().find(c => c.doc === doc)?.index);
@@ -369,7 +426,7 @@ export async function open(ctx) {
     const top = Math.max(60, Math.round(frame.top + rect.top - rootRect.top - 8));
     selBar = el('div', { class: 'sel', style: `left:${left}px;top:${top}px` },
       el('button', { onclick: () => mark('') }, 'Highlight'),
-      el('button', { onclick: () => { const n = prompt('Note for this highlight:'); if (n !== null) mark(n.trim()); } }, 'Note'),
+      el('button', { onclick: async () => { const n = await ctx.askBox('Note for this highlight', '', 'Save', '', false, 'Cancel', 500); if (n !== null) mark(n.trim()); } }, 'Note'),
       work.hasAudio ? el('button', { onclick: async () => { const a = anchorFrom(hits[0]); if (!a) return; sel.removeAllRanges(); hideSel(); state.passage = hits[0]; state.following = true; await player.open(work.id, { play: true, at: a.start }); } }, 'Listen from here') : null);
     root.append(selBar);
   }
@@ -489,7 +546,8 @@ export async function open(ctx) {
     drawMarks(); updateParity(); updatePace();
   });
 
-  await view.open(new File([epub], 'book.epub', { type: 'application/epub+zip' }));
+  try { await view.open(new File([epub], 'book.epub', { type: 'application/epub+zip' })); }
+  catch (err) { closeIfOpen(); throw err; }
   if (state.destroyed) return;
   view.renderer.setAttribute('flow', prefs.flow);
   view.renderer.setAttribute('gap', '7%'); view.renderer.setAttribute('margin', '34px');
@@ -509,7 +567,28 @@ export async function open(ctx) {
     menu('keys', el('div', { class: 'caption' }, 'Keyboard'), el('div', { class: 'keys' }, rows.map(([k, what]) => el('div', {}, el('kbd', {}, k), el('span', {}, what)))));
   }
   function keys(e) {
-    if (e.key === 'Escape') { closeMenu(); hideSel(); return; }
+    if (document.querySelector('dialog[open]')) return;
+    if (e.key === 'Escape') { e.preventDefault(); closeMenu(); hideSel(); return; }
+    const panel = root.querySelector('.rmenu');
+    if (panel) {
+      const input = e.target.closest?.('input,textarea,select');
+      if (input && (input.type !== 'search' || e.key !== 'ArrowDown')) return;
+      if (['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'Tab'].includes(e.key)) {
+        e.preventDefault();
+        const options = [...panel.querySelectorAll('input,button,a,[role="button"]')].filter(n => !n.disabled && n.getClientRects().length);
+        const i = options.indexOf(e.target);
+        const step = e.shiftKey || ['ArrowLeft', 'ArrowUp'].includes(e.key) ? -1 : 1;
+        const to = e.key === 'Home' ? 0 : e.key === 'End' ? options.length - 1 : (i + step + options.length) % options.length;
+        options[to]?.focus();
+      }
+      return;
+    }
+    if (bar.contains(e.target) && ['ArrowLeft', 'ArrowRight'].includes(e.key)) {
+      e.preventDefault();
+      const buttons = [...bar.querySelectorAll('button')].filter(b => !b.disabled && !b.hidden);
+      buttons[buttons.indexOf(e.target) + (e.key === 'ArrowRight' ? 1 : -1)]?.focus();
+      return;
+    }
     // Typing in a field (search, a slider) is not a shortcut.
     if (e.target.closest?.('input,textarea')) return;
     if (e.key === '/' || ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F'))) { e.preventDefault(); if (!root.querySelector('.rmenu[data-kind=search]')) searchBtn.click(); return; }
@@ -519,5 +598,5 @@ export async function open(ctx) {
     if (e.key === '?') return shortcuts();
     if (e.key === 'ArrowRight' || e.key === 'PageDown') turn(1); else if (e.key === 'ArrowLeft' || e.key === 'PageUp') turn(-1); else if (e.key === ' ' && listen && !e.target.closest?.('input,button')) { e.preventDefault(); listen.click(); } else if (e.key === 'Escape') { closeMenu(); hideSel(); } else if ((e.key === 'b' || e.key === 'B') && !e.ctrlKey && !e.metaKey && !e.target.closest?.('input')) bmBtn.click(); }
   document.addEventListener('keydown', keys);
-  const oldTeardown = current.teardown; current.teardown = () => { document.removeEventListener('keydown', keys); window.removeEventListener('resize', fitNav); hideSel(); oldTeardown(); };
+  keysAttached = true;
 }

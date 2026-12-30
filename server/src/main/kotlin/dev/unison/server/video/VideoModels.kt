@@ -8,7 +8,7 @@ import java.security.MessageDigest
 import kotlinx.serialization.Serializable
 
 @Serializable data class VideoLibrary(val id: String, val title: String, val kind: String, val count: Int = 0)
-@Serializable data class VideoStatus(val enabled: Boolean, val backend: String = "", val libraries: List<VideoLibrary> = emptyList())
+@Serializable data class VideoStatus(val enabled: Boolean, val backend: String = "", val libraries: List<VideoLibrary> = emptyList(), val acquisition: Boolean = false)
 
 @Serializable
 data class VideoExternalIds(
@@ -94,6 +94,12 @@ data class VideoSummary(
     val positionMs: Long = 0,
     val percent: Int = 0,
     val addedAt: Long = 0,
+    val rating: String = "",
+    val resumeId: String? = null,
+    val resumeMs: Long = 0,
+    val resumeLabel: String = "",
+    val summary: String = "",
+    val genres: List<String> = emptyList(),
 )
 
 @Serializable data class VideoPage(val items: List<VideoSummary>, val total: Int, val offset: Int, val limit: Int)
@@ -206,6 +212,8 @@ data class VideoClientCaps(
     val nativeSubtitles: List<String> = emptyList(),
     val maxBitrateKbps: Int = 0, // 0 = unlimited / original
     val maxWidth: Int = 0,
+    val maxAudioChannels: Int = 2,
+    val hdr: String = "", // "hdr10" or "hlg" when the output supports it
 )
 
 @Serializable
@@ -220,7 +228,7 @@ data class VideoPlaybackRequest(
 
 @Serializable
 data class VideoPlaybackInfo(
-    val mode: String, // "direct" | "transcode"
+    val mode: String, // preview also distinguishes "remux" and "audio" on HLS
     val backend: String,
     val reason: String,
     val container: String,

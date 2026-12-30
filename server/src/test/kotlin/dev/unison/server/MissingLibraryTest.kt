@@ -44,7 +44,9 @@ class MissingLibraryTest {
         val ids = e.catalog.works().associate { it.title to it.id }
         assertEquals(setOf("Alpha Book", "Beta Book"), ids.keys)
         for (id in ids.values) {
-            e.catalog.unitDone(id, "u", listOf(Anchor(0, 0, 1000, 0.9), Anchor(1, 1000, 2000, 0.9)), 5)
+            e.catalog.planUnits(id, listOf(dev.homescreenreader.SyncPlan.SyncUnit(0, 0, "u", 0, 2000, true, true, 2000)), 1)
+            val key = e.catalog.units(id).first().key
+            e.catalog.unitDone(id, key, listOf(Anchor(0, 0, 1000, 0.9), Anchor(1, 1000, 2000, 0.9)), 5)
             e.catalog.setPosition(1, id, "device", Position(1, 1500))
         }
         return ids
@@ -77,7 +79,9 @@ class MissingLibraryTest {
         val audioId = Scanner.sha("seed")
         e.catalog.upsertWork(audioId, "Heard", "Hal", Scanner.titleKey("Heard"), Scanner.authorKey("Hal"))
         e.catalog.setAudio(audioId, File(e.audio, "Hal/Heard").path, 7, "", listOf(Track("a.mp3", "a", 1000)), emptyList(), null)
-        e.catalog.unitDone(audioId, "u", listOf(Anchor(0, 0, 1000, 0.9), Anchor(1, 1000, 2000, 0.9)), 5)
+        e.catalog.planUnits(audioId, listOf(dev.homescreenreader.SyncPlan.SyncUnit(0, 0, "u", 0, 2000, true, true, 2000)), 1)
+        val audioUnitKey = e.catalog.units(audioId).first().key
+        e.catalog.unitDone(audioId, audioUnitKey, listOf(Anchor(0, 0, 1000, 0.9), Anchor(1, 1000, 2000, 0.9)), 5)
         e.catalog.setPosition(1, audioId, "device", Position(1, 1500))
         assertEquals(0, e.scanner.scan())
         assertEquals(listOf("audiobook"), e.scanner.unreachable)

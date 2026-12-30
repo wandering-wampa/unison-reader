@@ -129,7 +129,7 @@ for x in (fail, after): call('DELETE', f"/api/requests/{x['id']}", token=admin)
 time.sleep(4); ok(len(hook['posts']) == 5, 'nothing is posted twice')
 s, lst = call('GET', '/api/requests', token=reader)
 ok([r['status'] for r in lst['requests']] == ['wanted', 'wanted', 'arrived'], 'wanted first, then what was settled')
-ok(call('PUT', f"/api/requests/{r1['id']}", {'status': 'declined'}, reader)[0] == 400, 'only an admin settles a request')
+ok(call('PUT', f"/api/requests/{r1['id']}", {'status': 'declined'}, reader)[0] == 403, 'only an admin settles a request')
 s, d = call('PUT', f"/api/requests/{r1['id']}", {'status': 'declined'}, admin)
 ok(s == 200 and d['status'] == 'declined' and d['resolved'] > 0, 'admin declines')
 ok(r1['id'] not in [x['id'] for x in wanted_file()['requests']], 'a declined request leaves the wanted file')
@@ -140,13 +140,13 @@ s, d = call('PUT', f"/api/requests/{half['id']}", {'status': 'arrived', 'work': 
 ok(s == 200 and d['work'] == works['Glass Orchard']['id'], 'admin marks one arrived with its book')
 ok(call('PUT', f"/api/requests/{half['id']}", {'status': 'arrived', 'work': 'nope'}, admin)[0] == 400, 'an unknown book is refused')
 s, a_req = call('POST', '/api/requests', {'title': 'Admin Wants This'}, admin)
-ok(call('DELETE', f"/api/requests/{a_req['id']}", token=reader)[0] == 400, "a member cannot remove somebody else's request")
+ok(call('DELETE', f"/api/requests/{a_req['id']}", token=reader)[0] == 403, "a member cannot remove somebody else's request")
 ok(call('DELETE', f"/api/requests/{r1['id']}", token=reader)[0] == 200, 'but can take back their own')
 ok(call('DELETE', f"/api/requests/{a_req['id']}", token=admin)[0] == 200, 'and an admin removes any')
 
 # ---- the metadata overlay
 call('PUT', f'/api/works/{typo}/meta', {'reset': ['title', 'subtitle', 'authors', 'narrators', 'series', 'description', 'publishedYear', 'publisher', 'language', 'genres', 'cover']}, admin)
-ok(call('GET', f'/api/works/{typo}/meta', token=reader)[0] == 400 and call('PUT', f'/api/works/{typo}/meta', {'title': 'x'}, reader)[0] == 400, 'the overlay is the admin\'s')
+ok(call('GET', f'/api/works/{typo}/meta', token=reader)[0] == 403 and call('PUT', f'/api/works/{typo}/meta', {'title': 'x'}, reader)[0] == 403, 'the overlay is the admin\'s')
 s, v = call('GET', f'/api/works/{typo}/meta', token=admin)
 ok(s == 200 and v['current']['title'] == 'Teh Mispelled Titel' and v['current']['edited'] == [], 'nothing corrected yet')
 s, v = call('PUT', f'/api/works/{typo}/meta', {'title': 'The Misspelled Title', 'authors': ['Ines Calder'], 'series': [{'name': 'Harbour', 'sequence': 1.5}], 'description': 'Fixed in Unison.', 'publishedYear': '2022', 'genres': ['Memoir', 'Essays'], 'narrators': ['A Voice']}, admin)
@@ -181,7 +181,7 @@ if '--online' in sys.argv:
     with urllib.request.urlopen(req) as r: ok(r.status == 200 and len(r.read()) > 5000 and r.headers['Content-Type'].startswith('image/'), 'and served as the cover')
     s, v = call('PUT', f'/api/works/{typo}/meta', {'reset': ['cover']}, admin)
     ok('cover' not in v['current']['edited'] and not v['current']['cover'] and v['current']['coverVersion'] == 0, 'and reset')
-    ok(call('GET', f'/api/works/{typo}/meta/lookup', token=reader)[0] == 400, 'lookups are the admin\'s')
+    ok(call('GET', f'/api/works/{typo}/meta/lookup', token=reader)[0] == 403, 'lookups are the admin\'s')
 # ---- unknown paths: /api answers 404 in JSON when signed in and 401 when not; the page and its files are served, other paths are 404
 for m in ('GET', 'POST', 'PUT', 'DELETE'):
     for path in ('/api/no-such-route-xyz', '/api/link/start', '/api/me/link/123456'):

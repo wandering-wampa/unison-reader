@@ -520,19 +520,41 @@ class ReadingState(context: Context) {
         get() = prefs.getString("serverToken", "").orEmpty()
         set(v) { prefs.edit().putString("serverToken", v.trim()).apply() }
     /** Bookmarks and highlights of a book: one per sentence and kind, with an optional note. */
-    fun marks(id: String): JSONArray = runCatching { JSONArray(prefs.getString("$id.marks", "[]")) }.getOrDefault(JSONArray())
+    fun marks(id: String): JSONArray = synchronized(ReadingState::class.java) {
+        runCatching { JSONArray(prefs.getString("$id.marks", "[]")) }.getOrDefault(JSONArray())
+    }
     fun markIds(id: String, kind: String): List<Int> { val a = marks(id); return (0 until a.length()).map { a.getJSONObject(it) }.filter { it.getString("kind") == kind }.map { it.getInt("passage") } }
     fun setMark(id: String, passage: Int, kind: String, note: String, text: String, created: Long = System.currentTimeMillis()) {
-        val a = marks(id); val out = JSONArray()
-        for (i in 0 until a.length()) { val m = a.getJSONObject(i); if (!(m.getInt("passage") == passage && m.getString("kind") == kind)) out.put(m) }
-        out.put(JSONObject().put("passage", passage).put("kind", kind).put("note", note).put("text", text.take(600)).put("created", created))
-        prefs.edit().putString("$id.marks", out.toString()).apply()
+        synchronized(ReadingState::class.java) {
+            val a = marks(id); val out = JSONArray()
+            for (i in 0 until a.length()) { val m = a.getJSONObject(i); if (!(m.getInt("passage") == passage && m.getString("kind") == kind)) out.put(m) }
+            out.put(JSONObject().put("passage", passage).put("kind", kind).put("note", note).put("text", text.take(600)).put("created", created))
+            prefs.edit().putString("$id.marks", out.toString()).apply()
+        }
     }
     fun removeMark(id: String, passage: Int, kind: String) {
-        val a = marks(id); val out = JSONArray()
-        for (i in 0 until a.length()) { val m = a.getJSONObject(i); if (!(m.getInt("passage") == passage && m.getString("kind") == kind)) out.put(m) }
-        prefs.edit().putString("$id.marks", out.toString()).apply()
+        synchronized(ReadingState::class.java) {
+            val a = marks(id); val out = JSONArray()
+            for (i in 0 until a.length()) { val m = a.getJSONObject(i); if (!(m.getInt("passage") == passage && m.getString("kind") == kind)) out.put(m) }
+            prefs.edit().putString("$id.marks", out.toString()).apply()
+        }
     }
+    /** Atomically reconciles remote marks with local marks while re-reading `marksOwed` under lock. Returns `(changed, newlyOwedAny)`. */
+    fun mergeRemoteMarks(id: String, remote: JSONArray, expectedToken: String, expectedViewer: Long): Pair<Boolean, Boolean> =
+        synchronized(ReadingState::class.java) {
+            if (viewerSwitchInProgress || serverToken != expectedToken || activeViewerId != expectedViewer) return false to false
+            val owed = marksOwed().mapNotNull { e ->
+                e.split('|').takeIf { it.size in 4..5 && it[0] == id }?.let { (it[1].toIntOrNull() ?: -1) to it[2] }
+            }.toSet()
+            val seeded = marksSeeded(id)
+            val result = MarksMergeRules.merge(marks(id), remote, owed, seeded, System.currentTimeMillis())
+            val edit = prefs.edit()
+            if (result.changed) edit.putString("$id.marks", result.merged.toString())
+            if (!seeded) edit.putBoolean("$id.marksSeeded", true)
+            edit.apply()
+            for ((passage, kind) in result.newlyOwed) markOwed(id, passage, kind, false)
+            result.changed to result.newlyOwed.isNotEmpty()
+        }
     /** Listening and reading sessions recorded on this device and not yet sent to the server. */
     /**
      * Another person signed in on this device: everything personal about server books goes (positions,
@@ -555,25 +577,56 @@ class ReadingState(context: Context) {
         get() = prefs.getBoolean("shelfOwedSeeded", false)
         set(v) { prefs.edit().putBoolean("shelfOwedSeeded", v).apply() }
 
-    /** Who last signed in on this device, as "server|name": a sign-in by the same person keeps what the device holds. */
+    /** Who last signed in on this device, as "server|name" (or with "|v:<viewerId>" for a non-primary shared viewer). */
     var lastAccount: String
         get() = prefs.getString("lastAccount", "").orEmpty()
-        set(v) { prefs.edit().putString("lastAccount", v).apply() }
+        @android.annotation.SuppressLint("ApplySharedPref")
+        set(v) { prefs.edit().putString("lastAccount", v).commit() }
+
+    /** Persisted server account id and active household viewer id (0 when locked or not in household mode). */
+    var activeAccountId: Long
+        get() = prefs.getLong("activeAccountId", 0L)
+        @android.annotation.SuppressLint("ApplySharedPref")
+        set(v) { prefs.edit().putLong("activeAccountId", v).commit() }
+
+    var activeViewerId: Long
+        get() = prefs.getLong("activeViewerId", 0L)
+        @android.annotation.SuppressLint("ApplySharedPref")
+        set(v) { prefs.edit().putLong("activeViewerId", v).commit() }
+
+    /** Durable marker set before a shared-viewer switch commits on the server and cleared only after reset finishes. */
+    var viewerSwitchInProgress: Boolean
+        get() = prefs.getBoolean("viewerSwitchInProgress", false)
+        @android.annotation.SuppressLint("ApplySharedPref")
+        set(v) { prefs.edit().putBoolean("viewerSwitchInProgress", v).commit() }
+
+    /** Whether the active session owns the account (false for restricted/non-primary shared viewers). */
+    var ownAccount: Boolean
+        get() = prefs.getBoolean("ownAccount", true)
+        set(v) { prefs.edit().putBoolean("ownAccount", v).apply() }
+
+    /** Drops cached Continue answer (used on sign-out so standalone mode never renders stale server cards). */
+    @android.annotation.SuppressLint("ApplySharedPref")
+    fun clearContinueAnswer() {
+        prefs.edit().remove("continueAnswer").remove("continueFetchedAt").commit()
+    }
 
     /** Sign-out or a different account: committed (written before this returns) so that a process killed straight after cannot bring the old account's owed marks and sessions back to be sent as the next person's. */
     @android.annotation.SuppressLint("ApplySharedPref")
     fun forgetPersonalState() {
-        val ids = prefs.all.keys.filter { it.endsWith(".serverWork") }.map { it.removeSuffix(".serverWork") }
-        val e = prefs.edit()
-        e.remove("shelfOwed"); e.remove("marksOwed"); e.remove("continueAnswer"); e.remove("continueFetchedAt"); e.remove("placePushedAt")
-        for (id in ids) for (k in listOf("passage", "audio", "follow", "finished", "shelved", "marks", "marksSeeded", "pushed", "serverUpdated", "speed", "speedUnsent", "listened", "readAt", "playedAt", "pushedAt")) e.remove("$id.$k")
-        e.putString("shelf", JSONArray(shelf().filter { it !in ids }).toString())
-        e.remove("sessions"); e.remove("readWpm"); e.remove("arrivalsSeen"); e.remove("uiTheme"); e.remove("appearanceOwed")
-        if (active in ids) e.remove("active")
-        // The comics kept here (places, answers, the Continue offer) are this person's too.
-        Comics.forget(appContext)
-        ComicKeep.cancelAll()
-        e.commit()
+        synchronized(ReadingState::class.java) {
+            val ids = prefs.all.keys.filter { it.endsWith(".serverWork") }.map { it.removeSuffix(".serverWork") }
+            val e = prefs.edit()
+            e.remove("shelfOwed"); e.remove("marksOwed"); e.remove("continueAnswer"); e.remove("continueFetchedAt"); e.remove("placePushedAt")
+            for (id in ids) for (k in listOf("passage", "audio", "follow", "finished", "shelved", "marks", "marksSeeded", "pushed", "serverUpdated", "speed", "speedUnsent", "listened", "readAt", "playedAt", "pushedAt")) e.remove("$id.$k")
+            e.putString("shelf", JSONArray(shelf().filter { it !in ids }).toString())
+            e.remove("sessions"); e.remove("readWpm"); e.remove("arrivalsSeen"); e.remove("uiTheme"); e.remove("appearanceOwed")
+            if (active in ids) e.remove("active")
+            // The comics kept here (places, answers, the Continue offer) are this person's too.
+            Comics.forget(appContext)
+            ComicKeep.cancelAll()
+            e.commit()
+        }
     }
 
     /**
@@ -605,14 +658,18 @@ class ReadingState(context: Context) {
         }
     }
 
-    /** Bookmarks and highlights changed here that the server has not confirmed, as "book|passage|kind|put" or "…|del". */
-    fun marksOwed(): List<String> = (prefs.getStringSet("marksOwed", emptySet()) ?: emptySet()).sorted()
+    /** Bookmarks and highlights changed here that the server has not confirmed, as "book|passage|kind|put|rev" or "…|del|rev". */
+    fun marksOwed(): List<String> = synchronized(ReadingState::class.java) {
+        (prefs.getStringSet("marksOwed", emptySet()) ?: emptySet()).sorted()
+    }
     fun markOwed(id: String, passage: Int, kind: String, remove: Boolean) {
         synchronized(ReadingState::class.java) {
+            val prefix = "$id|$passage|$kind|"
             val now = HashSet(prefs.getStringSet("marksOwed", emptySet()) ?: emptySet())
-            now.remove("$id|$passage|$kind|put"); now.remove("$id|$passage|$kind|del")
-            now.add("$id|$passage|$kind|" + if (remove) "del" else "put")
-            prefs.edit().putStringSet("marksOwed", now).apply()
+            now.removeAll { it.startsWith(prefix) }
+            val rev = prefs.getLong("markRev", 0L) + 1L
+            now.add(prefix + (if (remove) "del" else "put") + "|$rev")
+            prefs.edit().putLong("markRev", rev).putStringSet("marksOwed", now).apply()
         }
     }
     fun markSettled(entry: String) {
@@ -670,6 +727,14 @@ class ReadingState(context: Context) {
         return if (v in setOf("all", "authors", "series", "genres") || (v == "narrators" && format == "audio")) v else "all"
     }
     fun subView(format: String, v: String) { prefs.edit().putString("subView.$format", v).apply() }
+    /** Sub-switch inside the Audiobooks tab: "audiobooks" or "podcasts". */
+    var audioMode: String
+        get() = prefs.getString("audioMode", "audiobooks")!!.takeIf { it == "podcasts" } ?: "audiobooks"
+        set(v) { prefs.edit().putString("audioMode", if (v == "podcasts") "podcasts" else "audiobooks").apply() }
+    /** Listening speed for podcasts (0.5..3.0). */
+    var podcastSpeed: Float
+        get() = prefs.getFloat("podcastSpeed", 1f).coerceIn(0.5f, 3f)
+        set(v) { prefs.edit().putFloat("podcastSpeed", v.coerceIn(0.5f, 3f)).apply() }
     /** The format ("ebook" or "audio") last browsed: where a person, series or genre opened from a book's page or a search lands. */
     var lastFormat: String
         get() = prefs.getString("lastFormat", "ebook")!!.takeIf { it == "audio" } ?: "ebook"

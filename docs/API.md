@@ -147,3 +147,19 @@ With no comics folder, `GET /api/comics` answers `{"enabled":false,"series":[]}`
 | `GET /api/me/comics/shelf` | My comics shelf: `{enabled, entries}`, newest added first. An entry is a `series`, a single `issue`, or a folder (`kind` `issues`) of two or more shelved issues of one series that are all unread or all read. Each has its `state` (`queued`, `reading` or `finished`), a `cover` issue id, and where I am in it. |
 | `PUT /api/me/comics/shelf/series/{id}`, `DELETE` | Puts a whole series on my shelf, or takes that entry off. Answers the whole shelf. `PUT` answers 404 for a series with no visible issue. |
 | `PUT /api/me/comics/shelf/issues/{id}`, `DELETE` | Puts one issue on my shelf, or takes it off. Answers the whole shelf. `PUT` answers 404 for an unknown or hidden issue. A folder is removed by taking its issues off one at a time. |
+
+## Podcasts
+
+With no podcasts folder (`UNISON_PODCASTS` unset), `GET /api/podcasts` answers `{"enabled":false,"shows":[]}` and the other podcast routes answer 404.
+
+| Route | What it does |
+|---|---|
+| `GET /api/podcasts` | `{enabled, shows}`: each show with its episode, played, in-progress and season counts, cover flag, sort order, total duration and `nextEpisode`. |
+| `GET /api/podcasts/continue` | `{"item": null}` or the most recent unfinished episode or next unplayed episode for me. |
+| `GET /api/podcasts/shows/{id}` | A show with its `seasons` and `episodes` in canonical listening order, including my progress on each episode. |
+| `GET /api/podcasts/shows/{id}/cover` | The show's cached cover image (local, embedded or fetched). |
+| `PUT /api/podcasts/shows/{id}/sort` | Admin. Body `{"sortOrder":"asc"}` or `"desc"`. |
+| `GET /api/podcasts/episodes/{id}` | One episode with its show details, `previous`/`next` episode ids and my `place`. |
+| `GET /api/podcasts/episodes/{id}/audio` | Streams the episode audio file with HTTP range support. |
+| `GET /api/podcasts/episodes/{id}/position`, `PUT`, `POST` | My place in an episode (`position`, `finished`, `updated`, `device`, `name`). `PUT`/`POST` answers 409 with the newer place when `?base=` shows another device has saved since. |
+| `PUT /api/podcasts/episodes/{id}/played`, `DELETE` | Marks an episode played or unplayed for me. |

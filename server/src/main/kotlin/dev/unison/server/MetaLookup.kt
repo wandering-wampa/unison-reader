@@ -116,10 +116,11 @@ class MetaLookup(private val audible: String = "https://api.audible.com", privat
     /** The bytes of a cover a lookup offered, and whether it is a PNG (else a JPEG). The admin's browser shows candidates through this, since the page loads images from here only. */
     fun image(url: String): Pair<ByteArray, Boolean> {
         val bytes = followCover(url) { uri ->
-            val r = noRedirects.send(HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(20)).header("User-Agent", "UnisonServer").build(), HttpResponse.BodyHandlers.ofByteArray())
-            CoverResponse(r.statusCode(), r.headers().firstValue("Location").orElse(null), r.body())
+            val r = noRedirects.send(HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(20)).header("User-Agent", "UnisonServer").build(), HttpResponse.BodyHandlers.ofInputStream())
+            val body = r.body().use { if (r.statusCode() == 200) it.readNBytes(MAX_COVER_BYTES + 1) else ByteArray(0) }
+            CoverResponse(r.statusCode(), r.headers().firstValue("Location").orElse(null), body)
         }
-        require(bytes.size in 1000..8_000_000) { "That is not a usable cover" }
+        require(bytes.size in 1000..MAX_COVER_BYTES) { "That is not a usable cover" }
         val png = bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte(); val jpeg = bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()
         require(png || jpeg) { "That is not a JPEG or PNG" }
         return bytes to png
@@ -136,8 +137,11 @@ class MetaLookup(private val audible: String = "https://api.audible.com", privat
         var uri = runCatching { URI.create(url) }.getOrNull() ?: throw IllegalArgumentException("Not an address")
         var hops = 0
         while (true) {
-            val host = uri.host
-            require(uri.scheme == "https" && host != null && COVER_HOSTS.any { host == it || host.endsWith(".$it") }) { "Covers come from Audible or Open Library only" }
+            val scheme = uri.scheme?.lowercase()
+            val host = uri.host?.lowercase()
+            require(scheme == "https" && (uri.port == -1 || uri.port == 443) && host != null && COVER_HOSTS.any { host == it || host.endsWith(".$it") }) {
+                "Covers come from Audible or Open Library only"
+            }
             val r = send(uri)
             if (r.status in REDIRECTS) {
                 require(++hops <= MAX_COVER_HOPS) { "The cover's address redirects too often" }
@@ -153,6 +157,7 @@ class MetaLookup(private val audible: String = "https://api.audible.com", privat
     companion object {
         val COVER_HOSTS = listOf("media-amazon.com", "ssl-images-amazon.com", "covers.openlibrary.org", "archive.org")
         const val MAX_COVER_HOPS = 5
+        const val MAX_COVER_BYTES = 8_000_000
         private val REDIRECTS = setOf(301, 302, 303, 307, 308)
     }
 }

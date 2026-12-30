@@ -12,7 +12,7 @@ import androidx.core.graphics.ColorUtils
 import androidx.core.view.doOnPreDraw
 import kotlin.math.abs
 
-/** One moving selection behind two stationary labels in the Library and Theater masthead. */
+/** One moving underline below two stationary labels in the Library and Theater masthead. */
 internal class LibraryModeSwitch(
     private val ui: BookishUi,
     inTheater: Boolean,
@@ -21,13 +21,9 @@ internal class LibraryModeSwitch(
 ) : LinearLayout(ui.context) {
     private val index = ui.style == "index"
     private val kinetic = ui.style == "kinetic"
-    private val deck = ui.style == "deck"
-    private val inset = if (index) ui.dp(8) else 0
-    private val radius = ui.dp(if (kinetic) 3 else if (deck) 9 else 24).toFloat()
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = if (index) ui.accent else if (deck) ui.surface else ui.selected
-    }
-    private val activeText = if (index || deck) ui.heading else ui.onSelected
+    private val inset = ui.dp(if (index || kinetic) 6 else 9)
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ui.accent }
+    private val activeText = ui.accent
     private val target = if (inTheater) 1f else 0f
     var position = if (ValueAnimator.areAnimatorsEnabled()) from ?: target else target
         private set
@@ -35,13 +31,6 @@ internal class LibraryModeSwitch(
 
     init {
         gravity = Gravity.CENTER_VERTICAL
-        if (!index) {
-            background = ui.shape(if (deck) ui.surfaceHigh else ui.surface, if (kinetic) 5 else if (deck) 12 else 26).apply {
-                if (!deck) setStroke(ui.dp(if (kinetic) 2 else 1), ui.line)
-            }
-            val pad = ui.dp(3)
-            setPadding(pad, pad, pad, pad)
-        }
         setWillNotDraw(false)
         for (theater in listOf(false, true)) {
             val name = if (theater) "Theater" else "Library"
@@ -50,20 +39,21 @@ internal class LibraryModeSwitch(
                 index -> name.uppercase()
                 else -> name
             }
-            val tab = ui.text(label, if (kinetic || index) 11f else 12f).apply {
+            val tab = ui.text(label, if (kinetic || index) 11f else 15f).apply {
                 gravity = Gravity.CENTER
                 maxLines = 1
                 minWidth = ui.dp(48)
                 minHeight = ui.dp(48)
-                val side = if (index) inset else ui.dp(12)
-                setPadding(side, 0, side, if (index) ui.dp(5) else 0)
+                setPadding(inset, 0, inset, ui.dp(2))
+                setAutoSizeTextTypeUniformWithConfiguration(10, if (kinetic || index) 11 else 15, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
                 typeface = if (index || kinetic) ui.mono else Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 contentDescription = "Switch to $name mode"
                 isSelected = theater == inTheater
                 isFocusable = true
+                ui.remoteFocus(this)
                 setOnClickListener { if (!isSelected) onSwitch(position) }
             }
-            addView(tab, LayoutParams(-2, -2).apply { if (index && theater) marginStart = ui.dp(6) })
+            addView(tab, LayoutParams(-2, -2, 1f))
         }
         updatePosition(position)
         if (position != target) doOnPreDraw {
@@ -89,12 +79,7 @@ internal class LibraryModeSwitch(
         val theater = getChildAt(1)
         val left = library.left + (theater.left - library.left) * position + inset
         val right = library.right + (theater.right - library.right) * position - inset
-        if (index) {
-            val y = (library.top + library.bottom + library.lineHeight) / 2f
-            canvas.drawRect(left, y, right, y + ui.dp(2), paint)
-        } else {
-            canvas.drawRoundRect(left, library.top.toFloat(), right, library.bottom.toFloat(), radius, radius, paint)
-        }
+        canvas.drawRect(left, height - ui.dp(8).toFloat(), right, height - ui.dp(5).toFloat(), paint)
     }
 
     override fun onDetachedFromWindow() {

@@ -141,8 +141,55 @@ class VideoStore(val dbFile: File, private val clock: () -> Long = System::curre
     )
 
     sealed class SaveOutcome {
-        data class Saved(val place: VideoPlace) : SaveOutcome()
+        data class Saved(val place: VideoPlace, val prior: VideoPlace = VideoPlace()) : SaveOutcome()
         data class Conflict(val newer: VideoPlace) : SaveOutcome()
+    }
+
+    private fun <T> transaction(block: () -> T): T {
+        if (!connection.autoCommit) return block()
+        connection.autoCommit = false
+        try {
+            val r = block()
+            connection.commit()
+            return r
+        } catch (e: Throwable) {
+            runCatching { connection.rollback() }
+            throw e
+        } finally {
+            connection.autoCommit = true
+        }
+    }
+
+    private fun maxUpdated(userId: Long, canonicalId: String): Long {
+        val progMax = connection.prepareStatement("SELECT COALESCE(MAX(updated_ms), 0) FROM video_progress WHERE user_id = ? AND canonical_id = ?").use { ps ->
+            ps.setLong(1, userId)
+            ps.setString(2, canonicalId)
+            ps.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else 0L }
+        }
+        val watchMax = watchedState(userId, canonicalId)?.second ?: 0L
+        return maxOf(progMax, watchMax)
+    }
+
+    private fun nextStamp(userId: Long, canonicalId: String): Long {
+        val prevMax = maxUpdated(userId, canonicalId)
+        val nextMin = if (prevMax < Long.MAX_VALUE) prevMax + 1L else Long.MAX_VALUE
+        return maxOf(clock(), nextMin)
+    }
+
+    private fun writeWatched(userId: Long, canonicalId: String, watched: Boolean, stamp: Long) {
+        connection.prepareStatement(
+            """
+            INSERT INTO video_watched (user_id, canonical_id, watched, updated_ms)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id, canonical_id) DO UPDATE SET watched = excluded.watched, updated_ms = excluded.updated_ms
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setLong(1, userId)
+            ps.setString(2, canonicalId)
+            ps.setInt(3, if (watched) 1 else 0)
+            ps.setLong(4, stamp)
+            ps.executeUpdate()
+        }
     }
 
     @Synchronized
@@ -266,10 +313,101 @@ class VideoStore(val dbFile: File, private val clock: () -> Long = System::curre
 
     @Synchronized
     fun placesForUser(userId: Long, canonicalIds: Collection<String>): Map<String, VideoPlace> {
-        if (canonicalIds.isEmpty()) return emptyMap()
-        val result = HashMap<String, VideoPlace>(canonicalIds.size)
-        for (id in canonicalIds) result[id] = latestPlace(userId, id)
+        val unique = canonicalIds.distinct()
+        if (unique.isEmpty()) return emptyMap()
+        val result = HashMap<String, VideoPlace>(unique.size)
+        for (chunk in unique.chunked(400)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            connection.prepareStatement(
+                """
+                SELECT 1 AS has_progress, p.canonical_id, p.position_ms, p.duration_ms, p.finished,
+                       p.device_id, p.device_name, p.updated_ms, w.watched, w.updated_ms
+                FROM (
+                    SELECT canonical_id, position_ms, duration_ms, finished, device_id, device_name, updated_ms,
+                           ROW_NUMBER() OVER (PARTITION BY canonical_id ORDER BY updated_ms DESC) AS rn
+                    FROM video_progress
+                    WHERE user_id = ? AND canonical_id IN ($placeholders)
+                ) p
+                LEFT JOIN video_watched w ON w.user_id = ? AND w.canonical_id = p.canonical_id
+                WHERE p.rn = 1
+                UNION ALL
+                SELECT 0 AS has_progress, w.canonical_id, 0, 0, 0, '', '', 0, w.watched, w.updated_ms
+                FROM video_watched w
+                WHERE w.user_id = ? AND w.canonical_id IN ($placeholders)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM video_progress p
+                      WHERE p.user_id = w.user_id AND p.canonical_id = w.canonical_id
+                  )
+                """.trimIndent(),
+            ).use { ps ->
+                var idx = 1
+                ps.setLong(idx++, userId)
+                for (id in chunk) ps.setString(idx++, id)
+                ps.setLong(idx++, userId)
+                ps.setLong(idx++, userId)
+                for (id in chunk) ps.setString(idx++, id)
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        val hasProgress = rs.getInt(1) != 0
+                        val cid = rs.getString(2)
+                        val hasWatched = rs.getObject(9) != null
+                        val wState = if (hasWatched) rs.getInt(9) != 0 else false
+                        val wUpdated = if (hasWatched) rs.getLong(10) else 0L
+                        if (!hasProgress) {
+                            result[cid] = VideoPlace(finished = wState, watched = wState, updated = wUpdated)
+                        } else {
+                            val pFinished = rs.getInt(5) != 0
+                            val pUpdated = rs.getLong(8)
+                            val isWatched = if (hasWatched && wUpdated >= pUpdated) wState else pFinished
+                            result[cid] = VideoPlace(
+                                positionMs = rs.getLong(3),
+                                durationMs = rs.getLong(4),
+                                finished = isWatched,
+                                watched = isWatched,
+                                device = rs.getString(6),
+                                deviceName = rs.getString(7),
+                                updated = pUpdated,
+                            )
+                        }
+                    }
+                }
+            }
+            for (id in chunk) result.putIfAbsent(id, VideoPlace())
+        }
         return result
+    }
+
+    @Synchronized
+    fun latestElsewhere(userId: Long, canonicalId: String, deviceId: String): VideoPlace? {
+        val row = connection.prepareStatement(
+            """
+            SELECT position_ms, duration_ms, finished, device_id, device_name, updated_ms
+            FROM video_progress
+            WHERE user_id = ? AND canonical_id = ? AND device_id <> ?
+            ORDER BY updated_ms DESC LIMIT 1
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setLong(1, userId)
+            ps.setString(2, canonicalId)
+            ps.setString(3, deviceId)
+            ps.executeQuery().use { rs ->
+                if (!rs.next()) null else VideoPlace(
+                    positionMs = rs.getLong(1),
+                    durationMs = rs.getLong(2),
+                    finished = rs.getInt(3) != 0,
+                    watched = rs.getInt(3) != 0,
+                    device = rs.getString(4),
+                    deviceName = rs.getString(5),
+                    updated = rs.getLong(6),
+                )
+            }
+        } ?: return null
+        val watchedOverride = watchedState(userId, canonicalId)
+        val watched = when {
+            watchedOverride != null && watchedOverride.second >= row.updated -> watchedOverride.first
+            else -> row.finished
+        }
+        return row.copy(watched = watched, finished = watched)
     }
 
     private fun watchedState(userId: Long, canonicalId: String): Pair<Boolean, Long>? =
@@ -294,19 +432,20 @@ class VideoStore(val dbFile: File, private val clock: () -> Long = System::curre
         finishedOverride: Boolean? = null,
         creditsStartMs: Long? = null,
         baseMs: Long? = null,
-    ): SaveOutcome {
-        val current = latestPlace(userId, canonicalId)
-        if (baseMs != null && current.updated > baseMs && current.device.isNotBlank() && current.device != deviceId) {
-            return SaveOutcome.Conflict(current)
+    ): SaveOutcome = transaction {
+        val elsewhere = baseMs?.let { b -> latestElsewhere(userId, canonicalId, deviceId)?.takeIf { it.updated > b } }
+        if (elsewhere != null) {
+            return@transaction SaveOutcome.Conflict(elsewhere)
         }
-        val effectiveDuration = if (durationMs > 0) durationMs else current.durationMs
+        val prior = latestPlace(userId, canonicalId)
+        val effectiveDuration = if (durationMs > 0) durationMs else prior.durationMs
         val clampedPos = positionMs.coerceAtLeast(0L).let { if (effectiveDuration > 0) it.coerceAtMost(effectiveDuration) else it }
         val autoFinished = effectiveDuration > 0 && (
             clampedPos * 100L >= effectiveDuration * 92L ||
                 (creditsStartMs != null && creditsStartMs > 0 && clampedPos >= creditsStartMs)
             )
         val finished = finishedOverride ?: autoFinished
-        val now = clock()
+        val stamp = nextStamp(userId, canonicalId)
         connection.prepareStatement(
             """
             INSERT INTO video_progress (user_id, canonical_id, device_id, device_name, position_ms, duration_ms, finished, updated_ms)
@@ -326,31 +465,21 @@ class VideoStore(val dbFile: File, private val clock: () -> Long = System::curre
             ps.setLong(5, clampedPos)
             ps.setLong(6, effectiveDuration)
             ps.setInt(7, if (finished) 1 else 0)
-            ps.setLong(8, now)
+            ps.setLong(8, stamp)
             ps.executeUpdate()
         }
         if (finished) {
-            setWatched(userId, canonicalId, true, clearProgress = false)
+            writeWatched(userId, canonicalId, true, stamp)
+        } else if (watchedState(userId, canonicalId)?.first == true) {
+            writeWatched(userId, canonicalId, false, stamp)
         }
-        return SaveOutcome.Saved(VideoPlace(clampedPos, effectiveDuration, finished, finished, deviceId, deviceName, now))
+        SaveOutcome.Saved(VideoPlace(clampedPos, effectiveDuration, finished, finished, deviceId, deviceName, stamp), prior)
     }
 
     @Synchronized
-    fun setWatched(userId: Long, canonicalId: String, watched: Boolean, clearProgress: Boolean = true): VideoPlace {
-        val now = clock()
-        connection.prepareStatement(
-            """
-            INSERT INTO video_watched (user_id, canonical_id, watched, updated_ms)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(user_id, canonical_id) DO UPDATE SET watched = excluded.watched, updated_ms = excluded.updated_ms
-            """.trimIndent(),
-        ).use { ps ->
-            ps.setLong(1, userId)
-            ps.setString(2, canonicalId)
-            ps.setInt(3, if (watched) 1 else 0)
-            ps.setLong(4, now)
-            ps.executeUpdate()
-        }
+    fun setWatched(userId: Long, canonicalId: String, watched: Boolean, clearProgress: Boolean = true): VideoPlace = transaction {
+        val stamp = nextStamp(userId, canonicalId)
+        writeWatched(userId, canonicalId, watched, stamp)
         if (clearProgress) {
             if (!watched) {
                 connection.prepareStatement("DELETE FROM video_progress WHERE user_id = ? AND canonical_id = ?").use { ps ->
@@ -360,14 +489,14 @@ class VideoStore(val dbFile: File, private val clock: () -> Long = System::curre
                 }
             } else {
                 connection.prepareStatement("UPDATE video_progress SET finished = 1, updated_ms = ? WHERE user_id = ? AND canonical_id = ?").use { ps ->
-                    ps.setLong(1, now)
+                    ps.setLong(1, stamp)
                     ps.setLong(2, userId)
                     ps.setString(3, canonicalId)
                     ps.executeUpdate()
                 }
             }
         }
-        return latestPlace(userId, canonicalId)
+        latestPlace(userId, canonicalId)
     }
 
     /**
@@ -653,7 +782,34 @@ class VideoStore(val dbFile: File, private val clock: () -> Long = System::curre
     }
 
     @Synchronized
+    internal fun clearViewingHistory(profile: Long) {
+        connection.autoCommit = false
+        try {
+            for (table in listOf("video_progress", "video_watched", "video_sessions")) {
+                connection.prepareStatement("DELETE FROM $table WHERE user_id=?").use {
+                    it.setLong(1,profile)
+                    it.executeUpdate()
+                }
+            }
+            connection.commit()
+        } catch (e: Exception) {
+            connection.rollback()
+            throw e
+        } finally { connection.autoCommit = true }
+    }
+
+    @Synchronized
     fun resetUser(userId: Long) {
+        if (connection.createStatement().use { st ->
+                st.executeQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='preview_profiles'").use { it.next() }
+            }) {
+            for (table in listOf("preview_profiles", "preview_my_list", "preview_dismissed")) {
+                connection.prepareStatement("DELETE FROM $table WHERE user_id = ?").use {
+                    it.setLong(1, userId)
+                    it.executeUpdate()
+                }
+            }
+        }
         for (table in listOf("video_progress", "video_watched", "video_track_prefs", "video_sessions", "video_user_prefs")) {
             connection.prepareStatement("DELETE FROM $table WHERE user_id = ?").use { ps ->
                 ps.setLong(1, userId)
@@ -667,10 +823,25 @@ class VideoStore(val dbFile: File, private val clock: () -> Long = System::curre
         dir.mkdirs()
         val stamp = LocalDate.ofInstant(Instant.ofEpochMilli(clock()), ZoneId.systemDefault())
         val out = File(dir, "video-$stamp.db")
-        val tmp = File(dir, "video-$stamp.db.tmp").apply { delete() }
-        connection.createStatement().use { st -> st.execute("VACUUM INTO '${tmp.absolutePath.replace("'", "''")}'") }
-        if (out.exists()) out.delete()
-        tmp.renameTo(out)
+        val tmp = File.createTempFile("video-$stamp-", ".db.tmp", dir)
+        try {
+            tmp.delete()
+            connection.createStatement().use { st -> st.execute("VACUUM INTO '${tmp.absolutePath.replace("'", "''")}'") }
+            java.sql.DriverManager.getConnection("jdbc:sqlite:${tmp.absolutePath}").use { check ->
+                check.createStatement().use { st ->
+                    val ok = st.executeQuery("PRAGMA integrity_check").use { rs -> rs.next() && rs.getString(1) == "ok" }
+                    check(ok) { "Video backup failed integrity check" }
+                }
+            }
+            try {
+                java.nio.file.Files.move(tmp.toPath(), out.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                java.nio.file.Files.move(tmp.toPath(), out.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (e: Throwable) {
+            tmp.delete()
+            throw e
+        }
         dir.listFiles { f -> f.isFile && f.name.startsWith("video-") && f.name.endsWith(".db") }
             ?.sortedByDescending { it.name }
             ?.drop(7)

@@ -53,8 +53,9 @@ object Server {
         val id = bookId(work.id)
         val dir = File(context.filesDir, "library/$id").apply { mkdirs() }
         val detail = client.detail(work.id)
-        require(detail.work.hasAudio || (detail.work.hasEbook && work.ebookFormat == "epub")) { "This book has neither an EPUB nor audio on the server" }
-        val audioOnly = !(detail.work.hasEbook && work.ebookFormat == "epub")
+        val fresh = detail.work
+        require(fresh.hasAudio || (fresh.hasEbook && fresh.ebookFormat == "epub")) { "This book has neither an EPUB nor audio on the server" }
+        val audioOnly = !(fresh.hasEbook && fresh.ebookFormat == "epub")
         val epub = File(dir, "book.epub")
         // The sentence boundaries must be the server's: its alignment indexes them, and the device's
         // sentence splitter can disagree with the server's by a few sentences, which would leave the
@@ -73,7 +74,7 @@ object Server {
             remote != null -> {
                 // Left by earlier adds, which parsed on the phone.
                 if (parseDir.exists()) parseDir.deleteRecursively()
-                Book(id, work.title.ifBlank { detail.work.title }, work.author.ifBlank { detail.work.author }, passages = remote.first, toc = remote.second)
+                Book(id, fresh.title.ifBlank { work.title }, fresh.author.ifBlank { work.author }, passages = remote.first, toc = remote.second)
             }
             else -> {
                 progress("Reading the ebook…")
@@ -81,9 +82,9 @@ object Server {
             }
         }
         val cover = File(dir, "cover.jpg")
-        if (work.cover) runCatching { client.download("/api/works/${work.id}/cover", cover) }
+        if (fresh.cover) runCatching { client.download("/api/works/${work.id}/cover", cover) }
         val audioCover = audioCoverFile(context, id)
-        if (work.audioCover && detail.work.hasAudio) runCatching { client.download("/api/works/${work.id}/cover?kind=audio", audioCover) }
+        if (fresh.audioCover && fresh.hasAudio) runCatching { client.download("/api/works/${work.id}/cover?kind=audio", audioCover) }
         val tracks = detail.tracks.mapIndexed { i, t ->
             val uri = if (download) {
                 progress("Downloading audio ${i + 1} of ${detail.tracks.size}…")
@@ -94,7 +95,7 @@ object Server {
             Track(uri, t.name, t.duration)
         }
         val book = parsed.copy(
-            id = id, title = work.title.ifBlank { parsed.title }, author = work.author.ifBlank { parsed.author }, narrator = work.narrator,
+            id = id, title = fresh.title.ifBlank { parsed.title }, author = fresh.author.ifBlank { parsed.author }, narrator = fresh.narrator.ifBlank { work.narrator },
             tracks = tracks, chapters = detail.chapters, cover = if (cover.isFile) cover.path else "", audioCover = if (audioCover.isFile) audioCover.path else "", ebookUri = if (audioOnly) "" else epub.toURI().toString(), ebookFormat = if (audioOnly) "" else "epub",
         )
         if (!audioOnly && tracks.isNotEmpty()) progress("Fetching the sync…")
@@ -205,8 +206,8 @@ object Server {
     /** One sender at a time for everything this device owes the server, so nothing is sent twice or trimmed mid-send. */
     private val owing = Any()
 
-    /** A refusal that sending again cannot change (a mark on a sentence the book no longer has, say): the entry is dropped. */
-    private fun refused(e: Throwable?) = e is ServerRefusal && e.status in 400..499 && e.status !in setOf(401, 408, 429)
+    /** A refusal that sending again cannot change (e.g. a mark on a removed sentence); 401/403/408/423/429 stay pending so locked household sessions never drop local edits. */
+    private fun refused(e: Throwable?) = e is ServerRefusal && e.status in 400..499 && e.status !in setOf(401, 403, 408, 423, 429)
 
     /**
      * Sends what this device owes the server: reading sessions, bookmark and highlight changes, shelf changes. Each
@@ -215,34 +216,59 @@ object Server {
      * compared). Blocking; safe to call often and from several threads.
      */
     fun settle(context: Context) {
-        val state = ReadingState(context)
-        val client = client(state) ?: return
         synchronized(owing) {
-            flushSessions(context)
+            val state = ReadingState(context)
+            if (state.viewerSwitchInProgress) return
+            val expectedUrl = state.serverUrl
+            val expectedToken = state.serverToken
+            val expectedAccount = state.activeAccountId
+            val expectedViewer = state.activeViewerId
+            val client = client(state) ?: return
+            fun sameIdentity(): Boolean =
+                !state.viewerSwitchInProgress &&
+                    state.serverUrl == expectedUrl &&
+                    state.serverToken == expectedToken &&
+                    state.activeAccountId == expectedAccount &&
+                    state.activeViewerId == expectedViewer
+
+            flushSessionsLocked(state, client, ::sameIdentity)
             for (entry in state.marksOwed()) {
-                val part = entry.split('|'); if (part.size != 4) { state.markSettled(entry); continue }
+                if (!sameIdentity()) return
+                val part = entry.split('|'); if (part.size !in 4..5) { state.markSettled(entry); continue }
                 val workId = state.serverWork(part[0]); val passage = part[1].toIntOrNull()
                 if (workId == null || passage == null) { state.markSettled(entry); continue }
                 val sent = runCatching {
                     if (part[3] == "del") client.deleteMark(workId, part[2], passage)
                     else { val a = state.marks(part[0]); for (i in 0 until a.length()) { val m = a.getJSONObject(i); if (m.getInt("passage") == passage && m.getString("kind") == part[2]) client.putMark(workId, m) } }
                 }
+                if (!sameIdentity()) return
                 if (sent.isSuccess || refused(sent.exceptionOrNull())) state.markSettled(entry) else break
             }
-            for (id in state.serverBooks()) if (state.shelfOwed(id)) pushShelf(context, id)
+            for (id in state.serverBooks()) {
+                if (!sameIdentity()) return
+                if (state.shelfOwed(id)) pushShelfWith(state, client, id, ::sameIdentity)
+            }
+            if (!sameIdentity()) return
             // Comic places read with no connection are owed to the server too (the store sends each place once, however many callers).
             Comics.of(context).let { c -> if (c.enabled) runCatching { c.flush(client) } }
-            if (state.appearanceOwed) pushAppearance(context)
+            if (sameIdentity() && state.appearanceOwed) pushAppearanceWith(state, client, ::sameIdentity)
         }
     }
 
     /** Sends the local cross-device theme & color mode to the server. Blocking. */
     fun pushAppearance(context: Context): Boolean {
         val state = ReadingState(context)
+        if (state.viewerSwitchInProgress) return false
+        val token = state.serverToken; val viewer = state.activeViewerId
         val client = client(state) ?: return false
+        return pushAppearanceWith(state, client) { !state.viewerSwitchInProgress && state.serverToken == token && state.activeViewerId == viewer }
+    }
+
+    private fun pushAppearanceWith(state: ReadingState, client: ServerClient, sameIdentity: () -> Boolean): Boolean {
+        if (!sameIdentity()) return false
         return runCatching {
             client.putAppearance(uiTheme = state.uiTheme, colorMode = state.appTheme)
-            state.appearanceOwed = false
+            if (sameIdentity()) state.appearanceOwed = false
             true
         }.getOrDefault(false)
     }
@@ -276,51 +302,60 @@ object Server {
      */
     fun pullMarks(context: Context, bookId: String): Boolean {
         val state = ReadingState(context)
+        if (state.viewerSwitchInProgress) return false
         val workId = state.serverWork(bookId) ?: return false
+        val expectedToken = state.serverToken
+        val expectedViewer = state.activeViewerId
         val client = client(state) ?: return false
         settle(context)
+        if (state.viewerSwitchInProgress || state.serverToken != expectedToken || state.activeViewerId != expectedViewer) return false
         val remote = runCatching { client.marks(workId) }.getOrNull() ?: return false
-        val owed = state.marksOwed().mapNotNull { e -> e.split('|').takeIf { it.size == 4 && it[0] == bookId }?.let { (it[1].toIntOrNull() ?: -1) to it[2] } }.toSet()
-        val local = state.marks(bookId)
-        val mine = (0 until local.length()).map { local.getJSONObject(it) }.associateBy { it.getInt("passage") to it.getString("kind") }
-        val theirs = (0 until remote.length()).map { remote.getJSONObject(it) }.associateBy { it.getInt("passage") to it.getString("kind") }
-        var changed = false
-        for ((key, m) in theirs) {
-            if (key in owed) continue
-            val here = mine[key]
-            if (here == null || here.optString("note") != m.optString("note")) {
-                state.setMark(bookId, key.first, key.second, m.optString("note"), m.optString("text").ifBlank { here?.optString("text").orEmpty() }, m.optLong("created").takeIf { it > 0 } ?: here?.optLong("created")?.takeIf { it > 0 } ?: System.currentTimeMillis())
-                changed = true
-            }
-        }
-        val seeded = state.marksSeeded(bookId)
-        var owes = false
-        for (key in mine.keys) {
-            if (key in theirs || key in owed) continue
-            if (seeded) { state.removeMark(bookId, key.first, key.second); changed = true }
-            else { state.markOwed(bookId, key.first, key.second, false); owes = true }
-        }
-        if (!seeded) state.marksSeeded(bookId, true)
+        val (changed, owes) = state.mergeRemoteMarks(bookId, remote, expectedToken, expectedViewer)
         if (owes) settle(context)
         return changed
     }
 
     /** Sends the queued sessions; on success exactly those leave the queue. Safe to call often. */
     fun flushSessions(context: Context) {
-        val state = ReadingState(context)
-        val client = client(state) ?: return
         synchronized(owing) {
-            val pending = state.pendingSessions()
-            if (pending.length() == 0) return
-            runCatching { client.postSessions(pending) }.onSuccess { state.clearSessions(pending) }
+            val state = ReadingState(context)
+            if (state.viewerSwitchInProgress) return
+            val expectedUrl = state.serverUrl
+            val expectedToken = state.serverToken
+            val expectedAccount = state.activeAccountId
+            val expectedViewer = state.activeViewerId
+            val client = client(state) ?: return
+            flushSessionsLocked(state, client) {
+                !state.viewerSwitchInProgress &&
+                    state.serverUrl == expectedUrl &&
+                    state.serverToken == expectedToken &&
+                    state.activeAccountId == expectedAccount &&
+                    state.activeViewerId == expectedViewer
+            }
+        }
+    }
+
+    private fun flushSessionsLocked(state: ReadingState, client: ServerClient, sameIdentity: () -> Boolean) {
+        if (!sameIdentity()) return
+        val pending = state.pendingSessions()
+        if (pending.length() == 0) return
+        runCatching { client.postSessions(pending) }.onSuccess {
+            if (sameIdentity()) state.clearSessions(pending)
         }
     }
 
     /** Mirrors one book's place on this person's shelf to the server: reading, queued, finished with its date, or gone. */
     fun pushShelf(context: Context, bookId: String) {
         val state = ReadingState(context)
-        val workId = state.serverWork(bookId) ?: return
+        if (state.viewerSwitchInProgress) return
+        val token = state.serverToken; val viewer = state.activeViewerId
         val client = client(state) ?: return
+        pushShelfWith(state, client, bookId) { !state.viewerSwitchInProgress && state.serverToken == token && state.activeViewerId == viewer }
+    }
+
+    private fun pushShelfWith(state: ReadingState, client: ServerClient, bookId: String, sameIdentity: () -> Boolean) {
+        if (!sameIdentity()) return
+        val workId = state.serverWork(bookId) ?: return
         runCatching {
             when {
                 state.finished(bookId) > 0 -> client.shelve(workId, "finished", state.finished(bookId))
@@ -328,7 +363,7 @@ object Server {
                 state.passage(bookId) > 0 || state.audio(bookId) > 0 -> client.shelve(workId, "reading", null)
                 else -> client.shelve(workId, "queued", null)
             }
-        }.onSuccess { state.shelfOwed(bookId, false) }
+        }.onSuccess { if (sameIdentity()) state.shelfOwed(bookId, false) }
     }
 
     /**

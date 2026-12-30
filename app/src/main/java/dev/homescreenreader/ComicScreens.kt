@@ -42,7 +42,7 @@ class ComicScreens(private val a: MainActivity) {
     private fun contentDp(): Float {
         val m = a.resources.displayMetrics
         val side = androidx.core.view.ViewCompat.getRootWindowInsets(a.window.decorView)?.getInsetsIgnoringVisibility(androidx.core.view.WindowInsetsCompat.Type.systemBars() or androidx.core.view.WindowInsetsCompat.Type.displayCutout())?.let { it.left + it.right } ?: 0
-        return (m.widthPixels - side) / m.density - 48
+        return (m.widthPixels - side) / m.density - (if (a.isTvUiMode) TvStyle.inset * 2 else 48)
     }
 
     /** How many cells a grid has across: three on a phone in portrait, more as the screen gets wider, so a cell stays about 105 to 140 dp. The one place that decides it. */
@@ -202,8 +202,10 @@ class ComicScreens(private val a: MainActivity) {
         val g = ++generation
         // Places owed from an earlier visit go up as soon as the tab opens (the refresh below flushes them).
         val body = a.screen("")
-        body.addView(a.masthead()); ui.space(body, 12)
-        body.addView(ui.text("Comics", 34f, true))
+        if (!BuildConfig.TV_BUILD) {
+            body.addView(a.masthead()); ui.space(body, 12)
+        } else ui.space(body, 6)
+        body.addView(ui.text("Comics", if (BuildConfig.TV_BUILD) 26f else 34f, true))
         val count = ui.dotted("", 13f).apply { setTextColor(ui.muted); maxLines = 3; setPadding(0, dp(6), 0, 0) }
         body.addView(count); ui.space(body, 14)
         val tabs = HashMap<String, MaterialButton>()
@@ -226,8 +228,9 @@ class ComicScreens(private val a: MainActivity) {
                 if (failed && kept > 0) {
                     // Nothing to list and no server: the kept issues are still a way in.
                     ui.space(content, 10)
-                    content.addView(ui.text(plural(kept, "issue") + (if (kept == 1) " is" else " are") + " on this phone", 15f).apply {
-                        setTextColor(ui.liveText); minHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true
+                    val deviceWord = if (BuildConfig.TV_BUILD) "this TV" else "this phone"
+                    content.addView(ui.text(plural(kept, "issue") + (if (kept == 1) " is" else " are") + " on $deviceWord", 15f).apply {
+                        setTextColor(ui.liveText); minHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; isClickable = true; isFocusable = true; ui.remoteFocus(this)
                         setOnClickListener { a.open("comicKept") }
                     })
                 }
@@ -255,7 +258,7 @@ class ComicScreens(private val a: MainActivity) {
             }
         }
         for ((key, label) in listOf("series" to "Series", "publishers" to "Publishers", "unread" to "Unread")) {
-            val b = ui.button(label, false) { store.view = key; render() }.apply { textSize = 13f; minimumWidth = dp(40); minHeight = dp(42); setPadding(dp(12), 0, dp(12), 0); setSingleLine(true); contentDescription = "$label tab" }
+            val b = ui.button(label, false) { store.view = key; render() }.apply { textSize = 13f; minimumWidth = dp(48); minHeight = dp(48); setPadding(dp(12), 0, dp(12), 0); setSingleLine(true); contentDescription = "$label tab" }
             tabs[key] = b
             tabRow.addView(b, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
         }
@@ -310,14 +313,23 @@ class ComicScreens(private val a: MainActivity) {
      * A cell of My shelf for a shelved comic, built as a book's is (a 100 x 150 dp box for the cover, the name, a line of state). A tap opens the
      * series page, or the reader for a single issue; a long-press offers Remove from my shelf, after which [changed] is called.
      */
-    fun shelfCell(e: ServerClient.ComicShelfEntry, changed: () -> Unit): View {
+    fun shelfCell(e: ServerClient.ComicShelfEntry, widthDp: Int = 100, rail: Boolean = false, changed: () -> Unit): View {
         val title = shelfTitle(e)
         val line = shelfLine(e)
-        val cell = ui.column().apply { setPadding(0, dp(6), dp(12), dp(14)); isClickable = true; contentDescription = "Open $title, $line" }
-        cell.addView(cover(e.cover, title, 100, 150).apply { elevation = dp(2).toFloat() })
+        val cell = ui.column().apply {
+            if (!rail) setPadding(0, dp(6), dp(12), dp(14))
+            isClickable = true; isFocusable = true; ui.remoteFocus(this); contentDescription = "Open $title, $line"
+        }
+        cell.addView(cover(e.cover, title, widthDp, widthDp * 3 / 2).apply { elevation = dp(2).toFloat() })
         ui.space(cell, 8)
-        cell.addView(ui.coverCaption(title))
-        cell.addView(ui.dotted(line, 11f).apply { setTextColor(ui.muted); maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
+        if (rail) {
+            cell.addView(ui.text(title, 14f).apply { typeface = ui.sansMedium; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+            ui.space(cell, 4)
+            cell.addView(ui.dotted(line, 12f).apply { setTextColor(ui.muted); maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
+        } else {
+            cell.addView(ui.coverCaption(title))
+            cell.addView(ui.dotted(line, 11f).apply { setTextColor(ui.muted); maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
+        }
         cell.setOnClickListener { a.open(when (e.kind) { "series" -> "comicSeries:${e.id}"; "issues" -> "comicSeries:${e.id}|" + if (e.state == ComicShelfRules.FINISHED) "finished" else "shelf"; else -> "comic:${e.id}" }) }
         val menu = {
             a.sheet(title) { body, dialog ->
@@ -348,6 +360,8 @@ class ComicScreens(private val a: MainActivity) {
         cell.addView(ui.coverCaption(s.name))
         cell.addView(muted(plural(s.issues, "issue"), 11f).apply { maxLines = 1 })
         cell.isClickable = true
+        cell.isFocusable = true
+        ui.remoteFocus(cell)
         cell.contentDescription = "Open ${s.name}" + if (partly) ", $unread unread" else ""
         cell.setOnClickListener { a.open("comicSeries:${s.id}") }
         cell.setOnLongClickListener { seriesMenu(s); true }
@@ -472,6 +486,8 @@ class ComicScreens(private val a: MainActivity) {
         if (ok) {
             cardRefresh[i.id] = { val now = lineNow(); lineView.text = now; cell.contentDescription = describe(now) }
             cell.isClickable = true
+            cell.isFocusable = true
+            ui.remoteFocus(cell)
             cell.setOnClickListener { a.open("comic:${i.id}") }
             val menu = { options(series, i, p.done, redraw) }
             cell.setOnLongClickListener { menu(); true }
@@ -568,19 +584,19 @@ class ComicScreens(private val a: MainActivity) {
     fun continueOffer(): ServerClient.ComicContinueItem? = if (store.enabled) store.offer() else null
 
     /** The Comics card of Home's continue stack, drawn from what is kept: cover, title, the series and its writers, the page, the bar and the button. */
-    fun card(content: LinearLayout, item: ServerClient.ComicContinueItem, squeeze: Squeeze? = null) {
+    fun card(content: LinearLayout, item: ServerClient.ComicContinueItem) {
         val no = ComicShelfRules.issueLabel(item.numberLabel, Regex("^\\d[\\d.]*$").matches(item.numberLabel))
         val series = listOf(item.seriesName, no).filter { it.isNotBlank() }.joinToString(" ")
         val title = item.title.ifBlank { series }
         val percent = if (item.pages > 0 && item.page > 0) Figures.percent(item.page + 1, item.pages) else 0
         val go = { a.open("comic:${item.issue}|${item.page}"); Unit }
-        val cover = cover(item.issue, title, 76, 114, fitHeight = true).apply { elevation = dp(3).toFloat(); isClickable = true; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES; contentDescription = "Open $title"; setOnClickListener { go() } }
+        val cover = cover(item.issue, title, if (BuildConfig.TV_BUILD) 76 else 320, 114, fitHeight = true).apply { elevation = dp(3).toFloat(); isClickable = true; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES; contentDescription = "Open $title"; setOnClickListener { go() } }
         val under = listOf(if (item.title.isNotBlank()) series else "", item.writers.trim()).filter { it.isNotBlank() }.joinToString("\n")
         val figures = ui.row().apply {
             addView(muted("Page ${item.page + 1} of ${item.pages}", 12f), LinearLayout.LayoutParams(0, -2, 1f))
             addView(muted("$percent%", 12f))
         }
         val button = ui.cardButton("Continue issue", true, "Continue issue $title, page ${item.page + 1} of ${item.pages}") { go() }
-        content.addView(ui.continueCard(cover, "COMICS", title, under, percent, figures, button, null, squeeze), LinearLayout.LayoutParams(-1, -2))
+        ui.addContinueCard(content, cover, "COMICS", title, under, percent, figures, button)
     }
 }

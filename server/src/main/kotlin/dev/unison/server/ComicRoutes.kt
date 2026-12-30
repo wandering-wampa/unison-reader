@@ -56,6 +56,7 @@ fun Route.comicRoutes(lib: ComicLibrary?, users: Users, clock: () -> Long = Syst
 
     // The reading direction is a fact about the series, one value for the household; blank follows the files again.
     put("/comics/series/{id}/direction") {
+        requireAdmin(call)
         val series = call.parameters["id"]?.let { comics.series(it) }?.takeIf { comics.issues(it.id).isNotEmpty() } ?: return@put call.respond(HttpStatusCode.NotFound, Message("Unknown series"))
         val direction = call.receive<ComicDirectionIn>().direction
         require(direction in setOf("", "ltr", "rtl")) { "Direction is ltr, rtl or empty" }

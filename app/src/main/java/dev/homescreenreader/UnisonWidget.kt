@@ -227,7 +227,7 @@ open class UnisonWidget : AppWidgetProvider() {
                     views.setTextViewText(R.id.widget_percent, percent)
                     views.setProgressBar(R.id.widget_progress, 1000, progress, false)
                     views.setImageViewResource(R.id.widget_play_icon, if (playing) R.drawable.ic_widget_pause_mono else R.drawable.ic_widget_play_mono)
-                    views.setColorStateList(R.id.widget_play_icon, "setImageTintList", ColorStateList.valueOf(book.palette.deep))
+                    if (android.os.Build.VERSION.SDK_INT >= 31) views.setColorStateList(R.id.widget_play_icon, "setImageTintList", ColorStateList.valueOf(book.palette.deep))
                     bindPlay(context, views, playing)
                     bindSkips(context, views)
                 }
@@ -292,8 +292,8 @@ open class UnisonWidget : AppWidgetProvider() {
 
         private fun bindAccentPlay(context: Context, views: RemoteViews, playing: Boolean, palette: WidgetArt.CoverPalette) {
             views.setImageViewResource(R.id.widget_play_icon, if (playing) R.drawable.ic_widget_pause_mono else R.drawable.ic_widget_play_mono)
-            views.setColorStateList(R.id.widget_play_icon, "setBackgroundTintList", ColorStateList.valueOf(palette.accent))
-            views.setColorStateList(R.id.widget_play_icon, "setImageTintList", ColorStateList.valueOf(palette.onAccent))
+            if (android.os.Build.VERSION.SDK_INT >= 31) views.setColorStateList(R.id.widget_play_icon, "setBackgroundTintList", ColorStateList.valueOf(palette.accent))
+            if (android.os.Build.VERSION.SDK_INT >= 31) views.setColorStateList(R.id.widget_play_icon, "setImageTintList", ColorStateList.valueOf(palette.onAccent))
             bindPlay(context, views, playing)
         }
 
@@ -328,7 +328,7 @@ open class UnisonWidget : AppWidgetProvider() {
                 val (w, h) = size
                 val room = h - STRIP_DP
                 val whole = if (cover != null && cover.width > 0) w.toFloat() * cover.height / cover.width else room
-                views.setViewLayoutHeight(R.id.widget_cover_box, minOf(whole, room).coerceAtLeast(0f), android.util.TypedValue.COMPLEX_UNIT_DIP)
+                if (android.os.Build.VERSION.SDK_INT >= 31) views.setViewLayoutHeight(R.id.widget_cover_box, minOf(whole, room).coerceAtLeast(0f), android.util.TypedValue.COMPLEX_UNIT_DIP)
                 return views
             }
             if (portrait.first <= 0 || portrait.second <= 0 || landscape.first <= 0 || landscape.second <= 0) {

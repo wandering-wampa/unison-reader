@@ -64,6 +64,7 @@ Compose reads `.env` and passes most settings into the container. `server/deploy
 | `UNISON_PORT` | `.env` | `8095` | The port on the host. |
 | `TZ` | `.env` | UTC | An IANA zone such as `Europe/Berlin`. Only a fallback: the app and the web client send each person's own zone for their statistics. |
 | `UNISON_COMICS` | `.env` | off | A folder of comics on the host, mounted read-only at `/comics`. Comics stay off while this is empty. |
+| `UNISON_PODCASTS` | `.env` | off | A folder of podcasts (`Show/` or `Show/Season N/` with audio files inside) on the host, mounted read-only at `/podcasts`. Podcasts stay off while this is empty. |
 | `UNISON_COMIC_PANELS` | `.env` | `all` | How panels are found: `all` on request and in the background, `open` only for issues someone opens, `off` never. |
 | `UNISON_COMIC_CACHE_MB` | `.env` | `2048` | How much unpacked comic pages the server keeps in `data/comic-cache` before it removes the least recently used. |
 | `UNISON_WANTED_WEBHOOK` | `.env` | off | A Discord channel webhook that new wanted-list requests are posted to. The address is a secret. |

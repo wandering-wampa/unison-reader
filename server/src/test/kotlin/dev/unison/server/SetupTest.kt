@@ -232,4 +232,15 @@ class SetupTest {
         assertFalse(Setup.keyMatches("abc12", "abc123"))
         assertFalse(Setup.keyMatches("abc124", "abc123"))
     }
+
+    @Test fun `clientAddress picks rightmost non-private forwarded hop and ignores spoofed leftmost`() {
+        val proxy = ip(10, 0, 0, 1)
+        val lan = ip(192, 168, 1, 20)
+        assertEquals("203.0.113.9", resolveClientAddress(proxy, listOf("198.51.100.1, 203.0.113.9")))
+        assertEquals("203.0.113.9", resolveClientAddress(proxy, listOf("198.51.100.1, 203.0.113.9, $lan")))
+        assertEquals("203.0.113.9", resolveClientAddress("::1", listOf("127.0.0.1, 203.0.113.9")))
+        assertEquals(lan, resolveClientAddress(proxy, listOf("$proxy, $lan")))
+        assertEquals("203.0.113.9", resolveClientAddress("203.0.113.9", listOf("198.51.100.1")))
+        assertEquals(proxy, resolveClientAddress(proxy, emptyList()))
+    }
 }
